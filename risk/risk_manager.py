@@ -14,9 +14,24 @@ class RiskManager:
         self.limits = limits
         self.kill_switch = kill_switch
 
-    def validate_signal(self, symbol: str, price: float, quantity: float) -> bool:
-        """Validates a signal against all risk parameters before execution."""
+    def validate_signal(
+        self,
+        symbol: str,
+        price: float,
+        quantity: float,
+        open_position_count: int = 0,
+        current_aggregate_notional: float = 0.0,
+    ) -> bool:
+        """
+        Validates a signal against all risk parameters before execution:
+        kill switch, per-order notional, and portfolio-wide exposure
+        (concurrent position count + aggregate notional).
+        """
         if self.kill_switch.is_active:
             raise RiskViolationError("Execution blocked: Emergency Kill Switch is ACTIVE.")
-            
-        return self.limits.validate_order(symbol, price, quantity)
+
+        self.limits.validate_order(symbol, price, quantity)
+        self.limits.validate_portfolio_exposure(
+            open_position_count, current_aggregate_notional, price * quantity
+        )
+        return True

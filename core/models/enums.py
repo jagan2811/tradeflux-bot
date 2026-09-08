@@ -14,12 +14,32 @@ class OrderType(str, Enum):
 
 class OrderStatus(str, Enum):
     """Lifecycle states of an order within the OMS and Exchange."""
+    # Internal-only: the OMS has written the order intent to the DB but has
+    # not yet received (or attempted) a broker acknowledgement. Exists so a
+    # crash between "intent recorded" and "broker call made" is detectable
+    # and recoverable on restart, instead of the intent vanishing silently.
+    PENDING_NEW = "PENDING_NEW"
     NEW = "NEW"
     PARTIALLY_FILLED = "PARTIALLY_FILLED"
     FILLED = "FILLED"
     CANCELED = "CANCELED"
     REJECTED = "REJECTED"
     EXPIRED = "EXPIRED"
+
+
+class PositionStatus(str, Enum):
+    """Lifecycle of a position row in the position ledger."""
+    OPEN = "OPEN"
+    CLOSED = "CLOSED"
+
+
+class ExitReason(str, Enum):
+    """Why a position-closing order was submitted."""
+    TAKE_PROFIT = "TAKE_PROFIT"
+    STOP_LOSS = "STOP_LOSS"
+    STRATEGY_REVERSAL = "STRATEGY_REVERSAL"
+    KILL_SWITCH = "KILL_SWITCH"
+    MANUAL = "MANUAL"
 
 class PositionSide(str, Enum):
     """Used for Hedged mode in Futures."""

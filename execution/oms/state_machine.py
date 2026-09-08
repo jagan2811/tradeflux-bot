@@ -11,6 +11,14 @@ class OrderStateMachine:
     Prevents invalid state changes (e.g., transitioning from FILLED to CANCELED).
     """
     _transitions = {
+        OrderStatus.PENDING_NEW: [
+            OrderStatus.NEW,
+            OrderStatus.PARTIALLY_FILLED,
+            OrderStatus.FILLED,
+            OrderStatus.CANCELED,
+            OrderStatus.REJECTED,
+            OrderStatus.EXPIRED,
+        ],
         OrderStatus.NEW: [
             OrderStatus.PARTIALLY_FILLED,
             OrderStatus.FILLED,

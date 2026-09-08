@@ -1,21 +1,47 @@
+from datetime import datetime, timedelta
+from typing import List, Optional, Sequence
+
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from typing import List, Optional
+from sqlalchemy import update as sa_update, text
 
 from database.models.market import Candlestick
 from database.models.execution import OrderExecution
+from database.models.position import Position
 from core.models.events import CandleEvent
-from core.models.enums import OrderStatus
+from core.models.enums import OrderStatus, PositionStatus
 from core.logging import setup_logger
+
+_DEFAULT_BOT_CONFIG = {
+    "investment_amount": 10000.0,
+    "grid_lower": 25000.0,
+    "grid_upper": 45000.0,
+    "grids": 20,
+    "stop_loss_pct": 5.0,
+    "take_profit_pct": 10.0,
+    "auto_compound": True,
+}
 
 logger = setup_logger("DatabaseRepository")
 
+
 class TradingRepository:
-    """Data Access Object for encapsulating database CRUD operations."""
-    
+    """
+    Data Access Object for encapsulating database CRUD operations.
+
+    Every method takes the session it should use rather than holding one
+    bound at construction time — callers open a short-lived
+    `async with AsyncSessionLocal() as session:` block per unit of work
+    (see database/connection.py) so a single long-lived session is never
+    shared across concurrent asyncio tasks.
+    """
+
     def __init__(self, session: AsyncSession):
         self.session = session
 
+    # ------------------------------------------------------------------
+    # Market data
+    # ------------------------------------------------------------------
     async def save_candle(self, event: CandleEvent) -> Candlestick:
         candle = Candlestick(
             symbol=event.symbol,
@@ -26,24 +52,141 @@ class TradingRepository:
             low=event.low,
             close=event.close,
             volume=event.volume,
-            is_closed=event.is_closed
+            is_closed=event.is_closed,
         )
         self.session.add(candle)
         await self.session.commit()
         return candle
 
-    async def save_execution(self, execution_data: dict) -> OrderExecution:
-        execution = OrderExecution(**execution_data)
-        self.session.add(execution)
+    # ------------------------------------------------------------------
+    # Orders
+    # ------------------------------------------------------------------
+    async def create_pending_order(self, order_data: dict) -> OrderExecution:
+        """
+        Writes the order *intent* to the DB before the broker is ever
+        called (status=PENDING_NEW). This is the write-ahead step that
+        makes a crash between "we decided to trade" and "the broker
+        confirmed it" recoverable: on restart, any PENDING_NEW row is a
+        candidate for reconciliation instead of vanishing silently.
+        """
+        order = OrderExecution(**order_data)
+        self.session.add(order)
         await self.session.commit()
-        return execution
+        await self.session.refresh(order)
+        return order
+
+    async def get_order_by_client_id(self, client_order_id: str) -> Optional[OrderExecution]:
+        result = await self.session.execute(
+            select(OrderExecution).where(OrderExecution.client_order_id == client_order_id)
+        )
+        return result.scalar_one_or_none()
+
+    async def update_order(self, client_order_id: str, **fields) -> None:
+        fields["updated_at"] = datetime.utcnow()
+        await self.session.execute(
+            sa_update(OrderExecution)
+            .where(OrderExecution.client_order_id == client_order_id)
+            .values(**fields)
+        )
+        await self.session.commit()
 
     async def get_open_orders(self, symbol: Optional[str] = None) -> List[OrderExecution]:
         query = select(OrderExecution).where(
-            OrderExecution.status.in_([OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED])
+            OrderExecution.status.in_(
+                [OrderStatus.PENDING_NEW, OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED]
+            )
         )
         if symbol:
             query = query.where(OrderExecution.symbol == symbol)
-            
+
         result = await self.session.execute(query)
+        return list(result.scalars().all())
+
+    async def get_stale_orders(self, older_than_seconds: float) -> List[OrderExecution]:
+        """
+        Orders still sitting in PENDING_NEW/NEW past a timeout threshold —
+        candidates for the reconciliation loop to chase up with the broker
+        (or flag for manual review) rather than being forgotten.
+        """
+        cutoff = datetime.utcnow() - timedelta(seconds=older_than_seconds)
+        result = await self.session.execute(
+            select(OrderExecution).where(
+                OrderExecution.status.in_([OrderStatus.PENDING_NEW, OrderStatus.NEW]),
+                OrderExecution.created_at < cutoff,
+            )
+        )
+        return list(result.scalars().all())
+
+    async def get_recent_orders(self, limit: int = 50) -> Sequence[OrderExecution]:
+        result = await self.session.execute(
+            select(OrderExecution).order_by(OrderExecution.created_at.desc()).limit(limit)
+        )
         return result.scalars().all()
+
+    # ------------------------------------------------------------------
+    # Positions
+    # ------------------------------------------------------------------
+    async def get_open_position(self, bot_id: int, symbol: str) -> Optional[Position]:
+        result = await self.session.execute(
+            select(Position).where(
+                Position.bot_id == bot_id,
+                Position.symbol == symbol,
+                Position.status == PositionStatus.OPEN,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def list_open_positions(self, bot_id: Optional[int] = None) -> List[Position]:
+        query = select(Position).where(Position.status == PositionStatus.OPEN)
+        if bot_id is not None:
+            query = query.where(Position.bot_id == bot_id)
+        result = await self.session.execute(query)
+        return list(result.scalars().all())
+
+    async def create_position(self, position_data: dict) -> Position:
+        position = Position(**position_data)
+        self.session.add(position)
+        await self.session.commit()
+        await self.session.refresh(position)
+        return position
+
+    async def update_position(self, position_id: int, **fields) -> None:
+        fields["updated_at"] = datetime.utcnow()
+        await self.session.execute(
+            sa_update(Position).where(Position.id == position_id).values(**fields)
+        )
+        await self.session.commit()
+
+    async def close_position(self, position_id: int, realized_pnl_delta: float) -> None:
+        position = await self.session.get(Position, position_id)
+        if position is None:
+            return
+        position.realized_pnl += realized_pnl_delta
+        position.status = PositionStatus.CLOSED
+        position.closed_at = datetime.utcnow()
+        position.updated_at = datetime.utcnow()
+        await self.session.commit()
+
+    async def get_realized_pnl_summary(self) -> float:
+        """Sum of realized PnL across every closed (and open, mark-agnostic) position."""
+        result = await self.session.execute(select(Position))
+        positions = result.scalars().all()
+        return sum(p.realized_pnl for p in positions)
+
+    # ------------------------------------------------------------------
+    # Bot configuration (stop_loss_pct / take_profit_pct / grid band)
+    # ------------------------------------------------------------------
+    async def get_bot_config(self, bot_id: int) -> dict:
+        """
+        Returns the saved per-bot config, falling back to sane defaults
+        when no row exists yet (matches the defaults already used by
+        apps/api/api_server.py's settings endpoint).
+        """
+        result = await self.session.execute(
+            text("SELECT * FROM bot_configs WHERE bot_id = :bot_id"),
+            {"bot_id": bot_id},
+        )
+        row = result.mappings().fetchone()
+        if row:
+            return dict(row)
+        return {"bot_id": bot_id, **_DEFAULT_BOT_CONFIG}

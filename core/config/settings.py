@@ -1,3 +1,4 @@
+from typing import Literal
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -9,18 +10,53 @@ class Settings(BaseSettings):
     BINANCE_API_KEY: str = ""
     BINANCE_API_SECRET: str = ""
     BINANCE_TESTNET: bool = True
-    
-    # Database Configuration (TimescaleDB / PostgreSQL)
+
+    # --- Trading mode gate -------------------------------------------------
+    # "paper"  -> PaperBrokerClient is the only broker ever constructed for
+    #             live order routing. This is the default everywhere
+    #             (local .env, docker-compose) until explicitly flipped.
+    # "live"   -> BinanceRestClient + the real user-data-stream become the
+    #             active broker. Requires real (or testnet) API credentials.
+    TRADING_MODE: Literal["paper", "live"] = "paper"
+
+    # Starting simulated equity for the paper broker's account/PnL math.
+    INITIAL_PAPER_BALANCE: float = 10000.0
+
+    # --- Risk ---------------------------------------------------------------
+    MAX_NOTIONAL_PER_ORDER: float = 2000.0
+    MAX_CONCURRENT_POSITIONS: int = 4
+    MAX_AGGREGATE_NOTIONAL: float = 6000.0
+    MAX_DAILY_DRAWDOWN_PCT: float = 0.05
+
+    # --- Database Configuration (TimescaleDB / PostgreSQL) ------------------
     DB_HOST: str = "localhost"
     DB_PORT: int = 5432
     DB_USER: str = "postgres"
     DB_PASSWORD: str = "postgres"
     DB_NAME: str = "trading_db"
-    
-    # API Server Configuration
+
+    # --- API Server Configuration --------------------------------------------
     API_HOST: str = "0.0.0.0"
     API_PORT: int = 8000
     LOG_LEVEL: str = "INFO"
+
+    # Shared secret required (via `X-API-Key` header) on every mutating
+    # dashboard endpoint (bot actions, settings, emergency stop/reset).
+    # Empty string means "not configured" and is treated as a startup
+    # warning, not an open door — see apps/api/dependencies.py.
+    INTERNAL_API_KEY: str = ""
+
+    # Base URL the worker process uses to reach the API process for
+    # dashboard push notifications (ticks/logs/signals). Must be overridden
+    # to the docker-compose service name (http://api:8000) when the worker
+    # and API run in separate containers, since "localhost" inside the
+    # worker container does not resolve to the api container.
+    INTERNAL_API_BASE_URL: str = "http://localhost:8000"
+
+    # --- Networking ----------------------------------------------------------
+    HTTP_TIMEOUT_SECONDS: float = 10.0
+    RECONCILE_INTERVAL_SECONDS: float = 15.0
+    STALE_ORDER_TIMEOUT_SECONDS: float = 30.0
 
     @property
     def binance_rest_base(self) -> str:

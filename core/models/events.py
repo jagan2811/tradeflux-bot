@@ -27,6 +27,7 @@ class SignalEvent(BaseModel):
     """Trade signal emitted by a strategy feature engine."""
     symbol: str
     strategy_id: str
+    bot_id: int
     side: OrderSide
     order_type: OrderType = OrderType.MARKET
     confidence: float = Field(default=0.5, ge=0.0, le=1.0, description="AI/Model confidence score")

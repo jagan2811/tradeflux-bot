@@ -41,3 +41,13 @@ class IdempotencyKeyGenerator:
         
         logger.debug(f"Generated idempotency key: {client_order_id} (Bucket: {time_bucket})")
         return client_order_id
+
+    @staticmethod
+    def generate_exit_order_id(position_id: int, leg: str) -> str:
+        """
+        Deterministic id for a bracket exit order (TP or SL) tied to a
+        specific position. Naturally unique/idempotent since position_id
+        is a DB-generated primary key that is never reused — no time
+        bucketing needed the way entry orders require it.
+        """
+        return f"NXS_EXIT_{position_id}_{leg}"

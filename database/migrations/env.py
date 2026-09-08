@@ -10,6 +10,10 @@ from core.config.settings import settings
 from database.models.orm_base import Base
 import database.models.market      # Ensure models are loaded
 import database.models.execution
+import database.models.position
+import database.models.system
+import database.models.daily_equity
+import database.models.bot_config
 
 config = context.config
 

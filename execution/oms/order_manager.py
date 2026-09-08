@@ -1,0 +1,446 @@
+from typing import Dict, Optional
+
+from core.config.settings import settings
+from core.exceptions import RiskViolationError, ExecutionError
+from core.logging import setup_logger
+from core.models.enums import OrderSide, OrderType, OrderStatus, PositionSide, PositionStatus, ExitReason
+from core.models.events import SignalEvent, ExecutionReportEvent
+
+from database.connection import AsyncSessionLocal
+from database.repository import TradingRepository
+from database.models.position import Position
+
+from execution.brokers.base import BrokerClient
+from execution.oms.idempotency import IdempotencyKeyGenerator
+from execution.oms.state_machine import OrderStateMachine
+from execution.oms.position_store import PositionStore, PositionSnapshot
+from risk.risk_manager import RiskManager
+
+logger = setup_logger("OrderManager")
+
+_ACK_STATUS_MAP = {
+    "NEW": OrderStatus.NEW,
+    "PARTIALLY_FILLED": OrderStatus.PARTIALLY_FILLED,
+    "FILLED": OrderStatus.FILLED,
+    "CANCELED": OrderStatus.CANCELED,
+    "EXPIRED": OrderStatus.EXPIRED,
+    "REJECTED": OrderStatus.REJECTED,
+}
+
+
+def _map_status(raw: Optional[str]) -> Optional[OrderStatus]:
+    if raw is None:
+        return None
+    return _ACK_STATUS_MAP.get(raw.upper())
+
+
+class OrderManager:
+    """
+    The single place order and position state are ever mutated.
+
+    Two entry points cover every way state can change:
+      - submit_entry(signal): the ONLY path that opens a new position.
+        Writes the order intent to the DB (status=PENDING_NEW) *before*
+        calling the broker, so a crash mid-call leaves a recoverable
+        trail instead of a silently dropped signal.
+      - on_execution_report(event): the ONLY path that marks a position
+        open/closed. Registered as the broker's fill callback — paper and
+        live brokers both funnel every fill through this one method,
+        which is what keeps strategies from ever needing to guess at
+        their own position state.
+
+    flatten_all_positions() is the kill switch's hook to close every open
+    position at market, independent of the strategies that opened them.
+    """
+
+    def __init__(
+        self,
+        broker: BrokerClient,
+        risk_manager: RiskManager,
+        position_store: PositionStore,
+        mark_prices: Dict[str, float],
+    ):
+        self.broker = broker
+        self.risk_manager = risk_manager
+        self.position_store = position_store
+        self.mark_prices = mark_prices
+        self.broker.set_execution_report_handler(self.on_execution_report)
+
+    # ------------------------------------------------------------------
+    # Entry
+    # ------------------------------------------------------------------
+    async def submit_entry(self, signal: SignalEvent) -> None:
+        symbol, bot_id = signal.symbol, signal.bot_id
+        price, qty = signal.suggested_price, signal.suggested_quantity
+
+        if not price or price <= 0:
+            logger.error(
+                f"[{signal.strategy_id}] {symbol}: signal has no valid suggested_price "
+                f"({price!r}) — refusing to fabricate one. Signal dropped."
+            )
+            return
+        if not qty or qty <= 0:
+            logger.error(f"[{signal.strategy_id}] {symbol}: signal has no valid suggested_quantity. Signal dropped.")
+            return
+
+        if not self.position_store.is_flat(bot_id, symbol):
+            logger.debug(f"[{signal.strategy_id}] {symbol}: bot {bot_id} already holds a position; entry ignored.")
+            return
+
+        try:
+            self.risk_manager.validate_signal(
+                symbol, price, qty,
+                open_position_count=self.position_store.open_count(),
+                current_aggregate_notional=self.position_store.aggregate_notional(self.mark_prices),
+            )
+        except RiskViolationError as e:
+            logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): {e}")
+            return
+
+        client_order_id = IdempotencyKeyGenerator.generate_client_order_id(
+            strategy_id=signal.strategy_id, symbol=symbol, side=signal.side,
+        )
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            if await repo.get_order_by_client_id(client_order_id) is not None:
+                logger.info(f"Duplicate signal suppressed (idempotency key {client_order_id} already exists).")
+                return
+
+            await repo.create_pending_order({
+                "client_order_id": client_order_id,
+                "bot_id": bot_id,
+                "strategy_id": signal.strategy_id,
+                "symbol": symbol,
+                "side": signal.side,
+                "order_type": signal.order_type,
+                "status": OrderStatus.PENDING_NEW,
+                "price": price,
+                "quantity": qty,
+            })
+
+        logger.info(f"[SIGNAL] {symbol} {signal.side.value} qty={qty} strategy={signal.strategy_id} client_order_id={client_order_id}")
+        await self._place_and_track(client_order_id, symbol, signal.side.value, signal.order_type.value, qty)
+
+    # ------------------------------------------------------------------
+    # Broker call + ack handling
+    # ------------------------------------------------------------------
+    async def _place_and_track(
+        self,
+        client_order_id: str,
+        symbol: str,
+        side: str,
+        order_type: str,
+        qty: float,
+        stop_price: Optional[float] = None,
+        reduce_only: bool = False,
+        oco_group: Optional[str] = None,
+    ) -> None:
+        try:
+            extra = {"oco_group": oco_group} if oco_group else {}
+            ack = await self.broker.place_order(
+                symbol=symbol, side=side, order_type=order_type, quantity=qty,
+                client_order_id=client_order_id, stop_price=stop_price,
+                reduce_only=reduce_only, **extra,
+            )
+        except Exception as e:
+            # Ambiguous outcome (timeout / network error / unexpected
+            # exchange error): the order intent stays PENDING_NEW rather
+            # than being dropped. resolve_stale_orders() will later ask
+            # the broker directly via get_order() whether it actually went
+            # through — this is the fix for the old "timeout -> silently
+            # dropped, maybe it filled anyway" bug.
+            logger.error(f"Broker call failed for {client_order_id}: {e}. Left PENDING_NEW for reconciliation.")
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                await repo.update_order(client_order_id, review_reason=f"broker call failed: {e}")
+            return
+
+        exchange_order_id = ack.get("exchange_order_id") or ack.get("orderId")
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            await repo.update_order(
+                client_order_id,
+                exchange_order_id=str(exchange_order_id) if exchange_order_id else None,
+                status=OrderStatus.NEW,
+            )
+
+        # Defensive: some acks (e.g. a real market order fill) can already
+        # report a terminal status synchronously. Route it through the same
+        # funnel as an async fill notification — on_execution_report's
+        # "status already applied" guard makes this safe even if the
+        # broker later re-delivers the same status over a WS stream.
+        ack_status = _map_status(ack.get("status"))
+        if ack_status and ack_status not in (OrderStatus.NEW, OrderStatus.PENDING_NEW):
+            event = ExecutionReportEvent(
+                order_id=str(exchange_order_id) if exchange_order_id else client_order_id,
+                client_order_id=client_order_id,
+                symbol=symbol,
+                side=OrderSide(side),
+                status=ack_status,
+                filled_quantity=float(ack.get("executedQty", 0) or 0),
+                average_price=float(ack.get("avgPrice", 0) or 0),
+            )
+            await self.on_execution_report(event)
+
+    # ------------------------------------------------------------------
+    # Fill / cancel / reject handling — the ONLY place position state changes
+    # ------------------------------------------------------------------
+    async def on_execution_report(self, event: ExecutionReportEvent) -> None:
+        order_snapshot = None
+        new_status = None
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            order = await repo.get_order_by_client_id(event.client_order_id)
+            if order is None:
+                logger.warning(f"Execution report for unknown client_order_id={event.client_order_id} — ignored.")
+                return
+
+            current_status = order.status
+            if current_status == event.status:
+                logger.debug(f"Execution report for {event.client_order_id} repeats {current_status.value}; no-op.")
+                return
+
+            try:
+                new_status = OrderStateMachine.transition(current_status, event.status)
+            except ExecutionError as e:
+                logger.error(f"Rejected out-of-order execution report for {event.client_order_id}: {e}")
+                return
+
+            await repo.update_order(
+                event.client_order_id,
+                status=new_status,
+                exchange_order_id=event.order_id or order.exchange_order_id,
+                filled_quantity=event.filled_quantity,
+                avg_fill_price=event.average_price or order.avg_fill_price,
+                commission_paid=(order.commission_paid or 0.0) + (event.commission_paid or 0.0),
+                commission_asset=event.commission_asset or order.commission_asset,
+                rejection_reason=f"broker status {event.status.value}" if new_status == OrderStatus.REJECTED else order.rejection_reason,
+            )
+            order_snapshot = order
+
+        if new_status == OrderStatus.FILLED:
+            if order_snapshot.position_id is None:
+                await self._handle_entry_fill(order_snapshot, event)
+            else:
+                await self._handle_exit_fill(order_snapshot, event)
+        elif new_status in (OrderStatus.REJECTED, OrderStatus.EXPIRED):
+            logger.warning(
+                f"Order {event.client_order_id} ended in {new_status.value} — "
+                f"no position change (nothing marks a position open except a confirmed FILL)."
+            )
+
+    async def _handle_entry_fill(self, order, event: ExecutionReportEvent) -> None:
+        side = order.side if isinstance(order.side, OrderSide) else OrderSide(order.side)
+        position_side = PositionSide.LONG if side == OrderSide.BUY else PositionSide.SHORT
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            config = await repo.get_bot_config(order.bot_id)
+            position = await repo.create_position({
+                "bot_id": order.bot_id,
+                "strategy_id": order.strategy_id,
+                "symbol": order.symbol,
+                "side": position_side,
+                "size": event.filled_quantity,
+                "avg_entry_price": event.average_price,
+                "commission_paid": event.commission_paid or 0.0,
+                "status": PositionStatus.OPEN,
+            })
+            await repo.update_order(order.client_order_id, position_id=position.id)
+
+        self.position_store.upsert(position)
+        logger.info(
+            f"[POSITION OPEN] bot={position.bot_id} {position.symbol} "
+            f"{position.side.value} size={position.size} @ {position.avg_entry_price}"
+        )
+        await self._place_exit_brackets(position, config)
+
+    async def _place_exit_brackets(self, position: Position, config: dict) -> None:
+        sl_pct = float(config.get("stop_loss_pct") or 5.0) / 100.0
+        tp_pct = float(config.get("take_profit_pct") or 10.0) / 100.0
+        entry = position.avg_entry_price
+        is_long = position.side == PositionSide.LONG
+
+        if is_long:
+            stop_loss_price = entry * (1 - sl_pct)
+            take_profit_price = entry * (1 + tp_pct)
+            exit_side = OrderSide.SELL
+        else:
+            stop_loss_price = entry * (1 + sl_pct)
+            take_profit_price = entry * (1 - tp_pct)
+            exit_side = OrderSide.BUY
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            await repo.update_position(
+                position.id, take_profit_price=take_profit_price, stop_loss_price=stop_loss_price
+            )
+
+        # Keep the PositionStore cache in sync — it was upserted right
+        # after create_position() (before TP/SL existed) and would
+        # otherwise keep serving stale None prices for the lifetime of
+        # this position.
+        position.take_profit_price = take_profit_price
+        position.stop_loss_price = stop_loss_price
+        self.position_store.upsert(position)
+
+        oco_group = f"pos-{position.id}"
+        for leg, order_type, trigger in (
+            ("SL", OrderType.STOP_MARKET, stop_loss_price),
+            ("TP", OrderType.TAKE_PROFIT_MARKET, take_profit_price),
+        ):
+            exit_client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(position.id, leg)
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                await repo.create_pending_order({
+                    "client_order_id": exit_client_order_id,
+                    "bot_id": position.bot_id,
+                    "strategy_id": position.strategy_id,
+                    "symbol": position.symbol,
+                    "side": exit_side,
+                    "order_type": order_type,
+                    "status": OrderStatus.PENDING_NEW,
+                    "price": trigger,
+                    "quantity": position.size,
+                    "position_id": position.id,
+                })
+            await self._place_and_track(
+                exit_client_order_id, position.symbol, exit_side.value, order_type.value,
+                position.size, stop_price=trigger, reduce_only=True, oco_group=oco_group,
+            )
+
+        logger.info(f"[BRACKET PLACED] pos={position.id} {position.symbol} SL={stop_loss_price:.4f} TP={take_profit_price:.4f}")
+
+    async def _handle_exit_fill(self, order, event: ExecutionReportEvent) -> None:
+        realized_delta = 0.0
+        position_id, symbol, bot_id = order.position_id, order.symbol, order.bot_id
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            position = await session.get(Position, position_id)
+            if position is None or position.status == PositionStatus.CLOSED:
+                logger.warning(f"Exit fill for {order.client_order_id} references an already-closed/missing position {position_id}.")
+                return
+
+            is_long = position.side == PositionSide.LONG
+            price_diff = (
+                (event.average_price - position.avg_entry_price) if is_long
+                else (position.avg_entry_price - event.average_price)
+            )
+            realized_delta = price_diff * event.filled_quantity - (event.commission_paid or 0.0)
+            await repo.close_position(position.id, realized_delta)
+
+        self.position_store.remove(bot_id, symbol)
+        logger.info(
+            f"[POSITION CLOSED] pos={position_id} {symbol} via {order.client_order_id} "
+            f"realized_pnl_delta={realized_delta:.4f}"
+        )
+
+        # Binance Futures has no server-side OCO for STOP_MARKET/TAKE_PROFIT_MARKET
+        # pairs — explicitly cancel the sibling bracket leg ourselves.
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            open_orders = await repo.get_open_orders(symbol=symbol)
+            siblings = [o for o in open_orders if o.position_id == position_id and o.client_order_id != order.client_order_id]
+
+        for sibling in siblings:
+            try:
+                await self.broker.cancel_order(symbol, sibling.client_order_id)
+            except Exception as e:
+                logger.warning(f"Failed to cancel sibling bracket order {sibling.client_order_id}: {e}")
+
+    # ------------------------------------------------------------------
+    # Kill switch hook
+    # ------------------------------------------------------------------
+    async def flatten_all_positions(self, reason: ExitReason) -> None:
+        positions = self.position_store.all_open()
+        if not positions:
+            logger.info("Flatten requested — no open positions.")
+            return
+        for snap in positions:
+            try:
+                await self._flatten_position(snap, reason)
+            except Exception as e:
+                logger.error(f"Failed to flatten position {snap.id} ({snap.symbol}): {e}")
+
+    async def _flatten_position(self, snap: PositionSnapshot, reason: ExitReason) -> None:
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            open_orders = await repo.get_open_orders(symbol=snap.symbol)
+            bracket_orders = [o for o in open_orders if o.position_id == snap.id]
+
+        for order in bracket_orders:
+            try:
+                await self.broker.cancel_order(snap.symbol, order.client_order_id)
+            except Exception as e:
+                logger.warning(f"Failed to cancel bracket order {order.client_order_id} during flatten: {e}")
+
+        exit_side = OrderSide.SELL if snap.side == PositionSide.LONG.value else OrderSide.BUY
+        client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(snap.id, reason.value[:10])
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            if await repo.get_order_by_client_id(client_order_id) is not None:
+                return
+            await repo.create_pending_order({
+                "client_order_id": client_order_id,
+                "bot_id": snap.bot_id,
+                "strategy_id": snap.strategy_id,
+                "symbol": snap.symbol,
+                "side": exit_side,
+                "order_type": OrderType.MARKET,
+                "status": OrderStatus.PENDING_NEW,
+                "price": snap.avg_entry_price,
+                "quantity": abs(snap.size),
+                "position_id": snap.id,
+            })
+
+        await self._place_and_track(
+            client_order_id, snap.symbol, exit_side.value, OrderType.MARKET.value,
+            abs(snap.size), reduce_only=True,
+        )
+        logger.critical(f"[FLATTEN] pos={snap.id} {snap.symbol} closing at market due to {reason.value}")
+
+    # ------------------------------------------------------------------
+    # Reconciliation — resolves orders left ambiguous by a timeout/crash
+    # ------------------------------------------------------------------
+    async def resolve_stale_orders(self) -> None:
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            stale = await repo.get_stale_orders(older_than_seconds=settings.STALE_ORDER_TIMEOUT_SECONDS)
+
+        for order in stale:
+            try:
+                broker_state = await self.broker.get_order(order.symbol, order.client_order_id)
+            except Exception as e:
+                logger.error(f"Reconciliation: get_order failed for {order.client_order_id}: {e}")
+                continue
+
+            if broker_state is None:
+                logger.critical(
+                    f"[RECONCILE] {order.client_order_id} is stale and unknown to the broker "
+                    f"— likely never reached the exchange. Flagged for manual review."
+                )
+                async with AsyncSessionLocal() as session:
+                    repo = TradingRepository(session)
+                    await repo.update_order(order.client_order_id, review_reason="stale: broker has no record of this order")
+                continue
+
+            mapped_status = _map_status(broker_state.get("status"))
+            if mapped_status and mapped_status != order.status:
+                logger.warning(
+                    f"[RECONCILE] {order.client_order_id} was {order.status.value} in DB but "
+                    f"broker reports {mapped_status.value} — applying the real status."
+                )
+                event = ExecutionReportEvent(
+                    order_id=str(broker_state.get("exchange_order_id") or broker_state.get("orderId") or order.exchange_order_id or ""),
+                    client_order_id=order.client_order_id,
+                    symbol=order.symbol,
+                    side=order.side if isinstance(order.side, OrderSide) else OrderSide(order.side),
+                    status=mapped_status,
+                    filled_quantity=float(broker_state.get("executedQty", 0) or 0),
+                    average_price=float(broker_state.get("avgPrice", 0) or 0),
+                )
+                await self.on_execution_report(event)

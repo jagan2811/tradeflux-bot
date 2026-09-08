@@ -1,16 +1,17 @@
 import asyncio
-import httpx
+import time
 from datetime import datetime
-from typing import List, Dict
+from typing import Dict, List, Optional
+
+import httpx
 from sqlalchemy import text
 
 from core.config.settings import settings
 from core.logging import setup_logger
+from core.exceptions import DataQualityError
 from core.models.events import CandleEvent, SignalEvent
-from core.models.enums import OrderType, OrderSide
 
 from database.connection import AsyncSessionLocal
-from database.repository import TradingRepository
 
 from market_data.adapters.binance_ws import BinanceWebSocketAdapter
 from market_data.ingestion.quality_guard import DataQualityGuard
@@ -25,33 +26,41 @@ from risk.risk_manager import RiskManager
 from risk.limits import RiskEngine
 from risk.kill_switch import EmergencyKillSwitch
 
+from execution.brokers.factory import create_broker
 from execution.brokers.paper_broker import PaperBrokerClient
-from execution.oms.idempotency import IdempotencyKeyGenerator
-from execution.oms.state_machine import OrderStateMachine
-from core.models.enums import OrderStatus
+from execution.oms.position_store import PositionStore
+from execution.oms.order_manager import OrderManager
 
 logger = setup_logger("TradingEngine")
+
+# Internal dashboard tick pushes are throttled to this interval per symbol —
+# previously every single WS tick triggered a fresh HTTP round trip.
+_TICK_BROADCAST_INTERVAL_SECONDS = 0.5
 
 
 class TradingEngine:
     """
     The main asynchronous worker loop that coordinates market data ingestion,
     strategy evaluation, risk management, and order execution.
+
+    Order/position state is never mutated here directly — everything goes
+    through OrderManager (execution/oms/order_manager.py), which is the
+    only place a fill is allowed to open or close a position.
     """
     def __init__(self, symbols: List[str]):
         self.symbols = symbols
         self.is_running = False
 
-        # 1. Database & Persistence
-        self.session = AsyncSessionLocal()
-        self.repository = TradingRepository(self.session)
-        self.aggregator = EventAggregator(self.repository, batch_size=50)
+        # Shared, updated on every tick, read by OrderManager for
+        # aggregate-exposure risk checks (mark-to-market notional).
+        self.mark_prices: Dict[str, float] = {}
 
-        # 2. Market Data
+        # 1. Market Data
+        self.aggregator = EventAggregator(batch_size=50)
         self.ws_adapter = BinanceWebSocketAdapter(symbols=self.symbols)
         self.quality_guard = DataQualityGuard()
 
-        # 3. Features & Strategies
+        # 2. Features & Strategies
         #    bot_id matches the id in ACTIVE_BOTS in api_server.py and bot_status table
         self.active_strategies: List[BaseStrategy] = [
             EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="BTCUSDT", bot_id=1),
@@ -65,13 +74,68 @@ class TradingEngine:
         }
         self.feature_engine = FeatureEngine(active_strategies=self.active_strategies)
 
-        # 4. Risk & Execution
-        self.broker = PaperBrokerClient()
+        # 3. Broker (paper unless settings.TRADING_MODE == "live"), OMS & Risk
+        self.broker = create_broker(settings)
+
+        self.position_store = PositionStore()
+        for strategy in self.active_strategies:
+            strategy.position_store = self.position_store
+
         self.kill_switch = EmergencyKillSwitch(rest_client=self.broker)
         self.risk_manager = RiskManager(
-            limits=RiskEngine(max_notional_per_order=50000.0),
+            limits=RiskEngine(
+                max_notional_per_order=settings.MAX_NOTIONAL_PER_ORDER,
+                max_daily_drawdown_pct=settings.MAX_DAILY_DRAWDOWN_PCT,
+                max_concurrent_positions=settings.MAX_CONCURRENT_POSITIONS,
+                max_aggregate_notional=settings.MAX_AGGREGATE_NOTIONAL,
+            ),
             kill_switch=self.kill_switch,
         )
+        self.order_manager = OrderManager(
+            broker=self.broker,
+            risk_manager=self.risk_manager,
+            position_store=self.position_store,
+            mark_prices=self.mark_prices,
+        )
+        # Late-bound to break the constructor cycle kill_switch -> order_manager -> risk_manager -> kill_switch.
+        self.kill_switch.attach_order_manager(self.order_manager)
+
+        self._http_client: Optional[httpx.AsyncClient] = None
+        self._last_tick_broadcast: Dict[str, float] = {}
+
+    # ------------------------------------------------------------------
+    # Internal dashboard notifications (best-effort, never blocks trading)
+    # ------------------------------------------------------------------
+    async def _post_internal(self, path: str, json_body: dict) -> None:
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(
+                base_url=settings.INTERNAL_API_BASE_URL, timeout=settings.HTTP_TIMEOUT_SECONDS
+            )
+        try:
+            await self._http_client.post(path, json=json_body)
+        except Exception as e:
+            logger.debug(f"Internal API push to {path} failed (non-critical, dashboard-only): {e}")
+
+    async def _maybe_broadcast_tick(self, symbol: str, price: float) -> None:
+        now = time.monotonic()
+        last = self._last_tick_broadcast.get(symbol, 0.0)
+        if now - last < _TICK_BROADCAST_INTERVAL_SECONDS:
+            return
+        self._last_tick_broadcast[symbol] = now
+        await self._post_internal("/api/internal/tick", {"symbol": symbol, "price": price})
+
+    async def _notify_signal(self, signal: SignalEvent) -> None:
+        await self._post_internal("/api/internal/log", {
+            "level": "SIGNAL",
+            "message": f"{signal.symbol} {signal.side.value} {signal.suggested_quantity} @ ${signal.suggested_price}",
+        })
+        await self._post_internal("/api/internal/signal", {
+            "symbol":     signal.symbol,
+            "side":       signal.side.value,
+            "strategy":   signal.strategy_id,
+            "price":      signal.suggested_price or 0.0,
+            "confidence": signal.confidence,
+        })
 
     # ------------------------------------------------------------------
     # KILL SWITCH POLLING  (bridges API server ↔ engine processes)
@@ -89,12 +153,7 @@ class TradingEngine:
                         db_active = bool(row[0])
                         if db_active and not self.kill_switch.is_active:
                             logger.critical("[KILL SWITCH] Activated by API — halting execution.")
-                            self.kill_switch.is_active = True
-                            for symbol in self.symbols:
-                                try:
-                                    await self.broker.cancel_all_orders(symbol)
-                                except Exception as e:
-                                    logger.error(f"Cancel failed for {symbol}: {e}")
+                            await self.kill_switch.trigger_emergency_stop(self.symbols)
                         elif not db_active and self.kill_switch.is_active:
                             logger.warning("[KILL SWITCH] Reset by API — resuming execution.")
                             self.kill_switch.reset()
@@ -141,6 +200,20 @@ class TradingEngine:
                 logger.error(f"Bot command poll failed: {e}")
             await asyncio.sleep(10)
 
+    # ------------------------------------------------------------------
+    # RECONCILIATION  (resolves orders left ambiguous by a timeout/crash)
+    # ------------------------------------------------------------------
+    async def _periodic_reconciliation(self):
+        while self.is_running:
+            await asyncio.sleep(settings.RECONCILE_INTERVAL_SECONDS)
+            try:
+                await self.order_manager.resolve_stale_orders()
+            except Exception as e:
+                logger.error(f"Periodic reconciliation failed: {e}")
+
+    # ------------------------------------------------------------------
+    # Market data handling
+    # ------------------------------------------------------------------
     async def handle_message(self, msg: dict):
         """Callback for processing raw WebSocket payloads from Binance."""
         stream_name = msg.get("stream", "")
@@ -153,37 +226,35 @@ class TradingEngine:
             if "ticker" in stream_name:
                 symbol = data.get("s")
                 price = float(data.get("c", 0))
-
-                async with httpx.AsyncClient() as client:
-                    try:
-                        await client.post(
-                            "http://localhost:8000/api/internal/tick",
-                            json={"symbol": symbol, "price": price},
-                        )
-                    except Exception:
-                        pass
-
                 event_time = data.get("E") or int(datetime.utcnow().timestamp() * 1000)
-                logger.info(f"📈 [TICK] {symbol} @ {price}")
+
                 self.quality_guard.validate_tick(symbol, price, event_time)
+                self.mark_prices[symbol] = price
+
                 if isinstance(self.broker, PaperBrokerClient):
                     self.broker.update_mock_price(symbol, price)
+
+                await self._maybe_broadcast_tick(symbol, price)
+                logger.debug(f"[TICK] {symbol} @ {price}")
 
             elif "kline" in stream_name:
                 kline = data.get("k", {})
                 if kline.get("x", False):
                     symbol = kline.get("s")
-                    close_price = float(kline.get("c"))
-                    logger.info(f"📊 [CANDLE CLOSED] {symbol} | Close: {close_price}")
+                    open_, high, low, close = (
+                        float(kline.get("o")), float(kline.get("h")),
+                        float(kline.get("l")), float(kline.get("c")),
+                    )
+                    volume = float(kline.get("v"))
+
+                    self.quality_guard.validate_candle(symbol, open_, high, low, close, volume)
+                    logger.info(f"[CANDLE CLOSED] {symbol} | Close: {close}")
 
                     candle_event = CandleEvent(
                         symbol=symbol,
                         interval=kline.get("i"),
-                        open=float(kline.get("o")),
-                        high=float(kline.get("h")),
-                        low=float(kline.get("l")),
-                        close=close_price,
-                        volume=float(kline.get("v")),
+                        open=open_, high=high, low=low, close=close,
+                        volume=volume,
                         is_closed=True,
                         timestamp=datetime.utcfromtimestamp(kline.get("T", 0) / 1000.0),
                     )
@@ -191,87 +262,39 @@ class TradingEngine:
                     await self.aggregator.add_candle(candle_event)
                     signals = await self.feature_engine.process_candle(candle_event)
                     for signal in signals:
-                        await self.execute_signal(signal)
+                        await self.order_manager.submit_entry(signal)
+                        await self._notify_signal(signal)
 
+        except DataQualityError as e:
+            logger.warning(f"Data quality check failed, message dropped: {e}")
         except Exception as e:
             logger.error(f"Error processing WS message: {e}")
 
-    async def execute_signal(self, signal: SignalEvent):
-        """Routes a generated signal through Risk Management, Broker, and Database."""
-        logger.info(
-            f"🚨 [SIGNAL] {signal.symbol} | {signal.side.value} | {signal.strategy_id}"
-        )
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    async def start(self):
+        """Initializes background tasks and opens the WebSocket connection."""
+        self.is_running = True
+        logger.info(f"Starting Trading Engine | Mode: {settings.TRADING_MODE} | Testnet: {settings.BINANCE_TESTNET}")
+        logger.info(f"Subscribed Symbols: {self.symbols}")
 
-        qty   = signal.suggested_quantity or 0.01
-        price = signal.suggested_price    or 1.0
+        await self.broker.start()
 
-        try:
-            self.risk_manager.validate_signal(signal.symbol, price, qty)
+        # Startup recovery: seed the position ledger from the DB (the
+        # authoritative source of truth for both paper and live) before a
+        # single new signal is processed, then resolve any order left
+        # ambiguous by a prior crash or broker timeout.
+        await self.position_store.load_from_db()
+        await self.order_manager.resolve_stale_orders()
 
-            client_order_id = IdempotencyKeyGenerator.generate_client_order_id(
-                strategy_id=signal.strategy_id,
-                symbol=signal.symbol,
-                side=signal.side,
-            )
+        asyncio.create_task(self.aggregator.run_periodic_flush())
+        asyncio.create_task(self._sync_strategy_configs())
+        asyncio.create_task(self._poll_kill_switch_flag())
+        asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
+        asyncio.create_task(self._periodic_reconciliation())
 
-            response = await self.broker.place_order(
-                symbol=signal.symbol,
-                side=signal.side.value,
-                order_type=signal.order_type.value,
-                quantity=qty,
-                client_order_id=client_order_id,
-            )
-            logger.info(f"✅ [ORDER PLACED] {response}")
-
-            # Use the state machine to validate NEW → FILLED before persisting.
-            # If the broker ever returns a non-filled state in future, transition()
-            # will raise ExecutionError here rather than writing corrupt status to DB.
-            final_status = OrderStateMachine.transition(
-                OrderStatus.NEW, OrderStatus.FILLED
-            )
-
-            async with httpx.AsyncClient() as client:
-                try:
-                    await client.post("http://localhost:8000/api/internal/log", json={
-                        "level": "SUCCESS",
-                        "message": f"{signal.symbol} {signal.side.value} {qty} @ ${price}",
-                    })
-                    await client.post("http://localhost:8000/api/internal/signal", json={
-                        "symbol":     signal.symbol,
-                        "side":       signal.side.value,
-                        "strategy":   signal.strategy_id,
-                        "price":      price,
-                        "confidence": signal.confidence,
-                    })
-                except Exception:
-                    pass
-
-            try:
-                await self.session.execute(text("""
-                    INSERT INTO order_executions
-                        (client_order_id, strategy_id, symbol, side, order_type,
-                         price, quantity, status, timestamp)
-                    VALUES
-                        (:client_order_id, :strategy_id, :symbol, :side, :order_type,
-                         :price, :quantity, :status, :timestamp)
-                """), {
-                    "client_order_id": client_order_id,
-                    "strategy_id":     signal.strategy_id,
-                    "symbol":          signal.symbol,
-                    "side":            signal.side.value,
-                    "order_type":      signal.order_type.value,
-                    "price":           price,
-                    "quantity":        qty,
-                    "status":          final_status.value,   # state-machine validated
-                    "timestamp":       datetime.utcnow(),
-                })
-                await self.session.commit()
-            except Exception as db_err:
-                logger.error(f"Failed to save execution to DB: {db_err}")
-                await self.session.rollback()
-
-        except Exception as e:
-            logger.error(f"❌ [EXECUTION BLOCKED] {signal.symbol}: {e}")
+        await self.ws_adapter.connect(self.handle_message)
 
     async def _sync_strategy_configs(self):
         """Periodically fetches updated bot constraints from the database."""
@@ -284,19 +307,6 @@ class TradingEngine:
                         logger.error(f"Config sync failed for {strategy.strategy_id}: {e}")
             await asyncio.sleep(60)
 
-    async def start(self):
-        """Initializes background tasks and opens the WebSocket connection."""
-        self.is_running = True
-        logger.info(f"Starting Trading Engine | Testnet: {settings.BINANCE_TESTNET}")
-        logger.info(f"Subscribed Symbols: {self.symbols}")
-
-        asyncio.create_task(self.aggregator.run_periodic_flush())
-        asyncio.create_task(self._sync_strategy_configs())
-        asyncio.create_task(self._poll_kill_switch_flag())
-        asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
-
-        await self.ws_adapter.connect(self.handle_message)
-
     async def stop(self):
         """Gracefully shuts down the engine."""
         logger.info("Initiating graceful shutdown...")
@@ -304,7 +314,9 @@ class TradingEngine:
         self.ws_adapter.stop()
         self.aggregator.stop()
         await self.aggregator.flush()
-        await self.session.close()
+        await self.broker.stop()
+        if self._http_client is not None:
+            await self._http_client.aclose()
         logger.info("Shutdown complete.")
 
 

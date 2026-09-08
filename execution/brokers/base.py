@@ -1,0 +1,80 @@
+from abc import ABC, abstractmethod
+from typing import Any, Awaitable, Callable, Dict, List, Optional
+
+from core.models.events import ExecutionReportEvent
+
+ExecutionReportHandler = Callable[[ExecutionReportEvent], Awaitable[None]]
+
+
+class BrokerClient(ABC):
+    """
+    The one interface every broker implementation (paper or live) must
+    satisfy so the OMS (execution/oms/order_manager.py) never needs to
+    know or care which one it's talking to. This is what makes flipping
+    `settings.TRADING_MODE` from "paper" to "live" a configuration change
+    instead of a rewrite: PaperBrokerClient and BinanceRestClient both
+    speak this exact contract, including delivering fills as
+    ExecutionReportEvent objects through the same callback shape.
+    """
+
+    def set_execution_report_handler(self, handler: ExecutionReportHandler) -> None:
+        """Registers the callback the broker invokes on every fill/cancel/reject."""
+        self._execution_report_handler = handler
+
+    async def _emit_execution_report(self, event: ExecutionReportEvent) -> None:
+        handler = getattr(self, "_execution_report_handler", None)
+        if handler is not None:
+            await handler(event)
+
+    async def start(self) -> None:
+        """Lifecycle hook: open any persistent connection (e.g. a live user-data-stream)."""
+        return None
+
+    async def stop(self) -> None:
+        """Lifecycle hook: close any persistent connection."""
+        return None
+
+    @abstractmethod
+    async def place_order(
+        self,
+        symbol: str,
+        side: str,
+        order_type: str,
+        quantity: float,
+        client_order_id: str,
+        price: Optional[float] = None,
+        stop_price: Optional[float] = None,
+        reduce_only: bool = False,
+    ) -> Dict[str, Any]:
+        """Routes a new order. Returns the raw exchange-shaped acknowledgement."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def cancel_order(self, symbol: str, client_order_id: str) -> Dict[str, Any]:
+        """Cancels a single order by client_order_id."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def cancel_all_orders(self, symbol: str) -> List[Dict[str, Any]]:
+        """Cancels every open order for a symbol."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def get_order(self, symbol: str, client_order_id: str) -> Optional[Dict[str, Any]]:
+        """Queries the current state of one order — the ambiguity-resolution primitive."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def get_open_orders(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Lists all currently open orders, for reconciliation against the DB."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def get_positions(self) -> List[Dict[str, Any]]:
+        """Lists current broker-side positions, for reconciliation against the DB."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def get_account_balance(self) -> Dict[str, Any]:
+        """Returns account equity/available balance."""
+        raise NotImplementedError

@@ -12,11 +12,11 @@ from core.logging import setup_logger
 from risk.kill_switch import EmergencyKillSwitch
 from execution.brokers.binance_rest import BinanceRestClient
 from core.ws_manager import manager
-from apps.api.dependencies import get_db_session, get_current_settings, verify_local_access
+from apps.api.dependencies import get_db_session, get_current_settings, verify_local_access, verify_api_key
 
 logger = setup_logger("APIServer")
 
-app = FastAPI(title="Quant Nexus API", version="2.5.0")
+app = FastAPI(title="Quant Nexus API", version="2.6.0")
 
 # --- MIDDLEWARE & CORS ---
 ALLOWED_ORIGINS = [
@@ -32,19 +32,27 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-Requested-With"],
+    allow_headers=["Content-Type", "Authorization", "X-Requested-With", "X-API-Key"],
 )
 
 # --- GLOBAL CLIENTS ---
-rest_client = BinanceRestClient()
-kill_switch = EmergencyKillSwitch(rest_client)
+# Best-effort, redundant fast-path for emergency-stop cancels only (see
+# trigger_emergency_stop below) — NOT the authoritative kill-switch path.
+# The authoritative path is: set the DB flag here -> trading_engine's
+# _poll_kill_switch_flag picks it up within 5s -> its own
+# EmergencyKillSwitch (attached to the real OrderManager) cancels orders
+# AND flattens positions correctly, because it's the process that
+# actually owns the broker/position state.
+_rest_client = BinanceRestClient()
+_kill_switch = EmergencyKillSwitch(_rest_client)
 
-# --- IN-MEMORY BOT STATE ---
-ACTIVE_BOTS = [
-    {"id": 1, "name": "EMA Trend BTC",  "pair": "BTCUSDT", "strategy": "EMA_CROSS_V1",   "status": "Running", "pnl": "+$0.00", "winRate": "0.0%", "trades": 0, "perf": 0, "pnlColor": "text-slate-500", "barColor": "bg-emerald-500", "badgeColor": "bg-orange-500", "iconStr": "₿"},
-    {"id": 2, "name": "EMA Trend ETH",  "pair": "ETHUSDT", "strategy": "EMA_CROSS_V1",   "status": "Running", "pnl": "+$0.00", "winRate": "0.0%", "trades": 0, "perf": 0, "pnlColor": "text-slate-500", "barColor": "bg-emerald-500", "badgeColor": "bg-blue-500",   "iconStr": "Ξ"},
-    {"id": 3, "name": "EMA Trend SOL",  "pair": "SOLUSDT", "strategy": "EMA_CROSS_V1",   "status": "Running", "pnl": "+$0.00", "winRate": "0.0%", "trades": 0, "perf": 0, "pnlColor": "text-slate-500", "barColor": "bg-emerald-500", "badgeColor": "bg-purple-500", "iconStr": "◎"},
-    {"id": 4, "name": "Scalper Pro BTC","pair": "BTCUSDT", "strategy": "SCALPER_PRO_V1", "status": "Running", "pnl": "+$0.00", "winRate": "0.0%", "trades": 0, "perf": 0, "pnlColor": "text-slate-500", "barColor": "bg-emerald-500", "badgeColor": "bg-red-500",    "iconStr": "⚡"},
+# --- STATIC BOT METADATA (display-only; status/pnl/trades are computed
+# fresh from the DB on every GET /api/bots — see get_active_bots) ---
+BOT_METADATA = [
+    {"id": 1, "name": "EMA Trend BTC",   "pair": "BTCUSDT", "strategy": "EMA_CROSS_V1",   "iconStr": "₿", "badgeColor": "bg-orange-500"},
+    {"id": 2, "name": "EMA Trend ETH",   "pair": "ETHUSDT", "strategy": "EMA_CROSS_V1",   "iconStr": "Ξ", "badgeColor": "bg-blue-500"},
+    {"id": 3, "name": "EMA Trend SOL",   "pair": "SOLUSDT", "strategy": "EMA_CROSS_V1",   "iconStr": "◎", "badgeColor": "bg-purple-500"},
+    {"id": 4, "name": "Scalper Pro BTC", "pair": "BTCUSDT", "strategy": "SCALPER_PRO_V1", "iconStr": "⚡", "badgeColor": "bg-red-500"},
 ]
 
 # --- PYDANTIC MODELS ---
@@ -73,7 +81,7 @@ class LogMessage(BaseModel):
     level: str
     message: str
 
-# --- WEBSOCKET MANAGER ---
+# --- WEBSOCKET MANAGER (dashboard log console) ---
 class LogConnectionManager:
     def __init__(self):
         self.active_connections: list[WebSocket] = []
@@ -123,13 +131,13 @@ async def market_data_websocket(websocket: WebSocket):
     except WebSocketDisconnect:
         manager.disconnect(websocket)
 
-# --- INTERNAL ROUTES (used by the trading engine worker) ---
-@app.post("/api/internal/tick")
+# --- INTERNAL ROUTES (used by the trading engine worker only) ---
+@app.post("/api/internal/tick", dependencies=[Depends(verify_local_access)])
 async def receive_internal_tick(data: dict):
     await manager.broadcast({"type": "TICK", "data": data})
     return {"status": "broadcasted"}
 
-@app.post("/api/internal/signal")
+@app.post("/api/internal/signal", dependencies=[Depends(verify_local_access)])
 async def receive_internal_signal(payload: SignalPayload):
     import time
     tp_mult = 1.02 if payload.side == "BUY" else 0.98
@@ -141,6 +149,10 @@ async def receive_internal_signal(payload: SignalPayload):
         "time":      datetime.utcnow().strftime("%H:%M:%S"),
         "side":      payload.side.upper(),
         "entry":     f"${payload.price:,.2f}",
+        # Display-only approximation for the "recent signals" feed — the
+        # REAL TP/SL levels actually placed as bracket orders are computed
+        # per-position from bot_configs by execution/oms/order_manager.py
+        # and are what appears in /api/positions.
         "tp":        f"${payload.price * tp_mult:,.2f}",
         "sl":        f"${payload.price * sl_mult:,.2f}",
         "conf":      int(payload.confidence * 100),
@@ -155,7 +167,7 @@ async def receive_internal_signal(payload: SignalPayload):
 async def get_live_signals():
     return RECENT_SIGNALS
 
-@app.post("/api/internal/log")
+@app.post("/api/internal/log", dependencies=[Depends(verify_local_access)])
 async def receive_internal_log(log: LogMessage):
     await log_manager.broadcast({
         "timestamp": datetime.utcnow().strftime("%H:%M:%S"),
@@ -170,8 +182,13 @@ async def startup_event():
     # startup_event is an event hook — Depends() cannot be used here,
     # so we open the session manually just for this initialisation step.
     cfg: Settings = get_current_settings()
-    logger.info(f"Starting API Server on {cfg.API_HOST}:{cfg.API_PORT}")
-    logger.info(f"Testnet Mode: {cfg.BINANCE_TESTNET}")
+    logger.info(f"Starting API Server on {cfg.API_HOST}:{cfg.API_PORT} | Mode: {cfg.TRADING_MODE}")
+    if not cfg.INTERNAL_API_KEY:
+        logger.warning(
+            "INTERNAL_API_KEY is not set — every mutating dashboard endpoint "
+            "(bot actions, settings, emergency stop/reset) will refuse requests "
+            "until it is configured in .env."
+        )
 
     async with AsyncSessionLocal() as session:
         try:
@@ -180,9 +197,15 @@ async def startup_event():
                 VALUES ('kill_switch_active', FALSE)
                 ON CONFLICT (key) DO NOTHING
             """))
+            for bot in BOT_METADATA:
+                await session.execute(text("""
+                    INSERT INTO bot_status (bot_id, status, updated_at)
+                    VALUES (:bot_id, 'Running', NOW())
+                    ON CONFLICT (bot_id) DO NOTHING
+                """), {"bot_id": bot["id"]})
             await session.commit()
         except Exception as e:
-            logger.warning(f"Could not initialise system_flags row: {e}")
+            logger.warning(f"Could not initialise system_flags/bot_status rows: {e}")
 
 # --- EXTERNAL API ROUTES (used by the React dashboard) ---
 @app.get("/api/health")
@@ -190,7 +213,7 @@ async def health_check(
     session: AsyncSession = Depends(get_db_session),
     cfg:     Settings     = Depends(get_current_settings),
 ):
-    db_flag = kill_switch.is_active
+    db_flag = _kill_switch.is_active
     try:
         result = await session.execute(
             text("SELECT value FROM system_flags WHERE key = 'kill_switch_active'")
@@ -205,14 +228,56 @@ async def health_check(
         "status":            "ok",
         "kill_switch_active": db_flag,
         "version":           app.version,
+        "trading_mode":      cfg.TRADING_MODE,
         "environment":       "testnet" if cfg.BINANCE_TESTNET else "production",
     }
 
 @app.get("/api/bots")
-async def get_active_bots():
-    return ACTIVE_BOTS
+async def get_active_bots(session: AsyncSession = Depends(get_db_session)):
+    """
+    Merges static display metadata with live status (bot_status table —
+    the same table the trading engine polls) and real performance figures
+    computed from the position ledger. Previously pnl/winRate/trades were
+    hardcoded literals that never changed no matter what the bot actually
+    did, and status lived only in this process's memory (reset to
+    "Running" on every API restart) instead of the shared DB table.
+    """
+    status_rows = await session.execute(text("SELECT bot_id, status FROM bot_status"))
+    status_by_bot = {row.bot_id: row.status for row in status_rows}
 
-@app.post("/api/bots/{bot_id}/action")
+    perf_rows = await session.execute(text("""
+        SELECT
+            bot_id,
+            COUNT(*) FILTER (WHERE status = 'CLOSED') AS closed_trades,
+            COUNT(*) FILTER (WHERE status = 'CLOSED' AND realized_pnl > 0) AS wins,
+            COALESCE(SUM(realized_pnl) FILTER (WHERE status = 'CLOSED'), 0) AS total_pnl
+        FROM positions
+        GROUP BY bot_id
+    """))
+    perf_by_bot = {row.bot_id: row for row in perf_rows}
+
+    bots = []
+    for meta in BOT_METADATA:
+        bot_id = meta["id"]
+        perf = perf_by_bot.get(bot_id)
+        total_pnl = float(perf.total_pnl) if perf else 0.0
+        closed_trades = int(perf.closed_trades) if perf else 0
+        wins = int(perf.wins) if perf else 0
+        win_rate = (wins / closed_trades * 100) if closed_trades else 0.0
+
+        bots.append({
+            **meta,
+            "status":    status_by_bot.get(bot_id, "Running"),
+            "pnl":       f"{'+' if total_pnl >= 0 else '-'}${abs(total_pnl):,.2f}",
+            "pnlColor":  "text-emerald-500" if total_pnl > 0 else ("text-red-500" if total_pnl < 0 else "text-slate-500"),
+            "winRate":   f"{win_rate:.1f}%",
+            "trades":    closed_trades,
+            "perf":      round(win_rate),
+            "barColor":  "bg-emerald-500" if total_pnl >= 0 else "bg-red-500",
+        })
+    return bots
+
+@app.post("/api/bots/{bot_id}/action", dependencies=[Depends(verify_api_key)])
 async def manage_bot(
     bot_id:  int,
     request: BotActionRequest,
@@ -221,33 +286,26 @@ async def manage_bot(
     valid_actions = ["start", "pause", "stop"]
     if request.action not in valid_actions:
         raise HTTPException(status_code=400, detail=f"Invalid action. Must be one of {valid_actions}")
-    if kill_switch.is_active and request.action == "start":
+    if _kill_switch.is_active and request.action == "start":
         raise HTTPException(status_code=403, detail="Cannot start bot while Emergency Kill Switch is active.")
+    if not any(b["id"] == bot_id for b in BOT_METADATA):
+        return {"status": "error", "message": "Bot not found"}
 
     status_map = {"start": "Running", "pause": "Paused", "stop": "Stopped"}
     new_status = status_map[request.action]
 
-    bot_found = False
-    for bot in ACTIVE_BOTS:
-        if bot["id"] == bot_id:
-            bot["status"] = new_status
-            bot_found = True
-            break
-
-    if not bot_found:
-        return {"status": "error", "message": "Bot not found"}
-
-    try:
-        await session.execute(text("""
-            INSERT INTO bot_status (bot_id, status, updated_at)
-            VALUES (:bot_id, :status, NOW())
-            ON CONFLICT (bot_id) DO UPDATE
-                SET status     = EXCLUDED.status,
-                    updated_at = EXCLUDED.updated_at
-        """), {"bot_id": bot_id, "status": new_status})
-        await session.commit()
-    except Exception as e:
-        logger.error(f"Failed to write bot status for bot {bot_id}: {e}")
+    # bot_status is the single source of truth for a bot's run-state —
+    # the trading engine's _poll_bot_commands() reads this same table,
+    # and GET /api/bots reads it too, so there is no separate in-memory
+    # copy left to drift out of sync on an API process restart.
+    await session.execute(text("""
+        INSERT INTO bot_status (bot_id, status, updated_at)
+        VALUES (:bot_id, :status, NOW())
+        ON CONFLICT (bot_id) DO UPDATE
+            SET status     = EXCLUDED.status,
+                updated_at = EXCLUDED.updated_at
+    """), {"bot_id": bot_id, "status": new_status})
+    await session.commit()
 
     return {"status": "success", "new_state": new_status}
 
@@ -284,7 +342,7 @@ async def get_bot_settings(
 
     return defaults
 
-@app.post("/api/bots/{bot_id}/settings")
+@app.post("/api/bots/{bot_id}/settings", dependencies=[Depends(verify_api_key)])
 async def update_bot_settings(
     bot_id:  int,
     payload: BotSettingsPayload,
@@ -313,36 +371,46 @@ async def update_bot_settings(
     return {"status": "success"}
 
 @app.get("/api/portfolio/performance")
-async def get_portfolio_performance(session: AsyncSession = Depends(get_db_session)):
+async def get_portfolio_performance(
+    session: AsyncSession = Depends(get_db_session),
+    cfg:     Settings     = Depends(get_current_settings),
+):
+    """
+    Real cumulative-equity curve built from closed positions' realized
+    PnL. Previously this queried `WHERE status = 'filled'` (lowercase)
+    against an uppercase-stored enum, so it always matched zero rows and
+    silently fell back to a fully fabricated, ever-rising synthetic
+    series — the chart looked alive even with zero real trading activity.
+    """
     result = await session.execute(text("""
-        SELECT DATE(timestamp) as date, SUM(price * quantity) as volume
-        FROM order_executions
-        WHERE status = 'filled'
-        GROUP BY DATE(timestamp)
-        ORDER BY date ASC LIMIT 30
+        SELECT DATE(closed_at) as date, SUM(realized_pnl) as daily_pnl
+        FROM positions
+        WHERE status = 'CLOSED' AND closed_at IS NOT NULL
+        GROUP BY DATE(closed_at)
+        ORDER BY date ASC
     """))
     rows = result.mappings().fetchall()
 
     if not rows:
-        base_date = datetime.utcnow() - timedelta(days=7)
-        return [
-            {"date": (base_date + timedelta(days=i)).strftime("%b %d"), "net": 10000 + (i * 150)}
-            for i in range(7)
-        ]
+        # Honest fallback: a flat line at the starting balance, not a
+        # fabricated rising curve implying trades that never happened.
+        today = datetime.utcnow().date()
+        return [{"date": today.strftime("%b %d"), "net": cfg.INITIAL_PAPER_BALANCE}]
 
+    equity = cfg.INITIAL_PAPER_BALANCE
     chart_data = []
-    base_equity = 10000.0
     for row in rows:
-        base_equity += float(row["volume"]) * 0.01
-        chart_data.append({"date": row["date"].strftime("%b %d"), "net": round(base_equity, 2)})
+        equity += float(row["daily_pnl"])
+        chart_data.append({"date": row["date"].strftime("%b %d"), "net": round(equity, 2)})
     return chart_data
 
 @app.get("/api/trades")
 async def get_recent_trades(session: AsyncSession = Depends(get_db_session)):
     try:
         result = await session.execute(text("""
-            SELECT id, symbol, side, price, quantity, status, created_at as timestamp
+            SELECT id, symbol, side, price, avg_fill_price, quantity, status, created_at as timestamp
             FROM order_executions
+            WHERE status = 'FILLED'
             ORDER BY created_at DESC LIMIT 20
         """))
         rows = result.mappings().fetchall()
@@ -354,7 +422,7 @@ async def get_recent_trades(session: AsyncSession = Depends(get_db_session)):
                 "icon":   row["symbol"][0],
                 "iconBg": "bg-indigo-500/20 text-indigo-500",
                 "side":   row["side"].upper(),
-                "entry":  f"${float(row['price']):,.2f}",
+                "entry":  f"${float(row['avg_fill_price'] or row['price']):,.2f}",
                 "exit":   "—",
                 "pnl":    "—",
                 "status": row["status"].capitalize(),
@@ -370,15 +438,17 @@ async def get_recent_trades(session: AsyncSession = Depends(get_db_session)):
 async def get_orders(session: AsyncSession = Depends(get_db_session)):
     try:
         result = await session.execute(text("""
-            SELECT id, symbol, side, order_type, price, quantity, status, created_at as timestamp
+            SELECT id, symbol, side, order_type, price, avg_fill_price, quantity,
+                   filled_quantity, status, created_at as timestamp
             FROM order_executions
             ORDER BY created_at DESC LIMIT 50
         """))
         orders = []
         for row in result.mappings().fetchall():
-            total_val  = float(row["price"]) * float(row["quantity"])
+            display_price = float(row["avg_fill_price"] or row["price"])
+            total_val  = display_price * float(row["quantity"])
             status     = row["status"].capitalize()
-            filled_pct = 100 if status == "Filled" else (0 if status in ["Cancelled", "Canceled"] else 50)
+            filled_pct = round((float(row["filled_quantity"] or 0) / float(row["quantity"])) * 100) if row["quantity"] else 0
             orders.append({
                 "id":        row["id"],
                 "date":      row["timestamp"].strftime("%b %d, %Y") if row["timestamp"] else "Today",
@@ -387,7 +457,7 @@ async def get_orders(session: AsyncSession = Depends(get_db_session)):
                 "icon":      "bg-indigo-500",
                 "type":      row["order_type"].capitalize(),
                 "side":      row["side"].upper(),
-                "price":     f"${float(row['price']):,.2f}",
+                "price":     f"${display_price:,.2f}",
                 "amount":    f"{float(row['quantity'])}",
                 "filledPct": filled_pct,
                 "total":     f"${total_val:,.2f}",
@@ -400,24 +470,54 @@ async def get_orders(session: AsyncSession = Depends(get_db_session)):
 
 @app.get("/api/positions")
 async def get_active_positions(session: AsyncSession = Depends(get_db_session)):
+    """
+    Reads the real position ledger (positions table, status=OPEN) rather
+    than deriving exposure from order_executions summed across every
+    status — the old query counted NEW/REJECTED/CANCELED quantities as
+    if they were live exposure.
+    """
     try:
         result = await session.execute(text("""
-            SELECT
-                symbol,
-                SUM(CASE WHEN side = 'BUY' THEN quantity ELSE -quantity END) as net_qty,
-                AVG(price) as avg_entry
-            FROM order_executions
-            GROUP BY symbol
-            HAVING SUM(CASE WHEN side = 'BUY' THEN quantity ELSE -quantity END) != 0
+            SELECT id, bot_id, strategy_id, symbol, side, size, avg_entry_price,
+                   take_profit_price, stop_loss_price, opened_at
+            FROM positions
+            WHERE status = 'OPEN'
+            ORDER BY opened_at DESC
         """))
-        return [
-            {
-                "symbol":    row["symbol"],
-                "net_qty":   float(row["net_qty"]),
-                "avg_entry": float(row["avg_entry"]),
-            }
-            for row in result.mappings().fetchall()
-        ]
+        positions = []
+        for row in result.mappings().fetchall():
+            price_row = await session.execute(text("""
+                SELECT close FROM candlesticks WHERE symbol = :symbol ORDER BY timestamp DESC LIMIT 1
+            """), {"symbol": row["symbol"]})
+            mark = price_row.scalar()
+            mark_price = float(mark) if mark is not None else float(row["avg_entry_price"])
+
+            entry = float(row["avg_entry_price"])
+            size = float(row["size"])
+            is_long = row["side"] == "LONG"
+            unrealized = (mark_price - entry) * size if is_long else (entry - mark_price) * size
+
+            positions.append({
+                # net_qty/avg_entry: field names the existing dashboard
+                # (apps/frontend/react-dashboard-light.html) already reads
+                # and derives long/short from the sign of net_qty itself.
+                "symbol":          row["symbol"],
+                "net_qty":         size if is_long else -size,
+                "avg_entry":       entry,
+                # Additional fields for future dashboard use / API consumers.
+                "id":              row["id"],
+                "bot_id":          row["bot_id"],
+                "strategy_id":     row["strategy_id"],
+                "side":            row["side"],
+                "size":            size,
+                "avg_entry_price": entry,
+                "mark_price":      mark_price,
+                "unrealized_pnl":  round(unrealized, 4),
+                "take_profit":     row["take_profit_price"],
+                "stop_loss":       row["stop_loss_price"],
+                "opened_at":       row["opened_at"].strftime("%b %d, %H:%M") if row["opened_at"] else None,
+            })
+        return positions
     except Exception as e:
         logger.error(f"Position fetch failed: {e}")
         return []
@@ -426,38 +526,43 @@ async def get_active_positions(session: AsyncSession = Depends(get_db_session)):
 async def trigger_emergency_stop(
     background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_db_session),
-    _:       None        = Depends(verify_local_access),
+    _local:  None        = Depends(verify_local_access),
+    _key:    None        = Depends(verify_api_key),
 ):
     logger.critical("Emergency stop requested via API!")
-    active_symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
-    background_tasks.add_task(kill_switch.trigger_emergency_stop, active_symbols)
+    active_symbols = [b["pair"] for b in BOT_METADATA]
+
+    # Redundant best-effort fast path (see _kill_switch comment above) —
+    # NOT what actually flattens positions. Deliberately does NOT touch
+    # order_executions directly: the old code optimistically marked every
+    # open order CANCELED in the DB regardless of whether the broker call
+    # actually succeeded, which could leave the DB claiming "canceled"
+    # for an order still live at the exchange. The DB is only ever
+    # updated by OrderManager, from a confirmed broker response.
+    background_tasks.add_task(_kill_switch.trigger_emergency_stop, active_symbols)
 
     try:
         await _set_kill_switch_flag(session, active=True)
-        await session.execute(text("""
-            UPDATE order_executions
-            SET status = 'CANCELED'
-            WHERE status NOT IN ('CANCELED', 'FILLED')
-        """))
         await session.commit()
-        logger.info("Kill switch flag set in DB. All open orders marked as cancelled.")
+        logger.info("Kill switch flag set in DB. Trading engine will cancel orders and flatten positions within 5 seconds.")
     except Exception as e:
-        logger.error(f"Failed to update DB on emergency stop: {e}")
+        logger.error(f"Failed to write kill switch flag to DB: {e}")
 
     return {
         "status":           "emergency_stop_activated",
-        "message":          "Kill switch written to DB. Trading engine will halt within 5 seconds.",
+        "message":          "Kill switch written to DB. Trading engine will halt, cancel open orders, and flatten open positions within 5 seconds.",
         "affected_symbols": active_symbols,
     }
 
 @app.post("/api/emergency-reset")
 async def reset_emergency_stop(
     session: AsyncSession = Depends(get_db_session),
-    _:       None        = Depends(verify_local_access),
+    _local:  None        = Depends(verify_local_access),
+    _key:    None        = Depends(verify_api_key),
 ):
     """Deactivates the kill switch. The engine picks up the DB change within 5 seconds."""
     logger.warning("Emergency stop RESET requested via API.")
-    kill_switch.reset()
+    _kill_switch.reset()
 
     try:
         await _set_kill_switch_flag(session, active=False)

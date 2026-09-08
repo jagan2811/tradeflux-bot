@@ -1,10 +1,17 @@
-# core/models/bot_config.py
+# database/models/bot_config.py
 from sqlalchemy import Column, Integer, Float, Boolean
 from database.models.orm_base import Base
 
 class BotConfig(Base):
+    """
+    Per-bot user-configurable constraints (investment amount, grid band,
+    stop-loss/take-profit percentages, auto-compound). Relocated here from
+    core/models/bot_config.py for consistency: core/models holds Pydantic
+    domain models (enums.py, events.py); database/models holds the
+    SQLAlchemy ORM layer.
+    """
     __tablename__ = "bot_configs"
-    
+
     bot_id = Column(Integer, primary_key=True, autoincrement=True, index=True)
     investment_amount = Column(Float, default=10000.0)
     grid_lower = Column(Float, default=25000.0)

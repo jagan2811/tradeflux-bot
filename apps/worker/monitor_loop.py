@@ -1,121 +1,158 @@
 import asyncio
-import time
-from datetime import datetime
+from datetime import date
 
 from sqlalchemy import text
+from sqlalchemy.future import select
 
 from core.logging import setup_logger
 from core.config.settings import settings
 from database.connection import AsyncSessionLocal
-from execution.brokers.binance_rest import BinanceRestClient
-from risk.kill_switch import EmergencyKillSwitch
+from database.repository import TradingRepository
+from database.models.daily_equity import DailyEquitySnapshot
+from database.models.market import Candlestick
 
 logger = setup_logger("MonitorLoop")
 
 
 class SystemMonitor:
     """
-    Background worker loop for periodic systemic checks.
-    Handles account reconciliation, drawdown monitoring, and connection keep-alives.
+    Independent watchdog process for periodic systemic checks: a real,
+    DB-driven daily-drawdown kill switch (replacing the old hardcoded mock
+    balances) and a staleness check on orders that should have already
+    been resolved by the trading engine's own reconciliation loop.
+
+    Deliberately does NOT hold its own broker connection. The DB
+    (order_executions + positions) is the authoritative ledger for both
+    paper and live trading, so this process can watch — and, if needed,
+    trip the shared kill switch flag — even if the trading engine process
+    itself is hung or has crashed. Equity is derived from realized PnL
+    (positions.realized_pnl), total commission paid, and unrealized PnL
+    marked against the latest saved candle close per symbol — all data
+    this process can read independently, without talking to a broker.
     """
-    def __init__(self, symbols: list[str]):
-        self.symbols = [s.upper() for s in symbols]
-        self.rest_client = BinanceRestClient()
-        self.kill_switch = EmergencyKillSwitch(self.rest_client)
 
+    def __init__(self):
         self.is_running = False
-        self.last_listen_key_ping = 0
-        self.listen_key_interval = 30 * 60  # Binance requires a ping every 30-60 minutes
 
-    # ------------------------------------------------------------------
-    # SHARED FLAG HELPER
-    # Writes to the same system_flags table used by api_server.py.
-    # The trading engine's _poll_kill_switch_flag() reads this within 5s
-    # and halts execution — bridging all three processes.
-    # ------------------------------------------------------------------
-    async def _set_kill_switch_flag(self, active: bool):
-        """Write the kill switch state to the shared system_flags table."""
-        async with AsyncSessionLocal() as session:
-            try:
-                await session.execute(text("""
-                    INSERT INTO system_flags (key, value)
-                    VALUES ('kill_switch_active', :val)
-                    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
-                """), {"val": active})
-                await session.commit()
-            except Exception as e:
-                logger.error(f"Failed to write kill switch flag to DB: {e}")
+    @staticmethod
+    async def _get_total_commission(session) -> float:
+        result = await session.execute(text("SELECT COALESCE(SUM(commission_paid), 0) FROM order_executions"))
+        return float(result.scalar() or 0.0)
 
-    async def _keep_alive_user_stream(self):
-        """Pings the Binance User Data Stream listen key to keep it active."""
-        current_time = time.time()
-        if current_time - self.last_listen_key_ping > self.listen_key_interval:
-            try:
-                # In a full implementation, store and ping the active listenKey here
-                # await self.rest_client.ping_listen_key()
-                logger.debug("Successfully pinged Binance User Data Stream listenKey.")
-                self.last_listen_key_ping = current_time
-            except Exception as e:
-                logger.error(f"Failed to ping listenKey: {e}")
+    @staticmethod
+    async def _get_latest_price(session, symbol: str):
+        result = await session.execute(
+            select(Candlestick.close)
+            .where(Candlestick.symbol == symbol)
+            .order_by(Candlestick.timestamp.desc())
+            .limit(1)
+        )
+        row = result.first()
+        return float(row[0]) if row else None
+
+    async def _get_equity(self, session) -> float:
+        repo = TradingRepository(session)
+        realized = await repo.get_realized_pnl_summary()
+        commission = await self._get_total_commission(session)
+
+        unrealized = 0.0
+        for position in await repo.list_open_positions():
+            price = await self._get_latest_price(session, position.symbol)
+            if price is None:
+                continue
+            side = position.side.value if hasattr(position.side, "value") else position.side
+            if side == "LONG":
+                unrealized += (price - position.avg_entry_price) * position.size
+            else:
+                unrealized += (position.avg_entry_price - price) * position.size
+
+        return settings.INITIAL_PAPER_BALANCE + realized - commission + unrealized
+
+    @staticmethod
+    async def _get_or_create_daily_baseline(session, current_equity: float) -> float:
+        today = date.today()
+        snapshot = await session.get(DailyEquitySnapshot, today)
+        if snapshot is None:
+            snapshot = DailyEquitySnapshot(trading_day=today, starting_equity=current_equity)
+            session.add(snapshot)
+            await session.commit()
+            logger.info(f"Recorded new daily equity baseline: ${current_equity:,.2f}")
+            return current_equity
+        return snapshot.starting_equity
+
+    @staticmethod
+    async def _set_kill_switch_flag(session, active: bool):
+        """Writes to the same system_flags table used by api_server.py."""
+        await session.execute(text("""
+            INSERT INTO system_flags (key, value)
+            VALUES ('kill_switch_active', :val)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+        """), {"val": active})
+        await session.commit()
 
     async def _check_global_drawdown(self):
         """
-        Polls current account balance and open positions to calculate total drawdown.
-        Triggers the kill switch (locally + shared DB flag) if daily loss limits are breached.
+        Computes real equity from the DB and compares it against today's
+        recorded starting baseline. Trips the shared kill switch flag on
+        breach — the trading engine's _poll_kill_switch_flag() picks this
+        up within 5s and calls kill_switch.trigger_emergency_stop(), which
+        now also flattens open positions (see risk/kill_switch.py).
         """
         try:
-            # Mocking the account balance fetch.
-            # In production: await self.rest_client.get_account_balance()
-            mock_balance = 10000.0
-            mock_daily_start_balance = 10500.0
+            async with AsyncSessionLocal() as session:
+                current_equity = await self._get_equity(session)
+                baseline = await self._get_or_create_daily_baseline(session, current_equity)
 
-            drawdown_pct = (mock_daily_start_balance - mock_balance) / mock_daily_start_balance
+                if baseline <= 0:
+                    return
 
-            if drawdown_pct >= 0.05:  # 5% hard limit (configurable via RiskEngine)
-                logger.critical(
-                    f"Global Drawdown breached: {drawdown_pct * 100:.2f}%. Activating Kill Switch!"
-                )
-                # 1. Cancel broker orders from this process
-                await self.kill_switch.trigger_emergency_stop(self.symbols)
-
-                # 2. Write shared DB flag so the trading engine process also halts
-                await self._set_kill_switch_flag(active=True)
-
+                drawdown_pct = (baseline - current_equity) / baseline
+                if drawdown_pct >= settings.MAX_DAILY_DRAWDOWN_PCT:
+                    logger.critical(
+                        f"Daily drawdown breached: {drawdown_pct * 100:.2f}% "
+                        f"(baseline=${baseline:,.2f}, current=${current_equity:,.2f}). Activating kill switch!"
+                    )
+                    await self._set_kill_switch_flag(session, active=True)
+                else:
+                    logger.debug(
+                        f"Drawdown check OK: {drawdown_pct * 100:.2f}% "
+                        f"(limit {settings.MAX_DAILY_DRAWDOWN_PCT * 100:.0f}%, equity=${current_equity:,.2f})"
+                    )
         except Exception as e:
             logger.error(f"Error checking global drawdown: {e}")
 
-    async def _reconcile_open_orders(self):
+    async def _check_stale_orders(self):
         """
-        Periodically fetches open orders from the broker to ensure local database
-        state matches actual exchange state (detects dropped WS execution reports).
+        Independent staleness watchdog. The trading engine runs its own
+        reconciliation loop (OrderManager.resolve_stale_orders, every
+        RECONCILE_INTERVAL_SECONDS) — if orders are STILL stale well past
+        that, the engine process itself may be hung, which this separate
+        process can detect and alert on even though it can't fix it.
         """
         try:
-            # For each symbol, fetch open orders and sync with local state machine
-            # active_orders = await self.rest_client.get_all_open_orders(symbol="BTCUSDT")
-            pass
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                stale = await repo.get_stale_orders(older_than_seconds=settings.STALE_ORDER_TIMEOUT_SECONDS * 4)
+                if stale:
+                    logger.critical(
+                        f"{len(stale)} order(s) have been stale for over "
+                        f"{settings.STALE_ORDER_TIMEOUT_SECONDS * 4:.0f}s — the trading engine's own "
+                        f"reconciliation loop should have resolved these by now. It may be hung or down."
+                    )
         except Exception as e:
-            logger.error(f"Error reconciling open orders: {e}")
+            logger.error(f"Error checking stale orders: {e}")
 
     async def run(self):
-        """Main loop executing periodic tasks."""
+        """Main loop executing periodic systemic checks."""
         self.is_running = True
         logger.info("Starting System Monitor Loop...")
 
         while self.is_running:
-            if self.kill_switch.is_active:
-                logger.warning("Kill switch is active. Monitor loop suspending execution logic.")
-                await asyncio.sleep(60)
-                continue
-
-            # Run systemic checks concurrently
             await asyncio.gather(
-                self._keep_alive_user_stream(),
                 self._check_global_drawdown(),
-                self._reconcile_open_orders()
+                self._check_stale_orders(),
             )
-
-            # Sleep before next polling cycle
-            await asyncio.sleep(10)
+            await asyncio.sleep(30)
 
     def stop(self):
         """Gracefully halts the monitor loop."""
@@ -124,9 +161,7 @@ class SystemMonitor:
 
 
 if __name__ == "__main__":
-    target_symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
-    monitor = SystemMonitor(target_symbols)
-
+    monitor = SystemMonitor()
     try:
         asyncio.run(monitor.run())
     except KeyboardInterrupt:

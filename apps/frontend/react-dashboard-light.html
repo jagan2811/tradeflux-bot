@@ -69,7 +69,30 @@
     <div id="root"></div>
 
     <script type="text/babel">
-        const { useState, useEffect } = React;
+        const { useState, useEffect, useRef } = React;
+
+        // --- API KEY (required by the backend on every mutating endpoint:
+        // bot start/pause/stop, settings save, emergency stop/reset — see
+        // apps/api/dependencies.py:verify_api_key). Stored in localStorage
+        // so it survives a page reload; click the key icon in the header
+        // to set it to whatever INTERNAL_API_KEY is configured in .env. ---
+        const API_KEY_STORAGE_KEY = 'nxs_api_key';
+        // In-memory fallback for contexts where localStorage throws (some
+        // browsers/extensions/policies disable DOM storage for local
+        // file:// pages) — without this, an uncaught SecurityError inside
+        // the key-icon's onClick silently kills the click with no visible
+        // error, which looks exactly like "the button doesn't respond".
+        let _apiKeyMemory = '';
+        const getApiKey = () => {
+            try { return localStorage.getItem(API_KEY_STORAGE_KEY) || ''; }
+            catch (e) { return _apiKeyMemory; }
+        };
+        const setApiKey = (key) => {
+            _apiKeyMemory = key || '';
+            try { localStorage.setItem(API_KEY_STORAGE_KEY, key || ''); }
+            catch (e) { console.warn('localStorage unavailable — API key will not persist across page reloads.', e); }
+        };
+        const authHeaders = (extra = {}) => ({ ...extra, 'X-API-Key': getApiKey() });
 
         const signalsData = [
             { time: '22:45:10', symbol: 'BTCUSDT', direction: 'BUY', source: 'EMA_CROSS_V1', conf: '0.85', status: 'Approved' },
@@ -88,6 +111,56 @@
             Strategies: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z"/>,
             Risk: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>,
             Logs: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/>
+        };
+
+        // --- THEMED SELECT ---
+        // A native <select>'s closed box can be themed with normal CSS, but
+        // its open option-list popup is drawn by the OS/browser and mostly
+        // ignores dark-mode styling (it renders with default light
+        // background/blue-highlight regardless of theme). This is a fully
+        // custom dropdown built from a button + absolutely-positioned menu
+        // so every pixel of it — closed and open — follows the app's theme.
+        const ThemedSelect = ({ value, onChange, options, className = '', menuClassName = '' }) => {
+            const [isOpen, setIsOpen] = useState(false);
+            const containerRef = useRef(null);
+            const selected = options.find(o => o.value === value) || options[0];
+
+            useEffect(() => {
+                const handleClickOutside = (e) => {
+                    if (containerRef.current && !containerRef.current.contains(e.target)) {
+                        setIsOpen(false);
+                    }
+                };
+                document.addEventListener('mousedown', handleClickOutside);
+                return () => document.removeEventListener('mousedown', handleClickOutside);
+            }, []);
+
+            return (
+                <div ref={containerRef} className="relative inline-block">
+                    <button
+                        type="button"
+                        onClick={() => setIsOpen(o => !o)}
+                        className={`flex items-center justify-between gap-2 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-800 dark:text-zinc-200 text-sm rounded-xl px-4 py-2 outline-none font-bold cursor-pointer hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors ${className}`}
+                    >
+                        <span>{selected ? selected.label : ''}</span>
+                        <svg className={`w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 transition-transform shrink-0 ${isOpen ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" /></svg>
+                    </button>
+                    {isOpen && (
+                        <div className={`absolute right-0 mt-2 min-w-full w-max bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl shadow-lg dark:shadow-black/40 z-50 overflow-hidden py-1 ${menuClassName}`}>
+                            {options.map(opt => (
+                                <button
+                                    key={opt.value}
+                                    type="button"
+                                    onClick={() => { onChange(opt.value); setIsOpen(false); }}
+                                    className={`w-full text-left px-4 py-2 text-sm font-bold whitespace-nowrap transition-colors ${opt.value === value ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800'}`}
+                                >
+                                    {opt.label}
+                                </button>
+                            ))}
+                        </div>
+                    )}
+                </div>
+            );
         };
 
         // --- COLLAPSIBLE SIDEBAR ---
@@ -171,6 +244,13 @@
                                 <div><div className="text-slate-500 dark:text-zinc-500">Latency</div><div className="text-slate-800 dark:text-zinc-300 font-mono">24ms</div></div>
                                 <div><div className="text-slate-500 dark:text-zinc-500">Time</div><div className="text-slate-800 dark:text-zinc-300 font-mono">{time}</div></div>
                             </div>
+                            <button
+                                onClick={() => { const key = prompt('Internal API Key (must match INTERNAL_API_KEY in .env):', getApiKey()); if (key !== null) setApiKey(key.trim()); }}
+                                title="Set the API key required for bot controls, settings, and emergency stop/reset"
+                                className="flex items-center justify-center w-9 h-9 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-400 border border-slate-200 dark:border-zinc-700 transition-colors"
+                            >
+                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z" /></svg>
+                            </button>
                             <button onClick={toggleTheme} className="flex items-center justify-center w-9 h-9 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-400 border border-slate-200 dark:border-zinc-700 transition-colors">
                                 {theme === 'dark' ? (
                                     <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" /></svg>
@@ -294,7 +374,7 @@
                 try {
                     const res = await fetch(`http://localhost:8000/api/bots/${bot.id}/settings`, {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({
                             investment_amount: parseFloat(form.investment_amount),
                             grid_lower:        parseFloat(form.grid_lower),
@@ -812,7 +892,7 @@
                 try {
                     const res = await fetch(`http://localhost:8000/api/bots/${botId}/action`, {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ action: action })
                     });
                     
@@ -1219,15 +1299,15 @@
                             </div>
                             
                             {/* Symbol Selector */}
-                            <select 
-                                value={selectedSymbol} 
-                                onChange={(e) => setSelectedSymbol(e.target.value)} 
-                                className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-800 dark:text-zinc-200 text-sm rounded-xl px-4 py-2 outline-none font-bold cursor-pointer"
-                            >
-                                <option value="BINANCE:BTCUSDT">BTC / USDT</option>
-                                <option value="BINANCE:ETHUSDT">ETH / USDT</option>
-                                <option value="BINANCE:SOLUSDT">SOL / USDT</option>
-                            </select>
+                            <ThemedSelect
+                                value={selectedSymbol}
+                                onChange={setSelectedSymbol}
+                                options={[
+                                    { value: 'BINANCE:BTCUSDT', label: 'BTC / USDT' },
+                                    { value: 'BINANCE:ETHUSDT', label: 'ETH / USDT' },
+                                    { value: 'BINANCE:SOLUSDT', label: 'SOL / USDT' },
+                                ]}
+                            />
                         </div>
                     </div>
 
@@ -1781,7 +1861,7 @@
                                             setKillModal(false);
                                             try {
                                                 // Update this URL to match the FastAPI route
-                                                const res = await fetch('http://localhost:8000/api/emergency-stop', { method: 'POST' });
+                                                const res = await fetch('http://localhost:8000/api/emergency-stop', { method: 'POST', headers: authHeaders() });
                                                 if (res.ok) {
                                                     showToast('🛑 EMERGENCY STOP ACTIVATED ON BACKEND');
                                                 } else {

@@ -47,3 +47,20 @@ class DataQualityGuard:
             raise DataQualityError(f"Tick data for {symbol} is too old (Drift: {drift}ms)")
 
         return True
+
+    def validate_candle(self, symbol: str, open_: float, high: float, low: float, close: float, volume: float) -> bool:
+        """
+        Sanity-checks a closed candle before it reaches strategies. Previously
+        only ticker messages were validated — a malformed kline payload
+        (e.g. a zero/negative OHLC value from a corrupted message) would
+        flow straight into indicator math unchecked.
+        """
+        if min(open_, high, low, close) <= 0:
+            raise DataQualityError(f"Non-positive OHLC value in candle for {symbol}: O={open_} H={high} L={low} C={close}")
+        if volume < 0:
+            raise DataQualityError(f"Negative volume in candle for {symbol}: {volume}")
+        if high < low:
+            raise DataQualityError(f"Candle high < low for {symbol}: H={high} L={low}")
+        if not (low <= open_ <= high and low <= close <= high):
+            raise DataQualityError(f"Candle open/close outside high/low range for {symbol}: O={open_} H={high} L={low} C={close}")
+        return True

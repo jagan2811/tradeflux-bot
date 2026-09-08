@@ -29,7 +29,6 @@ class EMACrossStrategy(BaseStrategy):
         self.slow_period = slow_period
         # 3× the slow period gives EMA enough history to converge
         self._closes: deque = deque(maxlen=max(slow_period * 3, 50))
-        self.current_position = None
 
     async def on_tick(self, tick: MarketTick) -> Optional[SignalEvent]:
         """Tick-based trading not implemented for this strategy."""
@@ -60,32 +59,42 @@ class EMACrossStrategy(BaseStrategy):
 
         signals = []
 
+        # Only ever propose a new entry while flat. Position state is read
+        # from the OMS's confirmed-fill ledger (self.is_flat()), never
+        # tracked locally — a blocked/rejected/timed-out order can no
+        # longer leave this strategy believing it holds a position it
+        # doesn't. Once in a position, its stop-loss/take-profit brackets
+        # (placed by execution/oms/order_manager.py on fill) are what
+        # close it — an opposite crossover while already in a position is
+        # intentionally ignored rather than used to "reverse", since a
+        # signal-driven reversal bypassed real fill confirmation before.
+        if not self.is_flat():
+            return []
+
         # Bullish crossover
         if prev_fast <= prev_slow and curr_fast > curr_slow:
-            if self.current_position != OrderSide.BUY:
-                self.current_position = OrderSide.BUY
-                signals.append(SignalEvent(
-                    strategy_id=self.strategy_id,
-                    symbol=self.symbol,
-                    side=OrderSide.BUY,
-                    order_type=OrderType.MARKET,
-                    confidence=confidence,
-                    suggested_quantity=0.01,
-                    suggested_price=candle.close,
-                ))
+            signals.append(SignalEvent(
+                strategy_id=self.strategy_id,
+                bot_id=self.bot_id,
+                symbol=self.symbol,
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                confidence=confidence,
+                suggested_quantity=0.01,
+                suggested_price=candle.close,
+            ))
 
         # Bearish crossover
         elif prev_fast >= prev_slow and curr_fast < curr_slow:
-            if self.current_position != OrderSide.SELL:
-                self.current_position = OrderSide.SELL
-                signals.append(SignalEvent(
-                    strategy_id=self.strategy_id,
-                    symbol=self.symbol,
-                    side=OrderSide.SELL,
-                    order_type=OrderType.MARKET,
-                    confidence=confidence,
-                    suggested_quantity=0.01,
-                    suggested_price=candle.close,
-                ))
+            signals.append(SignalEvent(
+                strategy_id=self.strategy_id,
+                bot_id=self.bot_id,
+                symbol=self.symbol,
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                confidence=confidence,
+                suggested_quantity=0.01,
+                suggested_price=candle.close,
+            ))
 
         return signals

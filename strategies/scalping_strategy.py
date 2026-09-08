@@ -112,6 +112,14 @@ class ScalpingStrategy(BaseStrategy):
         if len(self.candles) < self.lookback:
             return []
 
+        # Only ever propose a new entry while flat. Previously this
+        # strategy had NO position-state check at all, so it would
+        # pyramid into a new entry on every consecutive candle that
+        # matched the pattern. Position state is read from the OMS's
+        # confirmed-fill ledger, never tracked locally.
+        if not self.is_flat():
+            return []
+
         # CONSTRAINT CHECK: halt if price breaches the user's grid zone
         if not (self.config["grid_lower"] <= candle.close <= self.config["grid_upper"]):
             return []
@@ -152,6 +160,7 @@ class ScalpingStrategy(BaseStrategy):
             confidence = round(min(1.0, max(0.5, 0.5 * uniformity + 0.5 * rsi_extremity + 0.5)), 4)
             signals.append(SignalEvent(
                 strategy_id=self.strategy_id,
+                bot_id=self.bot_id,
                 symbol=self.symbol,
                 side=OrderSide.BUY,
                 order_type=OrderType.MARKET,
@@ -166,6 +175,7 @@ class ScalpingStrategy(BaseStrategy):
             confidence = round(min(1.0, max(0.5, 0.5 * uniformity + 0.5 * rsi_extremity + 0.5)), 4)
             signals.append(SignalEvent(
                 strategy_id=self.strategy_id,
+                bot_id=self.bot_id,
                 symbol=self.symbol,
                 side=OrderSide.SELL,
                 order_type=OrderType.MARKET,
