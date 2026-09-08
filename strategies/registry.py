@@ -1,0 +1,34 @@
+from typing import Dict, Type, Optional
+from strategies.base_strategy import BaseStrategy
+from strategies.trend_strategy import EMACrossStrategy
+from strategies.scalping_strategy import ScalpingStrategy
+from core.exceptions import ConfigurationError
+
+
+class StrategyRegistry:
+    """Registry pattern to dynamically load and instantiate strategies by name."""
+
+    _strategies: Dict[str, Type[BaseStrategy]] = {
+        "EMA_CROSS_V1":   EMACrossStrategy,
+        "SCALPER_PRO_V1": ScalpingStrategy,
+    }
+
+    @classmethod
+    def register(cls, name: str, strategy_class: Type[BaseStrategy]):
+        """Dynamically register a new strategy at runtime."""
+        cls._strategies[name] = strategy_class
+
+    @classmethod
+    def get_strategy(cls, name: str, symbol: str, **kwargs) -> BaseStrategy:
+        strategy_class = cls._strategies.get(name)
+        if not strategy_class:
+            available = ", ".join(cls._strategies.keys())
+            raise ConfigurationError(
+                f"Strategy '{name}' not found in registry. Available: {available}"
+            )
+        return strategy_class(strategy_id=name, symbol=symbol, **kwargs)
+
+    @classmethod
+    def list_strategies(cls) -> list[str]:
+        """Returns all registered strategy names."""
+        return list(cls._strategies.keys())

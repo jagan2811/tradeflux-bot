@@ -1,0 +1,55 @@
+from pydantic import BaseModel, Field
+from datetime import datetime
+from typing import Optional
+
+from core.models.enums import OrderSide, OrderStatus, OrderType
+
+class MarketTick(BaseModel):
+    """Real-time top-of-book or last trade price update."""
+    symbol: str
+    price: float
+    volume: Optional[float] = 0.0
+    timestamp: datetime = Field(default_factory=datetime.utcnow)
+
+class CandleEvent(BaseModel):
+    """Aggregated OHLCV candlestick data."""
+    symbol: str
+    interval: str
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    is_closed: bool
+    timestamp: datetime
+
+class SignalEvent(BaseModel):
+    """Trade signal emitted by a strategy feature engine."""
+    symbol: str
+    strategy_id: str
+    side: OrderSide
+    order_type: OrderType = OrderType.MARKET
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0, description="AI/Model confidence score")
+    suggested_quantity: Optional[float] = None
+    suggested_price: Optional[float] = None
+    timestamp: datetime = Field(default_factory=datetime.utcnow)
+
+class ExecutionReportEvent(BaseModel):
+    """Callback payload from the broker confirming order state changes."""
+    order_id: str
+    client_order_id: str
+    symbol: str
+    side: OrderSide
+    status: OrderStatus
+    filled_quantity: float
+    average_price: float
+    commission_paid: float = 0.0
+    commission_asset: Optional[str] = None
+    timestamp: datetime = Field(default_factory=datetime.utcnow)
+
+class BotCommandEvent(BaseModel):
+    """Internal system event for starting, stopping, or updating a bot."""
+    bot_id: int
+    command: str  # e.g., "START", "PAUSE", "STOP", "UPDATE_CONFIG"
+    payload: Optional[dict] = None
+    timestamp: datetime = Field(default_factory=datetime.utcnow)
