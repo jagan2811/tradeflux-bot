@@ -117,13 +117,13 @@ class TradingEngine:
         except Exception as e:
             logger.debug(f"Internal API push to {path} failed (non-critical, dashboard-only): {e}")
 
-    async def _maybe_broadcast_tick(self, symbol: str, price: float) -> None:
+    async def _maybe_broadcast_tick(self, symbol: str, price: float, change_pct: float) -> None:
         now = time.monotonic()
         last = self._last_tick_broadcast.get(symbol, 0.0)
         if now - last < _TICK_BROADCAST_INTERVAL_SECONDS:
             return
         self._last_tick_broadcast[symbol] = now
-        await self._post_internal("/api/internal/tick", {"symbol": symbol, "price": price})
+        await self._post_internal("/api/internal/tick", {"symbol": symbol, "price": price, "change_pct": change_pct})
 
     async def _notify_signal(self, signal: SignalEvent) -> None:
         await self._post_internal("/api/internal/log", {
@@ -227,6 +227,11 @@ class TradingEngine:
             if "ticker" in stream_name:
                 symbol = data.get("s")
                 price = float(data.get("c", 0))
+                # Binance's 24hrTicker payload already carries the real
+                # percent change ("P") — previously never extracted, so
+                # the dashboard's ticker bar showed hardcoded, frozen
+                # percentages next to otherwise-live prices.
+                change_pct = float(data.get("P", 0) or 0)
                 event_time = data.get("E") or int(time.time() * 1000)
 
                 self.quality_guard.validate_tick(symbol, price, event_time)
@@ -235,8 +240,8 @@ class TradingEngine:
                 if isinstance(self.broker, PaperBrokerClient):
                     self.broker.update_mock_price(symbol, price)
 
-                await self._maybe_broadcast_tick(symbol, price)
-                logger.debug(f"[TICK] {symbol} @ {price}")
+                await self._maybe_broadcast_tick(symbol, price, change_pct)
+                logger.debug(f"[TICK] {symbol} @ {price} ({change_pct:+.2f}%)")
 
             elif "kline" in stream_name:
                 kline = data.get("k", {})
@@ -322,8 +327,14 @@ class TradingEngine:
 
 
 async def main():
-    symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
-    engine = TradingEngine(symbols=symbols)
+    # BTC/ETH/SOL are what the active strategies trade; the rest are
+    # watchlist-only symbols subscribed purely so the dashboard's ticker
+    # bar can show real prices for coins beyond what the bots trade — no
+    # strategy is registered for them, so FeatureEngine.process_candle's
+    # per-strategy symbol match just skips their candles harmlessly.
+    trading_symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+    watchlist_only_symbols = ["BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT"]
+    engine = TradingEngine(symbols=trading_symbols + watchlist_only_symbols)
     try:
         await engine.start()
     except asyncio.CancelledError:
