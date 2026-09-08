@@ -14,8 +14,11 @@ from core.models.events import CandleEvent, SignalEvent
 from database.connection import AsyncSessionLocal
 
 from market_data.adapters.binance_ws import BinanceWebSocketAdapter
+from market_data.adapters.binance_symbol_validator import symbol_exists_on_binance
 from market_data.ingestion.quality_guard import DataQualityGuard
 from market_data.ingestion.aggregator import EventAggregator
+
+from database.repository import TradingRepository
 
 from features.feature_engine import FeatureEngine
 from strategies.base_strategy import BaseStrategy
@@ -213,6 +216,48 @@ class TradingEngine:
                 logger.error(f"Periodic reconciliation failed: {e}")
 
     # ------------------------------------------------------------------
+    # CUSTOM WATCHLIST POLLING  (dashboard-added ticker symbols)
+    # ------------------------------------------------------------------
+    async def _poll_custom_watchlist(self):
+        """
+        Every 30s, checks for symbols the dashboard has added to (or
+        removed from) the watchlist_symbols table and updates the live WS
+        subscription accordingly. apps/api/api_server.py already validates
+        a symbol's existence before it's ever persisted, so re-validating
+        here is defense-in-depth (e.g. a symbol delisted after being
+        added) rather than the primary safety check.
+        """
+        while self.is_running:
+            try:
+                async with AsyncSessionLocal() as session:
+                    repo = TradingRepository(session)
+                    custom_symbols = await repo.list_watchlist_symbols()
+
+                desired = {s.upper() for s in self.symbols} | {s.upper() for s in custom_symbols}
+                current = {s.upper() for s in self.ws_adapter.symbols}
+
+                if desired != current:
+                    newly_added = desired - current
+                    validated = set()
+                    for symbol in newly_added:
+                        if await symbol_exists_on_binance(symbol):
+                            validated.add(symbol)
+                        else:
+                            logger.warning(
+                                f"Watchlist symbol {symbol} failed Binance validation — "
+                                f"not adding to the live subscription."
+                            )
+                    # Keep whatever's still desired out of the current set
+                    # (drops anything removed from the DB), plus newly
+                    # validated additions.
+                    final_set = (current & desired) | validated
+                    if final_set != current:
+                        self.ws_adapter.update_symbols(sorted(final_set))
+            except Exception as e:
+                logger.error(f"Custom watchlist poll failed: {e}")
+            await asyncio.sleep(30)
+
+    # ------------------------------------------------------------------
     # Market data handling
     # ------------------------------------------------------------------
     async def handle_message(self, msg: dict):
@@ -299,6 +344,7 @@ class TradingEngine:
         asyncio.create_task(self._poll_kill_switch_flag())
         asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
         asyncio.create_task(self._periodic_reconciliation())
+        asyncio.create_task(self._poll_custom_watchlist())   # ← bridges dashboard-added watchlist coins
 
         await self.ws_adapter.connect(self.handle_message)
 

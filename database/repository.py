@@ -8,6 +8,7 @@ from sqlalchemy import update as sa_update, text
 from database.models.market import Candlestick
 from database.models.execution import OrderExecution
 from database.models.position import Position
+from database.models.watchlist import WatchlistSymbol
 from core.models.events import CandleEvent
 from core.models.enums import OrderStatus, PositionStatus
 from core.logging import setup_logger
@@ -190,3 +191,23 @@ class TradingRepository:
         if row:
             return dict(row)
         return {"bot_id": bot_id, **_DEFAULT_BOT_CONFIG}
+
+    # ------------------------------------------------------------------
+    # Custom ticker watchlist symbols (beyond the built-in list)
+    # ------------------------------------------------------------------
+    async def list_watchlist_symbols(self) -> List[str]:
+        result = await self.session.execute(select(WatchlistSymbol.symbol))
+        return [row[0] for row in result.all()]
+
+    async def add_watchlist_symbol(self, symbol: str) -> None:
+        existing = await self.session.get(WatchlistSymbol, symbol)
+        if existing is not None:
+            return
+        self.session.add(WatchlistSymbol(symbol=symbol))
+        await self.session.commit()
+
+    async def remove_watchlist_symbol(self, symbol: str) -> None:
+        existing = await self.session.get(WatchlistSymbol, symbol)
+        if existing is not None:
+            await self.session.delete(existing)
+            await self.session.commit()

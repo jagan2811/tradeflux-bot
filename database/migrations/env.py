@@ -14,6 +14,7 @@ import database.models.position
 import database.models.system
 import database.models.daily_equity
 import database.models.bot_config
+import database.models.watchlist
 
 config = context.config
 

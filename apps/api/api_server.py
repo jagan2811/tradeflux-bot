@@ -7,10 +7,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta
 
 from database.connection import AsyncSessionLocal
+from database.repository import TradingRepository
 from core.config.settings import Settings, settings
 from core.logging import setup_logger
 from risk.kill_switch import EmergencyKillSwitch
 from execution.brokers.binance_rest import BinanceRestClient
+from market_data.adapters.binance_symbol_validator import is_well_formed_symbol, symbol_exists_on_binance
 from core.ws_manager import manager
 from apps.api.dependencies import get_db_session, get_current_settings, verify_local_access, verify_api_key
 
@@ -80,6 +82,9 @@ class BotActionRequest(BaseModel):
 class LogMessage(BaseModel):
     level: str
     message: str
+
+class WatchlistAddPayload(BaseModel):
+    symbol: str
 
 # --- WEBSOCKET MANAGER (dashboard log console) ---
 class LogConnectionManager:
@@ -175,6 +180,39 @@ async def receive_internal_log(log: LogMessage):
         "message":   log.message,
     })
     return {"status": "broadcasted"}
+
+# --- CUSTOM TICKER WATCHLIST ---
+@app.get("/api/watchlist")
+async def get_watchlist(session: AsyncSession = Depends(get_db_session)):
+    """User-added symbols beyond the built-in ticker watchlist (BTC/ETH/SOL/BNB/XRP/DOGE/ADA/AVAX/LINK)."""
+    repo = TradingRepository(session)
+    return {"symbols": await repo.list_watchlist_symbols()}
+
+@app.post("/api/watchlist", dependencies=[Depends(verify_api_key)])
+async def add_watchlist_symbol(
+    payload: WatchlistAddPayload,
+    session: AsyncSession = Depends(get_db_session),
+):
+    symbol = payload.symbol.strip().upper()
+    if not is_well_formed_symbol(symbol):
+        raise HTTPException(status_code=400, detail=f"'{symbol}' doesn't look like a Binance USDT pair (e.g. MATICUSDT).")
+    if not await symbol_exists_on_binance(symbol):
+        raise HTTPException(status_code=400, detail=f"'{symbol}' isn't a recognized Binance Futures symbol.")
+
+    repo = TradingRepository(session)
+    await repo.add_watchlist_symbol(symbol)
+    logger.info(f"Watchlist symbol added: {symbol}")
+    return {"status": "success", "symbol": symbol}
+
+@app.delete("/api/watchlist/{symbol}", dependencies=[Depends(verify_api_key)])
+async def remove_watchlist_symbol(
+    symbol: str,
+    session: AsyncSession = Depends(get_db_session),
+):
+    repo = TradingRepository(session)
+    await repo.remove_watchlist_symbol(symbol.strip().upper())
+    logger.info(f"Watchlist symbol removed: {symbol.upper()}")
+    return {"status": "success"}
 
 # --- LIFECYCLE ---
 @app.on_event("startup")
