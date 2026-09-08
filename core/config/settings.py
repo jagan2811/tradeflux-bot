@@ -60,16 +60,28 @@ class Settings(BaseSettings):
 
     @property
     def binance_rest_base(self) -> str:
-        """Dynamically resolve the REST API base URL based on the environment."""
+        """
+        Dynamically resolve the REST API base URL based on the environment.
+
+        Binance has renamed/migrated Futures Testnet to "Demo Trading":
+        the old testnet.binancefuture.com web UI now hard-redirects to
+        demo.binance.com (which requires logging in with a real Binance
+        account, not the old separate testnet-only signup). Confirmed
+        directly that testnet.binancefuture.com and demo-fapi.binance.com
+        return identical data (same price to the decimal, same
+        timestamp) for the same symbol — same backend, new official
+        hostname. Using the current name here so this doesn't depend on
+        the old alias staying up indefinitely.
+        """
         if self.BINANCE_TESTNET:
-            return "https://testnet.binancefuture.com"
+            return "https://demo-fapi.binance.com"
         return "https://fapi.binance.com"
 
     @property
     def binance_ws_base(self) -> str:
-        """Dynamically resolve the WebSocket API base URL based on the environment."""
+        """Dynamically resolve the WebSocket API base URL based on the environment. See binance_rest_base for why this targets Binance's current "Demo Trading" hostname rather than the old testnet.binancefuture.com alias."""
         if self.BINANCE_TESTNET:
-            return "wss://stream.binancefuture.com/ws"
+            return "wss://demo-fstream.binance.com/ws"
         return "wss://fstream.binance.com/ws"
 
     @property

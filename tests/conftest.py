@@ -1,5 +1,6 @@
 import pytest
 import pytest_asyncio
+from sqlalchemy import text
 
 from database.connection import engine
 from database.models.orm_base import Base
@@ -9,6 +10,12 @@ import database.models.position
 import database.models.system
 import database.models.daily_equity
 import database.models.bot_config
+import database.models.watchlist
+
+# Every DB-touching test uses this bot_id as its "test bot" convention
+# (see test_order_manager_integration.py). Centralized here so cleanup
+# and any future test fixtures agree on it.
+TEST_BOT_ID = 999
 
 
 async def _db_reachable() -> bool:
@@ -28,6 +35,31 @@ async def db_available():
     (e.g. before `docker-compose up -d timescaledb`).
     """
     return await _db_reachable()
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _cleanup_test_bot_rows(db_available):
+    """
+    Guarantees no row tagged with TEST_BOT_ID survives a test run, even on
+    failure — this test suite runs against the same Postgres instance the
+    dashboard reads from (no separate test database), and code under test
+    opens its own short-lived sessions internally (by design — see
+    execution/oms/order_manager.py), so a transaction-rollback-per-test
+    pattern can't reach those commits. Cleaning up by tag after every test
+    is what actually works. Runs unconditionally (not just for tests that
+    request db_session) since a test can still write rows via its own
+    session even without depending on the fixture directly.
+    """
+    yield
+    if not db_available:
+        return
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text("DELETE FROM order_executions WHERE bot_id = :bot_id"), {"bot_id": TEST_BOT_ID})
+            await conn.execute(text("DELETE FROM positions WHERE bot_id = :bot_id"), {"bot_id": TEST_BOT_ID})
+            await conn.execute(text("DELETE FROM bot_configs WHERE bot_id = :bot_id"), {"bot_id": TEST_BOT_ID})
+    except Exception:
+        pass  # tables may not exist yet on a brand-new DB with no migrations applied
 
 
 @pytest_asyncio.fixture
