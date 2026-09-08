@@ -1,4 +1,4 @@
-from datetime import datetime
+import time
 from core.exceptions import DataQualityError
 from core.logging import setup_logger
 
@@ -39,7 +39,15 @@ class DataQualityGuard:
             )
             return True
 
-        current_ts = int(datetime.utcnow().timestamp() * 1000)
+        # time.time() is always a true Unix/UTC timestamp. The previous
+        # implementation used datetime.utcnow().timestamp() — that method
+        # returns a *naive* datetime whose value is UTC, but .timestamp()
+        # on a naive datetime silently assumes it's in *local* time and
+        # converts accordingly. On a UTC+5:30 machine that produced a
+        # permanent, false ~5.5-hour "drift" on every single tick, for
+        # every symbol, rejecting all of them — which meant mark prices
+        # never updated from real data and paper fills used stale defaults.
+        current_ts = int(time.time() * 1000)
         drift = abs(current_ts - exchange_ts)
 
         if drift > self.max_drift_ms:

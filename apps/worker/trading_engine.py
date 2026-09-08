@@ -21,6 +21,7 @@ from features.feature_engine import FeatureEngine
 from strategies.base_strategy import BaseStrategy
 from strategies.trend_strategy import EMACrossStrategy
 from strategies.scalping_strategy import ScalpingStrategy
+from strategies.grid_strategy import GridStrategy
 
 from risk.risk_manager import RiskManager
 from risk.limits import RiskEngine
@@ -64,7 +65,7 @@ class TradingEngine:
         #    bot_id matches the id in ACTIVE_BOTS in api_server.py and bot_status table
         self.active_strategies: List[BaseStrategy] = [
             EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="BTCUSDT", bot_id=1),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="ETHUSDT", bot_id=2),
+            GridStrategy(strategy_id="GRID_V1",            symbol="ETHUSDT", bot_id=2),
             EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="SOLUSDT", bot_id=3),
             ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="BTCUSDT", bot_id=4),
         ]
@@ -226,7 +227,7 @@ class TradingEngine:
             if "ticker" in stream_name:
                 symbol = data.get("s")
                 price = float(data.get("c", 0))
-                event_time = data.get("E") or int(datetime.utcnow().timestamp() * 1000)
+                event_time = data.get("E") or int(time.time() * 1000)
 
                 self.quality_guard.validate_tick(symbol, price, event_time)
                 self.mark_prices[symbol] = price

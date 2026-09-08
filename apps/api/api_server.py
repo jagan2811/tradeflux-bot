@@ -50,7 +50,7 @@ _kill_switch = EmergencyKillSwitch(_rest_client)
 # fresh from the DB on every GET /api/bots — see get_active_bots) ---
 BOT_METADATA = [
     {"id": 1, "name": "EMA Trend BTC",   "pair": "BTCUSDT", "strategy": "EMA_CROSS_V1",   "iconStr": "₿", "badgeColor": "bg-orange-500"},
-    {"id": 2, "name": "EMA Trend ETH",   "pair": "ETHUSDT", "strategy": "EMA_CROSS_V1",   "iconStr": "Ξ", "badgeColor": "bg-blue-500"},
+    {"id": 2, "name": "Grid Trader ETH", "pair": "ETHUSDT", "strategy": "GRID_V1",        "iconStr": "Ξ", "badgeColor": "bg-blue-500"},
     {"id": 3, "name": "EMA Trend SOL",   "pair": "SOLUSDT", "strategy": "EMA_CROSS_V1",   "iconStr": "◎", "badgeColor": "bg-purple-500"},
     {"id": 4, "name": "Scalper Pro BTC", "pair": "BTCUSDT", "strategy": "SCALPER_PRO_V1", "iconStr": "⚡", "badgeColor": "bg-red-500"},
 ]

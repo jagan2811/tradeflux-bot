@@ -72,6 +72,33 @@ async def test_entry_fill_opens_position_and_places_brackets(om):
     assert snap.avg_entry_price == 100.0
     assert snap.take_profit_price == pytest.approx(110.0)
     assert snap.stop_loss_price == pytest.approx(95.0)
+
+
+async def test_signal_supplied_exit_prices_override_config_percentages(om):
+    """
+    A strategy (e.g. the grid strategy) can dictate its own exact TP/SL
+    instead of the bot's stop_loss_pct/take_profit_pct config. This
+    exercises the full path — SignalEvent -> order_executions override
+    columns -> confirmed fill -> bracket placement — against the real DB,
+    not just the in-process unit tests of GridStrategy's own math.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+        take_profit_price=103.0,  # explicit levels, NOT derived from stop_loss_pct=5 / take_profit_pct=10
+        stop_loss_price=98.0,
+    )
+
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    assert snap.take_profit_price == pytest.approx(103.0)
+    assert snap.stop_loss_price == pytest.approx(98.0)
     assert set(broker.resting_orders.keys()) == {
         f"NXS_EXIT_{snap.id}_SL", f"NXS_EXIT_{snap.id}_TP"
     }

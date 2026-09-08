@@ -117,6 +117,8 @@ class OrderManager:
                 "status": OrderStatus.PENDING_NEW,
                 "price": price,
                 "quantity": qty,
+                "override_take_profit_price": signal.take_profit_price,
+                "override_stop_loss_price": signal.stop_loss_price,
             })
 
         logger.info(f"[SIGNAL] {symbol} {signal.side.value} qty={qty} strategy={signal.strategy_id} client_order_id={client_order_id}")
@@ -255,22 +257,43 @@ class OrderManager:
             f"[POSITION OPEN] bot={position.bot_id} {position.symbol} "
             f"{position.side.value} size={position.size} @ {position.avg_entry_price}"
         )
-        await self._place_exit_brackets(position, config)
+        await self._place_exit_brackets(
+            position, config,
+            override_tp=order.override_take_profit_price,
+            override_sl=order.override_stop_loss_price,
+        )
 
-    async def _place_exit_brackets(self, position: Position, config: dict) -> None:
-        sl_pct = float(config.get("stop_loss_pct") or 5.0) / 100.0
-        tp_pct = float(config.get("take_profit_pct") or 10.0) / 100.0
+    async def _place_exit_brackets(
+        self,
+        position: Position,
+        config: dict,
+        override_tp: Optional[float] = None,
+        override_sl: Optional[float] = None,
+    ) -> None:
+        """
+        Computes the two protective bracket orders for a freshly-opened
+        position. Most strategies leave override_tp/override_sl unset and
+        get levels computed from the bot's stop_loss_pct/take_profit_pct
+        config (the original behavior); a strategy that needs an exact
+        price (e.g. the grid strategy's "next grid line up") can dictate
+        it directly via SignalEvent instead.
+        """
         entry = position.avg_entry_price
         is_long = position.side == PositionSide.LONG
+        exit_side = OrderSide.SELL if is_long else OrderSide.BUY
 
-        if is_long:
-            stop_loss_price = entry * (1 - sl_pct)
-            take_profit_price = entry * (1 + tp_pct)
-            exit_side = OrderSide.SELL
+        if override_tp is not None and override_sl is not None:
+            take_profit_price = override_tp
+            stop_loss_price = override_sl
         else:
-            stop_loss_price = entry * (1 + sl_pct)
-            take_profit_price = entry * (1 - tp_pct)
-            exit_side = OrderSide.BUY
+            sl_pct = float(config.get("stop_loss_pct") or 5.0) / 100.0
+            tp_pct = float(config.get("take_profit_pct") or 10.0) / 100.0
+            if is_long:
+                stop_loss_price = entry * (1 - sl_pct)
+                take_profit_price = entry * (1 + tp_pct)
+            else:
+                stop_loss_price = entry * (1 + sl_pct)
+                take_profit_price = entry * (1 - tp_pct)
 
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)

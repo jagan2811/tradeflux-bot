@@ -2,6 +2,7 @@ from typing import Dict, Type, Optional
 from strategies.base_strategy import BaseStrategy
 from strategies.trend_strategy import EMACrossStrategy
 from strategies.scalping_strategy import ScalpingStrategy
+from strategies.grid_strategy import GridStrategy
 from core.exceptions import ConfigurationError
 
 
@@ -11,6 +12,7 @@ class StrategyRegistry:
     _strategies: Dict[str, Type[BaseStrategy]] = {
         "EMA_CROSS_V1":   EMACrossStrategy,
         "SCALPER_PRO_V1": ScalpingStrategy,
+        "GRID_V1":        GridStrategy,
     }
 
     @classmethod

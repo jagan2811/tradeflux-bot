@@ -33,6 +33,13 @@ class SignalEvent(BaseModel):
     confidence: float = Field(default=0.5, ge=0.0, le=1.0, description="AI/Model confidence score")
     suggested_quantity: Optional[float] = None
     suggested_price: Optional[float] = None
+    # Optional explicit exit levels a strategy can dictate itself (e.g. a
+    # grid strategy's "next grid line up") instead of the OMS's default of
+    # computing them from the bot's stop_loss_pct/take_profit_pct config.
+    # Most strategies leave these unset and get the percentage-based
+    # brackets as before — see OrderManager._place_exit_brackets.
+    take_profit_price: Optional[float] = None
+    stop_loss_price: Optional[float] = None
     timestamp: datetime = Field(default_factory=datetime.utcnow)
 
 class ExecutionReportEvent(BaseModel):

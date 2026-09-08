@@ -41,6 +41,14 @@ class OrderExecution(Base):
     # exit order (TP/SL/reversal) to the position it closed.
     position_id = Column(Integer, index=True, nullable=True)
 
+    # A strategy's own explicit exit levels (e.g. a grid strategy's "next
+    # grid line up"), carried from SignalEvent through to fill time so
+    # they survive a restart between order submission and confirmation.
+    # NULL means "use the bot's stop_loss_pct/take_profit_pct config" —
+    # see OrderManager._place_exit_brackets.
+    override_take_profit_price = Column(Float, nullable=True)
+    override_stop_loss_price = Column(Float, nullable=True)
+
     # Populated on REJECTED/EXPIRED so the reason survives for debugging.
     rejection_reason = Column(String(255), nullable=True)
 
