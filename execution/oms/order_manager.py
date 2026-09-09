@@ -457,11 +457,21 @@ class OrderManager:
             if broker_state is None:
                 logger.critical(
                     f"[RECONCILE] {order.client_order_id} is stale and unknown to the broker "
-                    f"— likely never reached the exchange. Flagged for manual review."
+                    f"— likely never reached the exchange. Marking EXPIRED."
                 )
+                # Terminal status is required here, not just a review note --
+                # get_stale_orders() only matches PENDING_NEW/NEW, so leaving
+                # this order in either of those statuses forever means every
+                # future reconciliation cycle re-checks the same confirmed-dead
+                # order against the broker indefinitely (confirmed live: dozens
+                # of these accumulating and getting re-queried every 15s).
                 async with AsyncSessionLocal() as session:
                     repo = TradingRepository(session)
-                    await repo.update_order(order.client_order_id, review_reason="stale: broker has no record of this order")
+                    await repo.update_order(
+                        order.client_order_id,
+                        status=OrderStatus.EXPIRED,
+                        review_reason="stale: broker has no record of this order",
+                    )
                 continue
 
             mapped_status = _map_status(broker_state.get("status"))
