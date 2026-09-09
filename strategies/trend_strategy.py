@@ -2,11 +2,13 @@ from collections import deque
 from typing import Optional, List
 
 import pandas as pd
+from sqlalchemy import text
 
 from core.models.events import CandleEvent, SignalEvent, MarketTick
 from core.models.enums import OrderType, OrderSide
 from strategies.base_strategy import BaseStrategy
 from features.indicators import TechnicalIndicators
+from database.connection import AsyncSessionLocal
 
 
 class EMACrossStrategy(BaseStrategy):
@@ -30,9 +32,23 @@ class EMACrossStrategy(BaseStrategy):
         # 3× the slow period gives EMA enough history to converge
         self._closes: deque = deque(maxlen=max(slow_period * 3, 50))
 
+        # Default fallback, overwritten by refresh_config() from bot_configs.
+        self.config = {"investment_amount": 10000.0}
+
     async def on_tick(self, tick: MarketTick) -> Optional[SignalEvent]:
         """Tick-based trading not implemented for this strategy."""
         return None
+
+    async def refresh_config(self):
+        """Fetches the latest user constraints (investment_amount) from the DB."""
+        async with AsyncSessionLocal() as session:
+            result = await session.execute(
+                text("SELECT * FROM bot_configs WHERE bot_id = :bot_id"),
+                {"bot_id": self.bot_id},
+            )
+            row = result.mappings().fetchone()
+            if row:
+                self.config = dict(row)
 
     async def process_candle(self, candle: CandleEvent) -> List[SignalEvent]:
         # Respect the paused flag set by the engine's bot command poller
@@ -71,6 +87,17 @@ class EMACrossStrategy(BaseStrategy):
         if not self.is_flat():
             return []
 
+        # Size off the configured investment_amount rather than a fixed
+        # unit count — a fixed 0.01 units is a very different notional on
+        # BTC vs. SOL, and on lower-priced symbols was landing below the
+        # exchange's $50 minimum-notional (see risk/limits.py) and getting
+        # rejected outright. Mirrors ScalpingStrategy's 5%-of-investment
+        # convention.
+        trade_capital = self.config["investment_amount"] * 0.05
+        trade_qty = round(trade_capital / candle.close, 6) if candle.close else 0.0
+        if trade_qty <= 0:
+            return []
+
         # Bullish crossover
         if prev_fast <= prev_slow and curr_fast > curr_slow:
             signals.append(SignalEvent(
@@ -80,7 +107,7 @@ class EMACrossStrategy(BaseStrategy):
                 side=OrderSide.BUY,
                 order_type=OrderType.MARKET,
                 confidence=confidence,
-                suggested_quantity=0.01,
+                suggested_quantity=trade_qty,
                 suggested_price=candle.close,
             ))
 
@@ -93,7 +120,7 @@ class EMACrossStrategy(BaseStrategy):
                 side=OrderSide.SELL,
                 order_type=OrderType.MARKET,
                 confidence=confidence,
-                suggested_quantity=0.01,
+                suggested_quantity=trade_qty,
                 suggested_price=candle.close,
             ))
 
