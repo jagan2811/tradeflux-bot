@@ -10,6 +10,7 @@ from core.config.settings import settings
 from core.logging import setup_logger
 from core.exceptions import DataQualityError
 from core.models.events import CandleEvent, SignalEvent
+from core.models.enums import ExitReason
 
 from database.connection import AsyncSessionLocal
 
@@ -205,6 +206,29 @@ class TradingEngine:
             await asyncio.sleep(10)
 
     # ------------------------------------------------------------------
+    # MANUAL CLOSE POLLING  (bridges the dashboard's "Market Close Position" button)
+    # ------------------------------------------------------------------
+    async def _poll_manual_close_requests(self):
+        """
+        Reads positions.close_requested every 5 s. The API process doesn't
+        hold the live broker connection or position store — only this
+        worker process does — so a dashboard-initiated close is flagged in
+        the DB and picked up here, same bridging pattern as
+        _poll_kill_switch_flag and _poll_bot_commands.
+        """
+        while self.is_running:
+            try:
+                async with AsyncSessionLocal() as session:
+                    repo = TradingRepository(session)
+                    position_ids = await repo.list_close_requested_position_ids()
+                for position_id in position_ids:
+                    logger.critical(f"[MANUAL CLOSE] Requested via dashboard for position id={position_id}")
+                    await self.order_manager.close_position(position_id, reason=ExitReason.MANUAL)
+            except Exception as e:
+                logger.error(f"Manual close poll failed: {e}")
+            await asyncio.sleep(5)
+
+    # ------------------------------------------------------------------
     # RECONCILIATION  (resolves orders left ambiguous by a timeout/crash)
     # ------------------------------------------------------------------
     async def _periodic_reconciliation(self):
@@ -343,6 +367,7 @@ class TradingEngine:
         asyncio.create_task(self._sync_strategy_configs())
         asyncio.create_task(self._poll_kill_switch_flag())
         asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
+        asyncio.create_task(self._poll_manual_close_requests())  # ← bridges the "Market Close Position" button
         asyncio.create_task(self._periodic_reconciliation())
         asyncio.create_task(self._poll_custom_watchlist())   # ← bridges dashboard-added watchlist coins
 

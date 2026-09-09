@@ -1652,9 +1652,23 @@
                 return () => clearInterval(interval);
             }, []);
 
-            const handleClosePosition = (symbol) => {
-                // Placeholder hook for Phase 4 JWT execution
-                showToast(`Closing position for ${symbol}... (Requires Phase 4 API Keys)`);
+            const handleClosePosition = async (position) => {
+                try {
+                    const res = await fetch(`http://localhost:8000/api/positions/${position.id}/close`, {
+                        method: 'POST',
+                        headers: authHeaders(),
+                    });
+                    if (res.ok) {
+                        showToast(`Closing ${position.symbol} at market — should reflect within a few seconds.`);
+                    } else if (res.status === 401 || res.status === 403) {
+                        showToast('Closing failed: set the Internal API Key first (top-right key icon).');
+                    } else {
+                        showToast(`Failed to request close for ${position.symbol}.`);
+                    }
+                } catch (err) {
+                    console.error("Close position error:", err);
+                    showToast(`Failed to request close for ${position.symbol}.`);
+                }
             };
 
             return (
@@ -1732,7 +1746,7 @@
                                     </div>
                                     
                                     <button 
-                                        onClick={() => handleClosePosition(pos.symbol)}
+                                        onClick={() => handleClosePosition(pos)}
                                         className="w-full py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 font-bold text-xs hover:bg-red-50 dark:hover:bg-red-900/20 hover:text-red-600 dark:hover:text-red-400 hover:border-red-200 dark:hover:border-red-800 transition-colors mt-auto"
                                     >
                                         Market Close Position

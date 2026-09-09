@@ -144,6 +144,27 @@ class TradingRepository:
         result = await self.session.execute(query)
         return list(result.scalars().all())
 
+    async def request_position_close(self, position_id: int) -> bool:
+        """
+        Marks an open position for a manual market close — the trading
+        engine's _poll_manual_close_requests picks this up within a few
+        seconds and actually flattens it. Returns False if no OPEN
+        position with this id exists (already closed, or bad id).
+        """
+        result = await self.session.execute(
+            sa_update(Position)
+            .where(Position.id == position_id, Position.status == PositionStatus.OPEN)
+            .values(close_requested=True)
+        )
+        await self.session.commit()
+        return result.rowcount > 0
+
+    async def list_close_requested_position_ids(self) -> List[int]:
+        result = await self.session.execute(
+            select(Position.id).where(Position.status == PositionStatus.OPEN, Position.close_requested.is_(True))
+        )
+        return [row[0] for row in result.all()]
+
     async def create_position(self, position_data: dict) -> Position:
         position = Position(**position_data)
         self.session.add(position)

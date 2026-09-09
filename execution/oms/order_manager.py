@@ -388,6 +388,19 @@ class OrderManager:
             except Exception as e:
                 logger.error(f"Failed to flatten position {snap.id} ({snap.symbol}): {e}")
 
+    async def close_position(self, position_id: int, reason: ExitReason = ExitReason.MANUAL) -> None:
+        """
+        Closes a single open position at market — the same flatten logic
+        the emergency kill switch uses for every position, scoped to one.
+        Used by the dashboard's "Market Close Position" button, via
+        apps/worker/trading_engine.py's _poll_manual_close_requests.
+        """
+        snap = next((p for p in self.position_store.all_open() if p.id == position_id), None)
+        if snap is None:
+            logger.warning(f"close_position: no open position found with id={position_id} (already closed?).")
+            return
+        await self._flatten_position(snap, reason)
+
     async def _flatten_position(self, snap: PositionSnapshot, reason: ExitReason) -> None:
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)

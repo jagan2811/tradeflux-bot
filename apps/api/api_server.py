@@ -665,6 +665,31 @@ async def get_active_positions(session: AsyncSession = Depends(get_db_session)):
         logger.error(f"Position fetch failed: {e}")
         return []
 
+@app.post("/api/positions/{position_id}/close", dependencies=[Depends(verify_api_key)])
+async def request_close_position(
+    position_id: int,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """
+    Requests a market close of one open position. Previously the
+    dashboard's "Market Close Position" button was an unwired placeholder
+    ("Requires Phase 4 API Keys") left over from before the live-trading
+    rewrite — this is the real implementation. The API process doesn't
+    hold the live broker connection or position store (the trading engine
+    worker process does), so — same pattern as bot start/pause/stop and
+    the emergency kill switch — this just flags the position in the DB;
+    the worker's _poll_manual_close_requests picks it up within a few
+    seconds and actually flattens it at market.
+    """
+    repo = TradingRepository(session)
+    found = await repo.request_position_close(position_id)
+    if not found:
+        raise HTTPException(status_code=404, detail="No open position with that id.")
+    return {
+        "status": "close_requested",
+        "message": "Position will be closed at market within a few seconds.",
+    }
+
 @app.post("/api/emergency-stop")
 async def trigger_emergency_stop(
     background_tasks: BackgroundTasks,

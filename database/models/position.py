@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Float, DateTime, Integer, Enum as SQLEnum
+from sqlalchemy import Column, String, Float, DateTime, Integer, Boolean, Enum as SQLEnum
 from datetime import datetime
 
 from database.models.orm_base import Base
@@ -36,6 +36,12 @@ class Position(Base):
     stop_loss_price = Column(Float, nullable=True)
 
     status = Column(SQLEnum(PositionStatus), nullable=False, default=PositionStatus.OPEN, index=True)
+
+    # Set by the dashboard's "Market Close Position" button (POST
+    # /api/positions/{id}/close); the trading engine's _poll_manual_close_requests
+    # picks it up within a few seconds and flattens the position at market,
+    # the same code path the emergency kill switch uses for a single position.
+    close_requested = Column(Boolean, nullable=False, default=False)
 
     opened_at = Column(DateTime, default=datetime.utcnow)
     closed_at = Column(DateTime, nullable=True)
