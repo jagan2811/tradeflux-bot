@@ -1838,13 +1838,17 @@
                                     ))}
                                 </div>
                                 {/* Status filter */}
-                                <select value={statusFilter} onChange={e => { setStatusFilter(e.target.value); setPage(1); }}
-                                    className="bg-transparent border border-slate-200 dark:border-zinc-800 text-slate-800 dark:text-zinc-200 text-sm rounded-lg px-3 py-1.5 outline-none font-medium cursor-pointer">
-                                    <option value="All">All Status</option>
-                                    <option value="Filled">Filled</option>
-                                    <option value="Partial">Partial</option>
-                                    <option value="Canceled">Canceled</option>
-                                </select>
+                                <ThemedSelect
+                                    value={statusFilter}
+                                    onChange={(v) => { setStatusFilter(v); setPage(1); }}
+                                    options={[
+                                        { value: 'All', label: 'All Status' },
+                                        { value: 'Filled', label: 'Filled' },
+                                        { value: 'Partial', label: 'Partial' },
+                                        { value: 'Canceled', label: 'Canceled' },
+                                    ]}
+                                    className="text-sm"
+                                />
                             </div>
                         </div>
 
