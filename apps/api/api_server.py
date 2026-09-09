@@ -489,8 +489,11 @@ async def get_orders(session: AsyncSession = Depends(get_db_session)):
             filled_pct = round((float(row["filled_quantity"] or 0) / float(row["quantity"])) * 100) if row["quantity"] else 0
             orders.append({
                 "id":        row["id"],
-                "date":      row["timestamp"].strftime("%b %d, %Y") if row["timestamp"] else "Today",
-                "time":      row["timestamp"].strftime("%H:%M:%S")  if row["timestamp"] else "--:--:--",
+                # Sent as UTC ISO-8601 (created_at is stored via datetime.utcnow())
+                # and formatted client-side in the viewer's local timezone — matching
+                # how Binance's own UI displays order times — rather than pre-formatted
+                # here, which previously baked in UTC regardless of who was looking.
+                "timestamp": row["timestamp"].isoformat() + "Z" if row["timestamp"] else None,
                 "pair":      row["symbol"],
                 "icon":      "bg-indigo-500",
                 "type":      row["order_type"].capitalize(),

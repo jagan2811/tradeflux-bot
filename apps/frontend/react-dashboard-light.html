@@ -1929,10 +1929,14 @@
                                     )}
                                     {paginated.map(order => (
                                         <div key={order.id} className="grid grid-cols-[1.2fr_1.2fr_0.8fr_0.8fr_1fr_1fr_1.2fr_1.2fr_1fr] gap-3 items-center px-4 py-3 border-b border-slate-100 dark:border-zinc-800/50 hover:bg-slate-50 dark:hover:bg-zinc-900/30 transition-colors">
-                                            {/* Date + Time */}
+                                            {/* Date + Time — rendered in the viewer's local timezone, matching Binance's own UI */}
                                             <div>
-                                                <div className="text-xs font-bold text-slate-900 dark:text-white">{order.date}</div>
-                                                <div className="text-[10px] text-slate-500 dark:text-zinc-500 font-mono mt-0.5">{order.time}</div>
+                                                <div className="text-xs font-bold text-slate-900 dark:text-white">
+                                                    {order.timestamp ? new Date(order.timestamp).toLocaleDateString(undefined, { month: 'short', day: '2-digit', year: 'numeric' }) : 'Today'}
+                                                </div>
+                                                <div className="text-[10px] text-slate-500 dark:text-zinc-500 font-mono mt-0.5">
+                                                    {order.timestamp ? new Date(order.timestamp).toLocaleTimeString(undefined, { hour12: false }) : '--:--:--'}
+                                                </div>
                                             </div>
                                             {/* Pair */}
                                             <div className="flex items-center gap-2">
