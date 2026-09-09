@@ -82,9 +82,20 @@ class BinanceUserStreamClient:
                 logger.error(f"listenKey keepalive failed: {e}")
 
     async def _run(self) -> None:
-        url = f"{settings.binance_ws_base}/{self.listen_key}"
         while self.is_running:
             try:
+                # A fresh listenKey every attempt, not just at start() -- if a
+                # disconnect coincides with (or is caused by) a network blip
+                # that also breaks the keepalive loop, the old listenKey can
+                # go stale while we're down. Reconnecting with a stale key
+                # still completes the WS handshake but then never receives
+                # another event again, silently, with no further errors --
+                # exactly what happened live: an 18-minute network outage
+                # left every fill after it unconfirmed, which let strategies
+                # keep re-entering (is_flat() never learned a fill happened),
+                # repeatedly flipping a real position on the exchange.
+                self.listen_key = await self.rest_client.create_listen_key()
+                url = f"{settings.binance_ws_base}/{self.listen_key}"
                 async with websockets.connect(url, ping_interval=None) as ws:
                     logger.info("Connected to Binance user-data-stream.")
                     while self.is_running:
