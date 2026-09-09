@@ -174,6 +174,45 @@ class TradingRepository:
         positions = result.scalars().all()
         return sum(p.realized_pnl for p in positions)
 
+    async def get_total_commission(self) -> float:
+        result = await self.session.execute(text("SELECT COALESCE(SUM(commission_paid), 0) FROM order_executions"))
+        return float(result.scalar() or 0.0)
+
+    async def get_latest_price(self, symbol: str) -> Optional[float]:
+        result = await self.session.execute(
+            select(Candlestick.close)
+            .where(Candlestick.symbol == symbol)
+            .order_by(Candlestick.timestamp.desc())
+            .limit(1)
+        )
+        row = result.first()
+        return float(row[0]) if row else None
+
+    async def get_current_equity(self, initial_balance: float) -> float:
+        """
+        Single source of truth for "what is the account worth right now":
+        starting balance + realized PnL - commission paid + unrealized PnL
+        on open positions (marked against the latest saved candle close).
+        Used by both the drawdown kill switch (apps/worker/monitor_loop.py)
+        and the dashboard's portfolio summary, so the two can never
+        silently disagree on what "current equity" means.
+        """
+        realized = await self.get_realized_pnl_summary()
+        commission = await self.get_total_commission()
+
+        unrealized = 0.0
+        for position in await self.list_open_positions():
+            price = await self.get_latest_price(position.symbol)
+            if price is None:
+                continue
+            side = position.side.value if hasattr(position.side, "value") else position.side
+            if side == "LONG":
+                unrealized += (price - position.avg_entry_price) * position.size
+            else:
+                unrealized += (position.avg_entry_price - price) * position.size
+
+        return initial_balance + realized - commission + unrealized
+
     # ------------------------------------------------------------------
     # Bot configuration (stop_loss_pct / take_profit_pct / grid band)
     # ------------------------------------------------------------------

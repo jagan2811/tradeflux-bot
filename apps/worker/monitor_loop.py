@@ -2,14 +2,12 @@ import asyncio
 from datetime import date
 
 from sqlalchemy import text
-from sqlalchemy.future import select
 
 from core.logging import setup_logger
 from core.config.settings import settings
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
 from database.models.daily_equity import DailyEquitySnapshot
-from database.models.market import Candlestick
 
 logger = setup_logger("MonitorLoop")
 
@@ -34,39 +32,12 @@ class SystemMonitor:
     def __init__(self):
         self.is_running = False
 
-    @staticmethod
-    async def _get_total_commission(session) -> float:
-        result = await session.execute(text("SELECT COALESCE(SUM(commission_paid), 0) FROM order_executions"))
-        return float(result.scalar() or 0.0)
-
-    @staticmethod
-    async def _get_latest_price(session, symbol: str):
-        result = await session.execute(
-            select(Candlestick.close)
-            .where(Candlestick.symbol == symbol)
-            .order_by(Candlestick.timestamp.desc())
-            .limit(1)
-        )
-        row = result.first()
-        return float(row[0]) if row else None
-
     async def _get_equity(self, session) -> float:
+        # Shared with the dashboard's portfolio summary (apps/api/api_server.py)
+        # via TradingRepository.get_current_equity, so the two can never
+        # silently disagree on what "current equity" means.
         repo = TradingRepository(session)
-        realized = await repo.get_realized_pnl_summary()
-        commission = await self._get_total_commission(session)
-
-        unrealized = 0.0
-        for position in await repo.list_open_positions():
-            price = await self._get_latest_price(session, position.symbol)
-            if price is None:
-                continue
-            side = position.side.value if hasattr(position.side, "value") else position.side
-            if side == "LONG":
-                unrealized += (price - position.avg_entry_price) * position.size
-            else:
-                unrealized += (position.avg_entry_price - price) * position.size
-
-        return settings.INITIAL_PAPER_BALANCE + realized - commission + unrealized
+        return await repo.get_current_equity(settings.INITIAL_PAPER_BALANCE)
 
     @staticmethod
     async def _get_or_create_daily_baseline(session, current_equity: float) -> float:

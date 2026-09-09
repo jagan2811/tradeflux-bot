@@ -442,6 +442,108 @@ async def get_portfolio_performance(
         chart_data.append({"date": row["date"].strftime("%b %d"), "net": round(equity, 2)})
     return chart_data
 
+@app.get("/api/portfolio/summary")
+async def get_portfolio_summary(
+    session: AsyncSession = Depends(get_db_session),
+    cfg:     Settings     = Depends(get_current_settings),
+):
+    """
+    Real numbers for the Dashboard's top banner and 4-card row — replaces
+    what used to be literals hardcoded straight into the JSX (a fixed
+    $284,592.45 portfolio value, a fixed 78.5% win rate, a fixed "92.3%
+    AI Accuracy" that had no underlying model to measure in the first
+    place). Equity and its historical curve are derived the same way as
+    everywhere else in this codebase: TradingRepository.get_current_equity
+    (shared with the drawdown kill switch) for "right now", and closed
+    positions' realized_pnl grouped by day (same query as
+    /api/portfolio/performance) for "as of N days ago".
+    """
+    repo = TradingRepository(session)
+    initial_balance = cfg.INITIAL_PAPER_BALANCE
+    current_equity = await repo.get_current_equity(initial_balance)
+
+    daily_rows = (await session.execute(text("""
+        SELECT DATE(closed_at) as date, SUM(realized_pnl) as daily_pnl
+        FROM positions
+        WHERE status = 'CLOSED' AND closed_at IS NOT NULL
+        GROUP BY DATE(closed_at)
+        ORDER BY date ASC
+    """))).mappings().fetchall()
+
+    curve = {}
+    running = initial_balance
+    for row in daily_rows:
+        running += float(row["daily_pnl"])
+        curve[row["date"]] = running
+
+    def equity_asof(target_date) -> float:
+        """Latest known cumulative equity on or before target_date; falls back
+        to the starting balance if trading hadn't begun yet by that date."""
+        applicable = [v for d, v in curve.items() if d <= target_date]
+        return applicable[-1] if applicable else initial_balance
+
+    today = datetime.utcnow().date()
+    equity_yesterday = equity_asof(today - timedelta(days=1))
+    equity_7d_ago = equity_asof(today - timedelta(days=7))
+    equity_30d_ago = equity_asof(today - timedelta(days=30))
+    equity_month_start = equity_asof(today.replace(day=1) - timedelta(days=1))
+
+    pnl_today = current_equity - equity_yesterday
+    pnl_7d = current_equity - equity_7d_ago
+    pnl_30d = current_equity - equity_30d_ago
+    pnl_mtd = current_equity - equity_month_start
+    pnl_all_time = current_equity - initial_balance
+
+    perf_rows = (await session.execute(text("""
+        SELECT
+            COUNT(*) FILTER (WHERE status = 'CLOSED') AS closed_trades,
+            COUNT(*) FILTER (WHERE status = 'CLOSED' AND realized_pnl > 0) AS wins,
+            COUNT(*) FILTER (WHERE status = 'CLOSED' AND realized_pnl <= 0) AS losses,
+            COUNT(*) FILTER (WHERE status = 'OPEN') AS open_positions
+        FROM positions
+    """))).mappings().fetchone()
+    closed_trades = int(perf_rows["closed_trades"] or 0)
+    wins = int(perf_rows["wins"] or 0)
+    losses = int(perf_rows["losses"] or 0)
+    open_positions = int(perf_rows["open_positions"] or 0)
+    win_rate_pct = (wins / closed_trades * 100) if closed_trades else 0.0
+
+    # get_current_equity() doesn't expose unrealized PnL on its own, so
+    # recompute it directly (same per-position math it uses internally).
+    unrealized_total = 0.0
+    for position in await repo.list_open_positions():
+        price = await repo.get_latest_price(position.symbol)
+        if price is None:
+            continue
+        side = position.side.value if hasattr(position.side, "value") else position.side
+        entry = float(position.avg_entry_price)
+        size = float(position.size)
+        unrealized_total += (price - entry) * size if side == "LONG" else (entry - price) * size
+
+    recent_signals_buy = sum(1 for s in RECENT_SIGNALS if s.get("side") == "BUY")
+    recent_signals_sell = sum(1 for s in RECENT_SIGNALS if s.get("side") == "SELL")
+
+    return {
+        "total_equity":        round(current_equity, 2),
+        "change_24h_abs":      round(pnl_today, 2),
+        "change_24h_pct":      round((pnl_today / equity_yesterday * 100), 2) if equity_yesterday else 0.0,
+        "pnl_today":           round(pnl_today, 2),
+        "pnl_7d":              round(pnl_7d, 2),
+        "pnl_30d":             round(pnl_30d, 2),
+        "pnl_mtd":             round(pnl_mtd, 2),
+        "pnl_mtd_pct":         round((pnl_mtd / equity_month_start * 100), 2) if equity_month_start else 0.0,
+        "pnl_all_time":        round(pnl_all_time, 2),
+        "win_rate_pct":        round(win_rate_pct, 1),
+        "wins":                wins,
+        "losses":              losses,
+        "closed_trades":       closed_trades,
+        "open_positions":      open_positions,
+        "unrealized_pnl":      round(unrealized_total, 2),
+        "active_signals":      len(RECENT_SIGNALS),
+        "active_signals_buy":  recent_signals_buy,
+        "active_signals_sell": recent_signals_sell,
+    }
+
 @app.get("/api/trades")
 async def get_recent_trades(session: AsyncSession = Depends(get_db_session)):
     try:
