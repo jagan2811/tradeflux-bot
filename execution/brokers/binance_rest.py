@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import hashlib
+import math
 import time
 from urllib.parse import urlencode
 from typing import Dict, Any, List, Optional
@@ -19,6 +20,15 @@ logger = setup_logger("BinanceREST")
 # get_order(), not this client silently retrying a write.
 _READ_RETRY_ATTEMPTS = 3
 _READ_RETRY_BACKOFF_SECONDS = 0.5
+
+# Effective 2025-12-09, Binance migrated conditional order types off the
+# regular order endpoint entirely — /fapi/v1/order now rejects them with
+# error -4120 ("Order type not supported for this endpoint. Please use
+# the Algo Order API endpoints instead."). Confirmed live: every bracket
+# order this bot placed after that date silently failed at exactly this
+# point. STOP_MARKET/TAKE_PROFIT_MARKET must go through /fapi/v1/algoOrder
+# instead — see place_order/cancel_order/get_order below.
+_ALGO_ORDER_TYPES = {"STOP_MARKET", "TAKE_PROFIT_MARKET"}
 
 
 class BinanceRestClient:
@@ -40,6 +50,14 @@ class BinanceRestClient:
         self.api_secret = settings.BINANCE_API_SECRET
         self.recv_window = 5000
         self._client: Optional[httpx.AsyncClient] = None
+        # symbol -> (tick_size, step_size), lazily fetched from
+        # /fapi/v1/exchangeInfo and cached for the process lifetime (this
+        # almost never changes). Confirmed live: our own computed prices
+        # (entry * (1 ± pct)) essentially never land on a valid tick —
+        # e.g. 79314.191 for BTCUSDT, which only allows multiples of 0.10
+        # — and Binance rejects the whole order (-1111) rather than
+        # rounding for you.
+        self._symbol_filters: Dict[str, tuple] = {}
 
         if not self.api_key:
             logger.warning(
@@ -139,6 +157,41 @@ class BinanceRestClient:
 
         raise ExecutionError(f"Request to {endpoint} failed after {attempts} attempt(s): {last_error}")
 
+    async def _get_symbol_filters(self, symbol: str) -> tuple:
+        """Returns (tick_size, step_size) for a symbol, fetching+caching exchangeInfo on first use."""
+        symbol = symbol.upper()
+        if symbol in self._symbol_filters:
+            return self._symbol_filters[symbol]
+
+        info = await self._request("GET", "/fapi/v1/exchangeInfo", {}, signed=False, retryable=True)
+        for s in info.get("symbols", []):
+            tick_size = step_size = None
+            for f in s.get("filters", []):
+                if f.get("filterType") == "PRICE_FILTER":
+                    tick_size = float(f["tickSize"])
+                elif f.get("filterType") == "LOT_SIZE":
+                    step_size = float(f["stepSize"])
+            self._symbol_filters[s["symbol"]] = (tick_size, step_size)
+
+        return self._symbol_filters.get(symbol, (None, None))
+
+    @staticmethod
+    def _round_to_step(value: float, step: Optional[float]) -> float:
+        if not step or step <= 0:
+            return value
+        # Round-half-away-from-zero to the nearest step, avoiding float
+        # noise (e.g. 79314.191 -> 79314.2, not 79314.19099999999).
+        precision = max(0, -int(round(math.log10(step))))
+        return round(round(value / step) * step, precision)
+
+    async def _round_price(self, symbol: str, price: float) -> float:
+        tick_size, _ = await self._get_symbol_filters(symbol)
+        return self._round_to_step(price, tick_size)
+
+    async def _round_quantity(self, symbol: str, quantity: float) -> float:
+        _, step_size = await self._get_symbol_filters(symbol)
+        return self._round_to_step(quantity, step_size)
+
     # ------------------------------------------------------------------
     # Order placement / cancellation (NOT retried — see _request docstring)
     # ------------------------------------------------------------------
@@ -153,31 +206,74 @@ class BinanceRestClient:
         stop_price: Optional[float] = None,
         reduce_only: bool = False,
     ) -> dict:
-        """Routes a new order to Binance Futures (/fapi/v1/order)."""
+        """
+        Routes a new order to Binance Futures. STOP_MARKET/TAKE_PROFIT_MARKET
+        go through the Algo Order endpoint (see _ALGO_ORDER_TYPES); every
+        other type uses the regular order endpoint.
+        """
+        order_type = order_type.upper()
+        quantity = await self._round_quantity(symbol, quantity)
+
+        if order_type in _ALGO_ORDER_TYPES:
+            if not stop_price:
+                raise ExecutionError(f"{order_type} orders require a stop_price.")
+            stop_price = await self._round_price(symbol, stop_price)
+            algo_params = {
+                "algoType": "CONDITIONAL",
+                "symbol": symbol.upper(),
+                "side": side.upper(),
+                "type": order_type,
+                "clientAlgoId": client_order_id,
+                "triggerPrice": stop_price,
+                "quantity": quantity,
+                "reduceOnly": "true" if reduce_only else "false",
+            }
+            logger.info(f"Routing algo order to Binance: {symbol} {side} {quantity} ({order_type} @ {stop_price})")
+            ack = await self._request("POST", "/fapi/v1/algoOrder", algo_params)
+            # Normalized to the same shape a regular order ack has, so
+            # OrderManager._place_and_track never needs to know the
+            # difference. There is no real orderId yet at placement time
+            # (the underlying order only exists once triggered) — algoId
+            # stands in for it until the eventual ORDER_TRADE_UPDATE fill
+            # event (which reuses this same clientOrderId, confirmed live)
+            # overwrites it with the real one.
+            return {
+                "orderId": ack.get("algoId"),
+                "clientOrderId": ack.get("clientAlgoId"),
+                "status": ack.get("algoStatus"),
+                "executedQty": "0",
+                "avgPrice": "0",
+            }
+
         params = {
             "symbol": symbol.upper(),
             "side": side.upper(),
-            "type": order_type.upper(),
+            "type": order_type,
             "quantity": quantity,
             "newClientOrderId": client_order_id,
             "reduceOnly": "true" if reduce_only else None,
         }
 
-        if order_type.upper() == "LIMIT":
+        if order_type == "LIMIT":
             if not price:
                 raise ExecutionError("LIMIT orders require a price.")
-            params["price"] = price
+            params["price"] = await self._round_price(symbol, price)
             params["timeInForce"] = "GTC"
-
-        if order_type.upper() in ("STOP_MARKET", "TAKE_PROFIT_MARKET"):
-            if not stop_price:
-                raise ExecutionError(f"{order_type} orders require a stop_price.")
-            params["stopPrice"] = stop_price
 
         logger.info(f"Routing order to Binance: {symbol} {side} {quantity} ({order_type})")
         return await self._request("POST", "/fapi/v1/order", params)
 
-    async def cancel_order(self, symbol: str, client_order_id: str) -> dict:
+    async def cancel_order(self, symbol: str, client_order_id: str, is_algo: bool = True) -> dict:
+        """
+        Cancels an order. Every use of cancel_order in this codebase
+        targets a bracket (STOP_MARKET/TAKE_PROFIT_MARKET) leg — see
+        OrderManager._handle_exit_fill / _flatten_position — so this
+        defaults to the algo cancel endpoint. Pass is_algo=False for a
+        regular (non-conditional) order.
+        """
+        if is_algo:
+            params = {"symbol": symbol.upper(), "clientAlgoId": client_order_id}
+            return await self._request("DELETE", "/fapi/v1/algoOrder", params)
         params = {"symbol": symbol.upper(), "origClientOrderId": client_order_id}
         return await self._request("DELETE", "/fapi/v1/order", params)
 
@@ -189,11 +285,36 @@ class BinanceRestClient:
     # Reads — safe to retry on transient failure
     # ------------------------------------------------------------------
     async def get_order(self, symbol: str, client_order_id: str) -> Optional[dict]:
+        """
+        Queries an order's status, checking both the regular and algo
+        (conditional) order books — the caller (OrderManager.resolve_stale_orders)
+        doesn't track which kind a given client_order_id is, and both id
+        spaces are queried the same way (by clientOrderId), so trying
+        both here is simpler and safer than requiring every caller to
+        know in advance.
+        """
         params = {"symbol": symbol.upper(), "origClientOrderId": client_order_id}
         try:
             return await self._request("GET", "/fapi/v1/order", params, retryable=True)
         except ExecutionError:
+            pass
+
+        algo_params = {"symbol": symbol.upper(), "clientAlgoId": client_order_id}
+        try:
+            algo = await self._request("GET", "/fapi/v1/algoOrder", algo_params, retryable=True)
+        except ExecutionError:
             return None
+
+        # Normalize to the same shape a regular order query returns.
+        status_map = {"NEW": "NEW", "TRIGGERING": "NEW", "TRIGGERED": "FILLED",
+                      "FINISHED": "FILLED", "CANCELED": "CANCELED", "REJECTED": "REJECTED"}
+        return {
+            "orderId": algo.get("actualOrderId") or algo.get("algoId"),
+            "clientOrderId": algo.get("clientAlgoId"),
+            "status": status_map.get(algo.get("algoStatus"), algo.get("algoStatus")),
+            "executedQty": algo.get("actualQty") or "0",
+            "avgPrice": algo.get("actualPrice") or "0",
+        }
 
     async def get_open_orders(self, symbol: Optional[str] = None) -> List[dict]:
         params = {"symbol": symbol.upper()} if symbol else {}

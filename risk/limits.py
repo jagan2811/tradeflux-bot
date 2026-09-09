@@ -14,11 +14,22 @@ class RiskEngine:
         max_daily_drawdown_pct: float = 0.05,
         max_concurrent_positions: int = 4,
         max_aggregate_notional: float = 30000.0,
+        min_notional_per_order: float = 50.0,
     ):
         self.max_notional = max_notional_per_order
         self.max_drawdown = max_daily_drawdown_pct
         self.max_concurrent_positions = max_concurrent_positions
         self.max_aggregate_notional = max_aggregate_notional
+        # Binance Futures rejects any non-reduce-only order below $50
+        # notional (error -4164) — confirmed live. Previously nothing in
+        # this codebase checked a *minimum*, only a maximum, so
+        # strategies whose sizing isn't price-aware (e.g. EMACrossStrategy's
+        # hardcoded 0.01 units, fine for BTC but ~$1 notional on SOL) would
+        # generate an order, have the OMS write it to the DB, and only
+        # discover the rejection from the exchange itself — wasting a
+        # round trip and leaving a confusing stuck order behind. Checking
+        # here fails fast, locally, with a clear reason.
+        self.min_notional = min_notional_per_order
 
     def validate_order(self, symbol: str, price: float, quantity: float):
         """
@@ -32,6 +43,13 @@ class RiskEngine:
         if notional > self.max_notional:
             logger.warning(f"Order rejected: Notional {notional} > Limit {self.max_notional}")
             raise RiskViolationError(f"Order notional {notional} exceeds maximum limit of {self.max_notional}")
+
+        if notional < self.min_notional:
+            logger.warning(f"Order rejected: Notional {notional:.2f} < exchange minimum {self.min_notional}")
+            raise RiskViolationError(
+                f"Order notional {notional:.2f} is below the exchange minimum of {self.min_notional} "
+                f"— the exchange would reject this itself; check the strategy's position sizing."
+            )
 
         return True
 
