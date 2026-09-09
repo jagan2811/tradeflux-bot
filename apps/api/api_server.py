@@ -315,6 +315,73 @@ async def get_active_bots(session: AsyncSession = Depends(get_db_session)):
         })
     return bots
 
+@app.get("/api/bots/summary")
+async def get_bots_summary(session: AsyncSession = Depends(get_db_session)):
+    """
+    Real numbers for the Bot Center header cards. These were previously
+    hardcoded literals claiming 12 total bots (this system runs exactly
+    4, from BOT_METADATA), a fixed 24h profit, a fixed win rate, and a
+    fixed active-trades/volume figure that never changed regardless of
+    what the bots actually did.
+    """
+    status_rows = await session.execute(text("SELECT bot_id, status FROM bot_status"))
+    status_by_bot = {row.bot_id: row.status for row in status_rows}
+
+    active_count = paused_count = stopped_count = 0
+    for meta in BOT_METADATA:
+        status = status_by_bot.get(meta["id"], "Running")
+        if status == "Running":
+            active_count += 1
+        elif status == "Paused":
+            paused_count += 1
+        else:
+            stopped_count += 1
+
+    perf_24h_rows = (await session.execute(text("""
+        SELECT bot_id, COALESCE(SUM(realized_pnl), 0) AS pnl_24h
+        FROM positions
+        WHERE status = 'CLOSED' AND closed_at >= NOW() - INTERVAL '24 hours'
+        GROUP BY bot_id
+    """))).mappings().fetchall()
+    pnl_24h_by_bot = {row["bot_id"]: float(row["pnl_24h"]) for row in perf_24h_rows}
+    total_profit_24h = sum(pnl_24h_by_bot.values())
+
+    best_bot_name = None
+    best_bot_pnl_24h = 0.0
+    if pnl_24h_by_bot:
+        best_bot_id, best_bot_pnl_24h = max(pnl_24h_by_bot.items(), key=lambda kv: kv[1])
+        best_bot_name = next((m["name"] for m in BOT_METADATA if m["id"] == best_bot_id), None)
+
+    agg_rows = (await session.execute(text("""
+        SELECT
+            COUNT(*) FILTER (WHERE status = 'CLOSED') AS closed_trades,
+            COUNT(*) FILTER (WHERE status = 'CLOSED' AND realized_pnl > 0) AS wins,
+            COUNT(*) FILTER (WHERE status = 'OPEN') AS open_positions
+        FROM positions
+    """))).mappings().fetchone()
+    closed_trades = int(agg_rows["closed_trades"] or 0)
+    wins = int(agg_rows["wins"] or 0)
+    win_rate_pct = (wins / closed_trades * 100) if closed_trades else 0.0
+    active_trades = int(agg_rows["open_positions"] or 0)
+
+    total_volume = float((await session.execute(text("""
+        SELECT COALESCE(SUM(COALESCE(avg_fill_price, price) * COALESCE(filled_quantity, quantity)), 0)
+        FROM order_executions WHERE status = 'FILLED'
+    """))).scalar() or 0.0)
+
+    return {
+        "total_bots":        len(BOT_METADATA),
+        "active_count":      active_count,
+        "paused_count":      paused_count,
+        "stopped_count":     stopped_count,
+        "profit_24h_total":  round(total_profit_24h, 2),
+        "best_bot_name":     best_bot_name,
+        "best_bot_pnl_24h":  round(best_bot_pnl_24h, 2),
+        "win_rate_pct":      round(win_rate_pct, 1),
+        "active_trades":     active_trades,
+        "total_volume":      round(total_volume, 2),
+    }
+
 @app.post("/api/bots/{bot_id}/action", dependencies=[Depends(verify_api_key)])
 async def manage_bot(
     bot_id:  int,
