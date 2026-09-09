@@ -1753,7 +1753,35 @@
             const [sideFilter, setSideFilter] = useState('All');
             const [statusFilter, setStatusFilter] = useState('All');
             const [page, setPage] = useState(1);
-            const itemsPerPage = 10;
+            const [pageSize, setPageSize] = useState(25); // number, or 'All'
+            // Newest first by default — order.id increments with insertion,
+            // and /api/orders already returns rows ordered by created_at DESC,
+            // so id doubles as a reliable proxy for "Date" without needing to
+            // parse the pre-formatted date/time display strings back apart.
+            const [sortConfig, setSortConfig] = useState({ key: 'date', direction: 'desc' });
+
+            const toggleSort = (key) => {
+                setSortConfig(prev => prev.key === key
+                    ? { key, direction: prev.direction === 'asc' ? 'desc' : 'asc' }
+                    : { key, direction: 'asc' });
+                setPage(1);
+            };
+
+            const parseMoney = (s) => parseFloat(String(s).replace(/[^0-9.-]/g, '')) || 0;
+            const getSortValue = (order, key) => {
+                switch (key) {
+                    case 'date':   return order.id;
+                    case 'pair':   return order.pair;
+                    case 'type':   return order.type;
+                    case 'side':   return order.side;
+                    case 'price':  return parseMoney(order.price);
+                    case 'amount': return parseFloat(order.amount) || 0;
+                    case 'filled': return order.filledPct;
+                    case 'total':  return parseMoney(order.total);
+                    case 'status': return order.status;
+                    default:       return order.id;
+                }
+            };
 
             useEffect(() => {
                 const fetchOrders = async () => {
@@ -1778,8 +1806,15 @@
                 return matchSide && matchStatus && matchSearch;
             });
 
-            const totalPages = Math.max(1, Math.ceil(filtered.length / itemsPerPage));
-            const paginated  = filtered.slice((page - 1) * itemsPerPage, page * itemsPerPage);
+            const sorted = [...filtered].sort((a, b) => {
+                const va = getSortValue(a, sortConfig.key);
+                const vb = getSortValue(b, sortConfig.key);
+                const cmp = typeof va === 'string' ? va.localeCompare(vb) : va - vb;
+                return sortConfig.direction === 'asc' ? cmp : -cmp;
+            });
+
+            const totalPages = pageSize === 'All' ? 1 : Math.max(1, Math.ceil(sorted.length / pageSize));
+            const paginated  = pageSize === 'All' ? sorted : sorted.slice((page - 1) * pageSize, page * pageSize);
 
             const statusStyle = (s) => {
                 if (s === 'Filled')   return 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/20';
@@ -1857,7 +1892,29 @@
                             <div className="min-w-[900px]">
                                 {/* Header */}
                                 <div className="grid grid-cols-[1.2fr_1.2fr_0.8fr_0.8fr_1fr_1fr_1.2fr_1.2fr_1fr] gap-3 px-4 py-3 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
-                                    <div>Date</div><div>Pair</div><div>Type</div><div>Side</div><div>Price</div><div>Amount</div><div>Filled</div><div>Total</div><div>Status</div>
+                                    {[
+                                        ['date', 'Date'], ['pair', 'Pair'], ['type', 'Type'], ['side', 'Side'],
+                                        ['price', 'Price'], ['amount', 'Amount'], ['filled', 'Filled'],
+                                        ['total', 'Total'], ['status', 'Status'],
+                                    ].map(([key, label]) => (
+                                        <button
+                                            key={key}
+                                            onClick={() => toggleSort(key)}
+                                            className="group flex items-center gap-1 text-left uppercase tracking-wider text-[10px] font-bold text-slate-400 dark:text-zinc-500 hover:text-slate-700 dark:hover:text-zinc-300 transition-colors"
+                                        >
+                                            {label}
+                                            <svg
+                                                className={`w-3 h-3 shrink-0 transition-opacity ${sortConfig.key === key ? 'opacity-100' : 'opacity-0 group-hover:opacity-40'}`}
+                                                fill="none" stroke="currentColor" viewBox="0 0 24 24"
+                                            >
+                                                {sortConfig.key === key && sortConfig.direction === 'asc' ? (
+                                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M5 15l7-7 7 7" />
+                                                ) : (
+                                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M19 9l-7 7-7-7" />
+                                                )}
+                                            </svg>
+                                        </button>
+                                    ))}
                                 </div>
 
                                 {/* Rows */}
@@ -1922,23 +1979,38 @@
                         </div>
 
                         {/* Pagination */}
-                        {totalPages > 1 && (
-                            <div className="mt-4 flex items-center justify-end gap-4 pt-4 border-t border-slate-100 dark:border-zinc-800">
-                                <span className="text-xs text-slate-500 dark:text-zinc-400 font-medium">
-                                    Page {page} of {totalPages} &nbsp;·&nbsp; {filtered.length} orders
-                                </span>
-                                <div className="flex gap-2">
-                                    <button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page === 1}
-                                        className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">
-                                        Previous
-                                    </button>
-                                    <button onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={page === totalPages}
-                                        className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">
-                                        Next
-                                    </button>
-                                </div>
+                        <div className="mt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-4 border-t border-slate-100 dark:border-zinc-800">
+                            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-zinc-400 font-medium">
+                                <span>Show</span>
+                                <ThemedSelect
+                                    value={String(pageSize)}
+                                    onChange={(v) => { setPageSize(v === 'All' ? 'All' : Number(v)); setPage(1); }}
+                                    options={[
+                                        { value: '25', label: '25' },
+                                        { value: '50', label: '50' },
+                                        { value: '100', label: '100' },
+                                        { value: 'All', label: 'All' },
+                                    ]}
+                                    className="text-xs px-2.5 py-1"
+                                />
+                                <span>per page &nbsp;·&nbsp; {sorted.length} order{sorted.length === 1 ? '' : 's'}</span>
                             </div>
-                        )}
+                            {totalPages > 1 && (
+                                <div className="flex items-center gap-3">
+                                    <span className="text-xs text-slate-500 dark:text-zinc-400 font-medium">Page {page} of {totalPages}</span>
+                                    <div className="flex gap-2">
+                                        <button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page === 1}
+                                            className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">
+                                            Previous
+                                        </button>
+                                        <button onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={page === totalPages}
+                                            className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">
+                                            Next
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
                     </div>
                 </div>
             );
