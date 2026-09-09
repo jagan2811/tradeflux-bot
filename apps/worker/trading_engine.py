@@ -72,6 +72,19 @@ class TradingEngine:
             GridStrategy(strategy_id="GRID_V1",            symbol="ETHUSDT", bot_id=2),
             EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="SOLUSDT", bot_id=3),
             ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="BTCUSDT", bot_id=4),
+            # Top-20-by-market-cap expansion (bots 5-16).
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="BNBUSDC",  bot_id=5),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="LINKUSDC", bot_id=6),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="ADAUSDC",  bot_id=7),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="LTCUSDC",  bot_id=8),
+            GridStrategy(strategy_id="GRID_V1",            symbol="XRPUSDC",  bot_id=9),
+            GridStrategy(strategy_id="GRID_V1",            symbol="XLMUSDT",  bot_id=10),
+            GridStrategy(strategy_id="GRID_V1",            symbol="BCHUSDC",  bot_id=11),
+            GridStrategy(strategy_id="GRID_V1",            symbol="TRXUSDT",  bot_id=12),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="DOGEUSDC", bot_id=13),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="ZECUSDC",  bot_id=14),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="HYPEUSDT", bot_id=15),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="XMRUSDT",  bot_id=16),
         ]
         # Fast lookup: bot_id → strategy instance
         self._bot_map: Dict[int, BaseStrategy] = {
@@ -398,12 +411,18 @@ class TradingEngine:
 
 
 async def main():
-    # BTC/ETH/SOL are what the active strategies trade; the rest are
+    # What the active strategies trade (top-20-by-market-cap expansion —
+    # USDC-margined pairs where Binance lists one, else USDT); the rest are
     # watchlist-only symbols subscribed purely so the dashboard's ticker
     # bar can show real prices for coins beyond what the bots trade — no
     # strategy is registered for them, so FeatureEngine.process_candle's
     # per-strategy symbol match just skips their candles harmlessly.
-    trading_symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+    trading_symbols = [
+        "BTCUSDT", "ETHUSDT", "SOLUSDT",
+        "BNBUSDC", "LINKUSDC", "ADAUSDC", "LTCUSDC",
+        "XRPUSDC", "XLMUSDT", "BCHUSDC", "TRXUSDT",
+        "DOGEUSDC", "ZECUSDC", "HYPEUSDT", "XMRUSDT",
+    ]
     watchlist_only_symbols = ["BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT"]
     engine = TradingEngine(symbols=trading_symbols + watchlist_only_symbols)
     try:

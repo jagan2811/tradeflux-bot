@@ -51,10 +51,25 @@ _kill_switch = EmergencyKillSwitch(_rest_client)
 # --- STATIC BOT METADATA (display-only; status/pnl/trades are computed
 # fresh from the DB on every GET /api/bots — see get_active_bots) ---
 BOT_METADATA = [
-    {"id": 1, "name": "EMA Trend BTC",   "pair": "BTCUSDT", "strategy": "EMA_CROSS_V1",   "iconStr": "₿", "badgeColor": "bg-orange-500"},
-    {"id": 2, "name": "Grid Trader ETH", "pair": "ETHUSDT", "strategy": "GRID_V1",        "iconStr": "Ξ", "badgeColor": "bg-blue-500"},
-    {"id": 3, "name": "EMA Trend SOL",   "pair": "SOLUSDT", "strategy": "EMA_CROSS_V1",   "iconStr": "◎", "badgeColor": "bg-purple-500"},
-    {"id": 4, "name": "Scalper Pro BTC", "pair": "BTCUSDT", "strategy": "SCALPER_PRO_V1", "iconStr": "⚡", "badgeColor": "bg-red-500"},
+    {"id": 1,  "name": "EMA Trend BTC",   "pair": "BTCUSDT", "strategy": "EMA_CROSS_V1",   "iconStr": "₿", "badgeColor": "bg-orange-500"},
+    {"id": 2,  "name": "Grid Trader ETH", "pair": "ETHUSDT", "strategy": "GRID_V1",        "iconStr": "Ξ", "badgeColor": "bg-blue-500"},
+    {"id": 3,  "name": "EMA Trend SOL",   "pair": "SOLUSDT", "strategy": "EMA_CROSS_V1",   "iconStr": "◎", "badgeColor": "bg-purple-500"},
+    {"id": 4,  "name": "Scalper Pro BTC", "pair": "BTCUSDT", "strategy": "SCALPER_PRO_V1", "iconStr": "⚡", "badgeColor": "bg-red-500"},
+    # Top-20-by-market-cap expansion. Quote asset is USDC where Binance
+    # lists a USDC-margined perpetual for the coin (puts the previously
+    # idle USDC balance to work), else USDT.
+    {"id": 5,  "name": "EMA Trend BNB",   "pair": "BNBUSDC",  "strategy": "EMA_CROSS_V1",   "iconStr": "B", "badgeColor": "bg-yellow-500"},
+    {"id": 6,  "name": "EMA Trend LINK",  "pair": "LINKUSDC", "strategy": "EMA_CROSS_V1",   "iconStr": "L", "badgeColor": "bg-blue-600"},
+    {"id": 7,  "name": "EMA Trend ADA",   "pair": "ADAUSDC",  "strategy": "EMA_CROSS_V1",   "iconStr": "A", "badgeColor": "bg-indigo-500"},
+    {"id": 8,  "name": "EMA Trend LTC",   "pair": "LTCUSDC",  "strategy": "EMA_CROSS_V1",   "iconStr": "Ł", "badgeColor": "bg-slate-400"},
+    {"id": 9,  "name": "Grid Trader XRP", "pair": "XRPUSDC",  "strategy": "GRID_V1",        "iconStr": "X", "badgeColor": "bg-slate-700"},
+    {"id": 10, "name": "Grid Trader XLM", "pair": "XLMUSDT",  "strategy": "GRID_V1",        "iconStr": "S", "badgeColor": "bg-sky-500"},
+    {"id": 11, "name": "Grid Trader BCH", "pair": "BCHUSDC",  "strategy": "GRID_V1",        "iconStr": "B", "badgeColor": "bg-emerald-600"},
+    {"id": 12, "name": "Grid Trader TRX", "pair": "TRXUSDT",  "strategy": "GRID_V1",        "iconStr": "T", "badgeColor": "bg-red-600"},
+    {"id": 13, "name": "Scalper DOGE",    "pair": "DOGEUSDC", "strategy": "SCALPER_PRO_V1", "iconStr": "D", "badgeColor": "bg-amber-500"},
+    {"id": 14, "name": "Scalper ZEC",     "pair": "ZECUSDC",  "strategy": "SCALPER_PRO_V1", "iconStr": "Z", "badgeColor": "bg-yellow-600"},
+    {"id": 15, "name": "Scalper HYPE",    "pair": "HYPEUSDT", "strategy": "SCALPER_PRO_V1", "iconStr": "H", "badgeColor": "bg-teal-500"},
+    {"id": 16, "name": "Scalper XMR",     "pair": "XMRUSDT",  "strategy": "SCALPER_PRO_V1", "iconStr": "M", "badgeColor": "bg-orange-700"},
 ]
 
 # --- PYDANTIC MODELS ---

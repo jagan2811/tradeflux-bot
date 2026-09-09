@@ -137,8 +137,10 @@ class ScalpingStrategy(BaseStrategy):
         c = list(self.candles)
         signals = []
 
-        # ATR-scaled sizing: risk 5% of capital, scaled down in high volatility
-        trade_capital = self.config["investment_amount"] * 0.05
+        # ATR-scaled sizing: risk 20% of capital (raised from 5% so a $250
+        # bot's baseline notional clears the $50 exchange minimum — see
+        # risk/limits.py), scaled down further in high volatility below.
+        trade_capital = self.config["investment_amount"] * 0.20
         volatility_scalar = min(1.0, min_atr / atr) if atr > 0 else 1.0
         trade_qty = round((trade_capital * volatility_scalar) / candle.close, 4)
 

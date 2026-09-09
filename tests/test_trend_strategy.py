@@ -33,7 +33,7 @@ async def test_bullish_crossover_sizes_by_investment_amount():
     sig = signals[0]
     assert sig.side.value == "BUY"
     assert sig.suggested_price == 200.0
-    assert sig.suggested_quantity == pytest.approx((10000.0 * 0.05) / 200.0, rel=1e-4)
+    assert sig.suggested_quantity == pytest.approx((10000.0 * 0.20) / 200.0, rel=1e-4)
 
 
 async def test_bearish_crossover_sizes_by_investment_amount():
@@ -42,7 +42,7 @@ async def test_bearish_crossover_sizes_by_investment_amount():
     assert len(signals) == 1
     sig = signals[0]
     assert sig.side.value == "SELL"
-    assert sig.suggested_quantity == pytest.approx((10000.0 * 0.05) / 100.0, rel=1e-4)
+    assert sig.suggested_quantity == pytest.approx((10000.0 * 0.20) / 100.0, rel=1e-4)
 
 
 async def test_low_price_symbol_no_longer_hardcoded_to_dust_quantity():

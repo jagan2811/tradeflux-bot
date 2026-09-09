@@ -91,9 +91,10 @@ class EMACrossStrategy(BaseStrategy):
         # unit count — a fixed 0.01 units is a very different notional on
         # BTC vs. SOL, and on lower-priced symbols was landing below the
         # exchange's $50 minimum-notional (see risk/limits.py) and getting
-        # rejected outright. Mirrors ScalpingStrategy's 5%-of-investment
-        # convention.
-        trade_capital = self.config["investment_amount"] * 0.05
+        # rejected outright. Mirrors ScalpingStrategy's 20%-of-investment
+        # convention (raised from 5% so a $250 bot still clears the $50
+        # floor: 250 * 0.05 = $12.50, below the minimum; 250 * 0.20 = $50).
+        trade_capital = self.config["investment_amount"] * 0.20
         trade_qty = round(trade_capital / candle.close, 6) if candle.close else 0.0
         if trade_qty <= 0:
             return []
