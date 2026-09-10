@@ -300,6 +300,70 @@ async def test_close_position_reprice_cancels_stale_order_and_places_new_one(om,
     assert om.position_store.get(999, "BTCUSDT") is None
 
 
+async def test_close_position_reprice_does_not_churn_when_cancel_fails(om, db_session):
+    """
+    Regression: if the cancel of a stale-priced resting order never
+    succeeds (e.g. Binance -2011 "Unknown order sent" for reasons outside
+    our control) so its DB status never advances past NEW, repeated polls
+    of the SAME still-open close request used to re-detect "price
+    mismatch" against that same permanently-NEW row every single time --
+    the id-resolution walk only ever advanced past DEAD (terminal)
+    entries, so it kept landing back on that live-but-stale base row
+    instead of the replacement already placed for it. Each poll placed
+    ANOTHER real replacement order on the exchange, and the bracket-
+    cleanup step then cancelled the PREVIOUS poll's replacement (mistaking
+    it for an unrelated bracket, since only the base id was excluded),
+    churning a brand new order onto the exchange every ~5s forever.
+    Confirmed live: 15 LIMIT orders placed and cancelled for one position
+    in under two minutes. Repeated polls at the same new price must place
+    exactly ONE replacement and then stabilize.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+
+    await om.close_position(snap.id, limit_price=110.0)
+    await _drain(broker)
+    assert om.position_store.get(999, "BTCUSDT") is not None
+
+    # Simulate cancel_order always failing (e.g. Binance -2011) so the
+    # stale order's DB status never advances past NEW.
+    original_cancel = broker.cancel_order
+
+    async def _always_fail_cancel(*args, **kwargs):
+        raise Exception("simulated: -2011 Unknown order sent")
+    broker.cancel_order = _always_fail_cancel
+
+    # Re-price to 115.0, repeatedly -- simulating several 5s polls of the
+    # same still-open close request against the same stale base order.
+    for _ in range(4):
+        await om.close_position(snap.id, limit_price=115.0)
+        await _drain(broker)
+        await asyncio.sleep(0.05)
+
+    broker.cancel_order = original_cancel
+
+    repo = TradingRepository(db_session)
+    orders = await repo.get_recent_orders(limit=50)
+    limit_115_orders = [
+        o for o in orders
+        if o.position_id == snap.id and o.order_type == OrderType.LIMIT and o.price == pytest.approx(115.0)
+    ]
+    # Exactly one replacement order should exist at the new price, not
+    # one per repeated poll.
+    assert len(limit_115_orders) == 1
+    assert limit_115_orders[0].status == OrderStatus.NEW
+
+
 async def test_flatten_retries_under_new_id_after_dead_prior_attempt(om, db_session):
     """
     Regression: _flatten_position's "already handled" check used to run

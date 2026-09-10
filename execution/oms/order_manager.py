@@ -466,39 +466,50 @@ class OrderManager:
         outdated_order_id = None
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
+            # Walk forward through this leg's numbered id variants
+            # (base, _R2, _R3, ...) to find the MOST RECENT attempt --
+            # dead or alive -- not just the first one found. A prior bug
+            # here always re-checked the base id specifically: since a
+            # cancelled-but-unconfirmed base order never gets its DB
+            # status updated to a terminal one on its own, every poll
+            # re-detected "price mismatch" against that same permanently
+            # NEW base row and placed ANOTHER replacement order, while the
+            # bracket-cleanup step below (excluding only the base id)
+            # cancelled the PREVIOUS cycle's replacement as if it were an
+            # unrelated bracket -- churning a new real order onto the
+            # exchange every ~5s. Confirmed live: 15 LIMIT orders placed
+            # and cancelled for position 175 in under two minutes.
+            attempt = 1
             client_order_id = base_client_order_id
             existing = await repo.get_order_by_client_id(client_order_id)
-            attempt = 1
-            while existing is not None and existing.status in self._DEAD_ORDER_STATUSES:
+            while True:
+                next_attempt = attempt + 1
+                next_id = f"{base_client_order_id}_R{next_attempt}"
+                next_existing = await repo.get_order_by_client_id(next_id)
+                if next_existing is None:
+                    break
+                attempt, client_order_id, existing = next_attempt, next_id, next_existing
+
+            if existing is not None and existing.status in self._DEAD_ORDER_STATUSES:
+                # Latest attempt is dead -- safe to retry under a fresh id.
                 attempt += 1
                 client_order_id = f"{base_client_order_id}_R{attempt}"
-                existing = await repo.get_order_by_client_id(client_order_id)
-
-            if existing is not None:
-                # Still alive under this exact id (PENDING_NEW/NEW/
+            elif existing is not None:
+                # Latest attempt is still alive (PENDING_NEW/NEW/
                 # PARTIALLY_FILLED). A MARKET close, or a LIMIT close at
                 # the SAME price, is already covered -- nothing to do. A
                 # LIMIT close at a DIFFERENT price means the user re-priced
-                # the request after the first order was already placed and
-                # is still resting -- that stale-priced order needs to be
-                # replaced, not silently left alone.
-                #
-                # Confirmed live: changing the limit price in the
-                # dashboard updated positions.close_limit_price, but the
-                # resting Binance order stayed at the old price forever --
-                # this check used to return unconditionally the moment any
-                # order existed for the leg, regardless of price.
+                # the request after this order was already placed and is
+                # still resting -- it needs to be replaced, not silently
+                # left alone (or, as above, replaced every single poll).
                 same_price = limit_price is None or (
                     existing.price is not None and abs(existing.price - limit_price) < 1e-9
                 )
                 if same_price:
                     return
                 outdated_order_id = existing.client_order_id
-                while True:
-                    attempt += 1
-                    client_order_id = f"{base_client_order_id}_R{attempt}"
-                    if await repo.get_order_by_client_id(client_order_id) is None:
-                        break
+                attempt += 1
+                client_order_id = f"{base_client_order_id}_R{attempt}"
 
         if outdated_order_id is not None:
             try:
