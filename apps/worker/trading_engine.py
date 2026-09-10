@@ -7,7 +7,7 @@ import httpx
 from sqlalchemy import text
 
 from core.config.settings import settings
-from core.logging import setup_logger
+from core.logging import setup_logger, enable_dashboard_notifications
 from core.exceptions import DataQualityError
 from core.models.events import CandleEvent, SignalEvent
 from core.models.enums import ExitReason
@@ -470,6 +470,7 @@ class TradingEngine:
 
 
 async def main():
+    enable_dashboard_notifications()
     # What the active strategies trade (top-20-by-market-cap expansion —
     # USDC-margined pairs where Binance lists one, else USDT); the rest are
     # watchlist-only symbols subscribed purely so the dashboard's ticker

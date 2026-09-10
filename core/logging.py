@@ -1,5 +1,6 @@
 import logging
 import sys
+import threading
 from core.config.settings import settings
 
 if sys.platform == "win32":
@@ -64,3 +65,65 @@ def setup_logger(name: str = "trading-bot") -> logging.Logger:
         logger.propagate = False
 
     return logger
+
+
+class _DashboardNotifyHandler(logging.Handler):
+    """
+    Best-effort forwards log records to the dashboard's Live System Events
+    feed (POST /api/internal/log -> broadcast over /ws/logs), so problems
+    and key trade events are visible from the dashboard's notification
+    center without needing to watch this process's own terminal.
+
+    Fire-and-forget on a background thread per record: log volume at
+    WARNING+ (what this is normally attached at) is low, a request that
+    hangs must never block the caller's own logging call, and losing a
+    notification occasionally is fine — this is a convenience feed, not
+    the system of record (the DB and this same terminal output still are).
+    """
+
+    def __init__(self, base_url: str):
+        super().__init__()
+        self._base_url = base_url.rstrip("/")
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            payload = {"level": record.levelname, "message": self.format(record)}
+        except Exception:
+            return
+        threading.Thread(target=self._send, args=(payload,), daemon=True).start()
+
+    def _send(self, payload: dict) -> None:
+        try:
+            import httpx
+            httpx.post(f"{self._base_url}/api/internal/log", json=payload, timeout=2.0)
+        except Exception:
+            pass
+
+
+def enable_dashboard_notifications(min_level: int = logging.WARNING) -> None:
+    """
+    Attaches _DashboardNotifyHandler to the root logger so every WARNING+
+    record from any logger in this process — not just ones a call site
+    explicitly wires up — reaches the dashboard's notification center.
+    Call once at process startup. Worker processes (trading_engine.py,
+    monitor_loop.py) should call this; api_server.py doesn't need to,
+    since it can push into its own log_manager in-process without HTTP.
+    """
+    root = logging.getLogger()
+    if any(isinstance(h, _DashboardNotifyHandler) for h in root.handlers):
+        return
+    handler = _DashboardNotifyHandler(settings.INTERNAL_API_BASE_URL)
+    handler.setLevel(min_level)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    root.addHandler(handler)
+
+
+def notify(level: str, message: str) -> None:
+    """
+    Explicitly pushes one event to the dashboard's notification center
+    regardless of log level — for business events worth surfacing even at
+    INFO (a position opening/closing) that would otherwise be filtered out
+    by enable_dashboard_notifications()'s WARNING+ threshold.
+    """
+    handler = _DashboardNotifyHandler(settings.INTERNAL_API_BASE_URL)
+    threading.Thread(target=handler._send, args=({"level": level, "message": message},), daemon=True).start()

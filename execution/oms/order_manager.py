@@ -2,7 +2,7 @@ from typing import Dict, Optional
 
 from core.config.settings import settings
 from core.exceptions import RiskViolationError, ExecutionError
-from core.logging import setup_logger
+from core.logging import setup_logger, notify
 from core.models.enums import OrderSide, OrderType, OrderStatus, PositionSide, PositionStatus, ExitReason
 from core.models.events import SignalEvent, ExecutionReportEvent
 
@@ -280,6 +280,7 @@ class OrderManager:
             f"[POSITION OPEN] bot={position.bot_id} {position.symbol} "
             f"{position.side.value} size={position.size} @ {position.avg_entry_price}"
         )
+        notify("SUCCESS", f"Position opened: {position.symbol} {position.side.value} {position.size} @ {position.avg_entry_price}")
         await self._place_exit_brackets(
             position, config,
             override_tp=order.override_take_profit_price,
@@ -383,6 +384,7 @@ class OrderManager:
             f"[POSITION CLOSED] pos={position_id} {symbol} via {order.client_order_id} "
             f"realized_pnl_delta={realized_delta:.4f}"
         )
+        notify("SUCCESS", f"Position closed: {symbol} (pos={position_id}) realized PnL {realized_delta:+.4f}")
 
         # Binance Futures has no server-side OCO for STOP_MARKET/TAKE_PROFIT_MARKET
         # pairs — explicitly cancel the sibling bracket leg ourselves.

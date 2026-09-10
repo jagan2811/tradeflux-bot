@@ -3,7 +3,7 @@ from datetime import date
 
 from sqlalchemy import text
 
-from core.logging import setup_logger
+from core.logging import setup_logger, enable_dashboard_notifications
 from core.config.settings import settings
 from core.singleton_lock import claim_singleton, heartbeat_loop
 from database.connection import AsyncSessionLocal
@@ -135,6 +135,7 @@ class SystemMonitor:
 
 
 if __name__ == "__main__":
+    enable_dashboard_notifications()
     monitor = SystemMonitor()
     try:
         asyncio.run(monitor.run())
