@@ -267,22 +267,24 @@ async def health_check(
     cfg:     Settings     = Depends(get_current_settings),
 ):
     db_flag = _kill_switch.is_active
+    position_mismatch = False
     try:
         result = await session.execute(
-            text("SELECT value FROM system_flags WHERE key = 'kill_switch_active'")
+            text("SELECT key, value FROM system_flags WHERE key IN ('kill_switch_active', 'position_mismatch_detected')")
         )
-        row = result.fetchone()
-        if row:
-            db_flag = bool(row[0])
+        flags = {row[0]: bool(row[1]) for row in result.fetchall()}
+        db_flag = flags.get("kill_switch_active", db_flag)
+        position_mismatch = flags.get("position_mismatch_detected", False)
     except Exception:
         pass
 
     return {
-        "status":            "ok",
-        "kill_switch_active": db_flag,
-        "version":           app.version,
-        "trading_mode":      cfg.TRADING_MODE,
-        "environment":       "testnet" if cfg.BINANCE_TESTNET else "production",
+        "status":                   "ok",
+        "kill_switch_active":       db_flag,
+        "position_mismatch_active": position_mismatch,
+        "version":                  app.version,
+        "trading_mode":             cfg.TRADING_MODE,
+        "environment":              "testnet" if cfg.BINANCE_TESTNET else "production",
     }
 
 @app.get("/api/bots")
@@ -709,14 +711,24 @@ async def get_recent_trades(session: AsyncSession = Depends(get_db_session)):
         return []
 
 @app.get("/api/orders")
-async def get_orders(session: AsyncSession = Depends(get_db_session)):
+async def get_orders(session: AsyncSession = Depends(get_db_session), bot_id: int | None = None):
     try:
-        result = await session.execute(text("""
+        # A bot-scoped request (Bot Center's "View Details") wants that
+        # bot's full recent history, not just whatever fits in the
+        # portfolio-wide 50-row cap.
+        limit = 200 if bot_id is not None else 50
+        query = """
             SELECT id, symbol, side, order_type, price, avg_fill_price, quantity,
                    filled_quantity, status, created_at as timestamp
             FROM order_executions
-            ORDER BY created_at DESC LIMIT 50
-        """))
+        """
+        params = {"limit": limit}
+        if bot_id is not None:
+            query += " WHERE bot_id = :bot_id"
+            params["bot_id"] = bot_id
+        query += " ORDER BY created_at DESC LIMIT :limit"
+
+        result = await session.execute(text(query), params)
         orders = []
         for row in result.mappings().fetchall():
             display_price = float(row["avg_fill_price"] or row["price"])

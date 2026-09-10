@@ -15,6 +15,7 @@ import database.models.system
 import database.models.daily_equity
 import database.models.bot_config
 import database.models.watchlist
+import database.models.process_heartbeat
 
 config = context.config
 

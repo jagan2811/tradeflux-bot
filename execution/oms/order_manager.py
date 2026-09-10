@@ -201,7 +201,29 @@ class OrderManager:
 
             current_status = order.status
             if current_status == event.status:
-                logger.debug(f"Execution report for {event.client_order_id} repeats {current_status.value}; no-op.")
+                # A synchronous broker ack (_place_and_track) can apply a
+                # terminal status (e.g. FILLED) before commission is known —
+                # Binance's place-order response doesn't carry it. The real
+                # commission (and sometimes a more precise avg price) only
+                # arrives later via the WS ORDER_TRADE_UPDATE, with the SAME
+                # status. Previously that repeat was pure no-op, so the
+                # commission was silently discarded and equity/PnL
+                # systematically under-counted fees (confirmed live: several
+                # orders sat at commission_paid=0.0 all session). Backfill it
+                # here instead of re-running fill side effects a second time.
+                if event.commission_paid and not order.commission_paid:
+                    await repo.update_order(
+                        event.client_order_id,
+                        commission_paid=event.commission_paid,
+                        commission_asset=event.commission_asset or order.commission_asset,
+                        avg_fill_price=event.average_price or order.avg_fill_price,
+                    )
+                    logger.info(
+                        f"Backfilled commission for {event.client_order_id} "
+                        f"from a later execution report ({current_status.value} repeat)."
+                    )
+                else:
+                    logger.debug(f"Execution report for {event.client_order_id} repeats {current_status.value}; no-op.")
                 return
 
             try:

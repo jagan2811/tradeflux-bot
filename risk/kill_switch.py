@@ -1,6 +1,8 @@
+import asyncio
 from typing import Optional
 
 from core.logging import setup_logger
+from core.alerting import send_alert
 from core.models.enums import ExitReason
 from execution.brokers.base import BrokerClient
 
@@ -30,6 +32,10 @@ class EmergencyKillSwitch:
         """Activates the kill switch, cancels all open orders, and flattens open positions."""
         logger.critical("EMERGENCY KILL SWITCH TRIGGERED")
         self.is_active = True
+        asyncio.create_task(send_alert(
+            "Emergency Kill Switch Triggered",
+            f"Halting trading, canceling open orders, and flattening positions for: {symbols}",
+        ))
 
         for sym in symbols:
             try:

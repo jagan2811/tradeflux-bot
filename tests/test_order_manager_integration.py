@@ -10,8 +10,8 @@ import asyncio
 import pytest
 from sqlalchemy import text
 
-from core.models.enums import OrderSide, OrderType
-from core.models.events import SignalEvent
+from core.models.enums import OrderSide, OrderType, OrderStatus
+from core.models.events import SignalEvent, ExecutionReportEvent
 from database.repository import TradingRepository
 from execution.brokers.paper_broker import PaperBrokerClient
 from execution.oms.order_manager import OrderManager
@@ -142,3 +142,62 @@ async def test_duplicate_signal_within_window_is_suppressed(om, db_session):
     # Only one entry order should have been created despite two submit_entry calls.
     buy_entries = [o for o in orders if o.bot_id == 999 and o.side == OrderSide.BUY and "EXIT" not in o.client_order_id]
     assert len(buy_entries) == 1
+
+
+async def test_repeat_execution_report_backfills_commission(om, db_session):
+    """
+    Regression: a synchronous broker ack (_place_and_track) can mark an
+    order FILLED before commission is known -- Binance's place-order
+    response doesn't carry it. The real commission arrives later via a
+    second execution report reporting the SAME terminal status. Previously
+    that repeat was treated as a pure no-op and the commission was
+    silently discarded (confirmed live: multiple real orders sat at
+    commission_paid=0.0 all session as a result).
+    """
+    repo = TradingRepository(db_session)
+    await repo.create_pending_order({
+        "client_order_id": "TEST_COMMISSION_BACKFILL",
+        "bot_id": 999,
+        "strategy_id": "TEST_STRAT",
+        "symbol": "BTCUSDT",
+        "side": OrderSide.BUY,
+        "order_type": OrderType.MARKET,
+        "status": OrderStatus.PENDING_NEW,
+        "price": 100.0,
+        "quantity": 1.0,
+    })
+
+    # First report: the synchronous ack path -- FILLED, no commission info yet.
+    await om.on_execution_report(ExecutionReportEvent(
+        order_id="1", client_order_id="TEST_COMMISSION_BACKFILL", symbol="BTCUSDT",
+        side=OrderSide.BUY, status=OrderStatus.FILLED,
+        filled_quantity=1.0, average_price=100.0,
+    ))
+    db_session.expire_all()  # on_execution_report writes via its own session; drop this session's stale identity-map cache
+    order = await repo.get_order_by_client_id("TEST_COMMISSION_BACKFILL")
+    assert order.status == OrderStatus.FILLED
+    assert order.commission_paid == 0.0
+
+    # Second report: the real WS confirmation, same terminal status, now
+    # carries the real commission -- must be backfilled, not discarded.
+    await om.on_execution_report(ExecutionReportEvent(
+        order_id="1", client_order_id="TEST_COMMISSION_BACKFILL", symbol="BTCUSDT",
+        side=OrderSide.BUY, status=OrderStatus.FILLED,
+        filled_quantity=1.0, average_price=100.0,
+        commission_paid=0.0621, commission_asset="USDT",
+    ))
+    db_session.expire_all()  # on_execution_report writes via its own session; drop this session's stale identity-map cache
+    order = await repo.get_order_by_client_id("TEST_COMMISSION_BACKFILL")
+    assert order.commission_paid == pytest.approx(0.0621)
+    assert order.commission_asset == "USDT"
+
+    # A third, identical repeat must NOT double-add the commission again.
+    await om.on_execution_report(ExecutionReportEvent(
+        order_id="1", client_order_id="TEST_COMMISSION_BACKFILL", symbol="BTCUSDT",
+        side=OrderSide.BUY, status=OrderStatus.FILLED,
+        filled_quantity=1.0, average_price=100.0,
+        commission_paid=0.0621, commission_asset="USDT",
+    ))
+    db_session.expire_all()  # on_execution_report writes via its own session; drop this session's stale identity-map cache
+    order = await repo.get_order_by_client_id("TEST_COMMISSION_BACKFILL")
+    assert order.commission_paid == pytest.approx(0.0621)

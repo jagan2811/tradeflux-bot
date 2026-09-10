@@ -11,6 +11,8 @@ from core.logging import setup_logger
 from core.exceptions import DataQualityError
 from core.models.events import CandleEvent, SignalEvent
 from core.models.enums import ExitReason
+from core.singleton_lock import claim_singleton, heartbeat_loop
+from core.alerting import send_alert
 
 from database.connection import AsyncSessionLocal
 
@@ -252,6 +254,52 @@ class TradingEngine:
             except Exception as e:
                 logger.error(f"Periodic reconciliation failed: {e}")
 
+    async def _poll_position_reconciliation(self):
+        """
+        Compares our own position ledger (position_store) against the
+        broker's real reported position for every symbol we think we're
+        exposed to. This is the earliest possible signal of ledger drift —
+        the exact class of bug (duplicate engine instances, a missed WS
+        fill) that silently corrupted the SOL ledger for ~40 minutes before
+        it was caught by hand, entirely through manual inspection. A
+        mismatch here means something is wrong *right now*, not eventually.
+        """
+        while self.is_running:
+            await asyncio.sleep(60)
+            try:
+                broker_positions = await self.broker.get_positions()
+                broker_qty_by_symbol = {}
+                for p in broker_positions:
+                    qty = float(p.get("positionAmt", p.get("size", 0)) or 0)
+                    if qty != 0:
+                        broker_qty_by_symbol[p["symbol"]] = qty
+
+                mismatches = []
+                for snap in self.position_store.all_open():
+                    our_qty = snap.size if snap.side == "LONG" else -snap.size
+                    real_qty = broker_qty_by_symbol.get(snap.symbol, 0.0)
+                    tolerance = max(0.001, abs(our_qty) * 0.01)
+                    if abs(our_qty - real_qty) > tolerance:
+                        mismatches.append((snap, our_qty, real_qty))
+
+                async with AsyncSessionLocal() as session:
+                    await session.execute(text("""
+                        INSERT INTO system_flags (key, value)
+                        VALUES ('position_mismatch_detected', :active)
+                        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+                    """), {"active": bool(mismatches)})
+                    await session.commit()
+
+                for snap, ours, real in mismatches:
+                    message = (
+                        f"pos={snap.id} {snap.symbol} bot={snap.bot_id}: our ledger says "
+                        f"{ours}, broker reports {real}. Needs manual review."
+                    )
+                    logger.critical(f"[LEDGER MISMATCH] {message}")
+                    await send_alert("Position Ledger Mismatch Detected", message)
+            except Exception as e:
+                logger.error(f"Position reconciliation check failed: {e}")
+
     # ------------------------------------------------------------------
     # CUSTOM WATCHLIST POLLING  (dashboard-added ticker symbols)
     # ------------------------------------------------------------------
@@ -363,6 +411,14 @@ class TradingEngine:
     # ------------------------------------------------------------------
     async def start(self):
         """Initializes background tasks and opens the WebSocket connection."""
+        # Claim the singleton lock before anything else — refuses to start
+        # a second instance while another one's heartbeat is still fresh.
+        # Directly targets a bug that let two trading_engine.py processes
+        # run against the same live account at once (confirmed live: this
+        # flipped a real exchange position LONG/SHORT/LONG/SHORT four
+        # times in ~40 minutes before it was caught by hand).
+        self._singleton_instance_id = await claim_singleton("trading_engine")
+
         self.is_running = True
         logger.info(f"Starting Trading Engine | Mode: {settings.TRADING_MODE} | Testnet: {settings.BINANCE_TESTNET}")
         logger.info(f"Subscribed Symbols: {self.symbols}")
@@ -376,6 +432,8 @@ class TradingEngine:
         await self.position_store.load_from_db()
         await self.order_manager.resolve_stale_orders()
 
+        asyncio.create_task(heartbeat_loop("trading_engine", self._singleton_instance_id, lambda: self.is_running))
+        asyncio.create_task(self._poll_position_reconciliation())
         asyncio.create_task(self.aggregator.run_periodic_flush())
         asyncio.create_task(self._sync_strategy_configs())
         asyncio.create_task(self._poll_kill_switch_flag())

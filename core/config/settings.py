@@ -58,6 +58,13 @@ class Settings(BaseSettings):
     RECONCILE_INTERVAL_SECONDS: float = 15.0
     STALE_ORDER_TIMEOUT_SECONDS: float = 30.0
 
+    # --- Alerting --------------------------------------------------------------
+    # Optional webhook for critical events (kill switch, duplicate-instance
+    # rejection, position-ledger mismatch). Works with Slack or Discord
+    # incoming webhooks unmodified (see core/alerting.py). Empty = disabled,
+    # not a hard dependency -- nothing in this app requires it to run.
+    ALERT_WEBHOOK_URL: str = ""
+
     @property
     def binance_rest_base(self) -> str:
         """

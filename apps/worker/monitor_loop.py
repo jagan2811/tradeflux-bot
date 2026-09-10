@@ -5,6 +5,7 @@ from sqlalchemy import text
 
 from core.logging import setup_logger
 from core.config.settings import settings
+from core.singleton_lock import claim_singleton, heartbeat_loop
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
 from database.models.daily_equity import DailyEquitySnapshot
@@ -115,8 +116,10 @@ class SystemMonitor:
 
     async def run(self):
         """Main loop executing periodic systemic checks."""
+        instance_id = await claim_singleton("monitor_loop")
         self.is_running = True
         logger.info("Starting System Monitor Loop...")
+        asyncio.create_task(heartbeat_loop("monitor_loop", instance_id, lambda: self.is_running))
 
         while self.is_running:
             await asyncio.gather(
