@@ -6,6 +6,7 @@ reachable (see tests/conftest.py) — run `docker-compose up -d timescaledb`
 and `python scripts/bootstrap_db.py` first to exercise this for real.
 """
 import asyncio
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import text
@@ -296,3 +297,47 @@ async def test_flatten_retries_under_new_id_after_dead_prior_attempt(om, db_sess
     retried = [o for o in orders if o.client_order_id == f"{dead_id}_R2"]
     assert len(retried) == 1
     assert retried[0].status == OrderStatus.FILLED
+
+
+async def test_get_stale_orders_ignores_legitimately_resting_conditional_orders(db_session):
+    """
+    Regression: get_stale_orders() used to flag ANY PENDING_NEW/NEW order
+    purely by age -- including a LIMIT/STOP_MARKET/TAKE_PROFIT_MARKET
+    order that reached NEW (broker-acknowledged, genuinely resting) and
+    is *supposed* to sit there indefinitely until its trigger price is
+    hit. That falsely tripped monitor_loop's "reconciliation may be hung"
+    alarm and wasted a broker call every reconciliation cycle for any
+    resting close/bracket order older than the timeout -- confirmed live
+    against a real, correctly-resting limit-close order. Only a still-
+    PENDING_NEW order (no broker ack at all, any type) or a stale NEW
+    MARKET order (which should fill within seconds) is actually stale.
+    """
+    repo = TradingRepository(db_session)
+    old_time = datetime.utcnow() - timedelta(seconds=999)
+
+    await repo.create_pending_order({
+        "client_order_id": "TEST_STALE_RESTING_LIMIT",
+        "bot_id": 999, "strategy_id": "TEST_STRAT", "symbol": "BTCUSDT",
+        "side": OrderSide.SELL, "order_type": OrderType.LIMIT,
+        "status": OrderStatus.NEW, "price": 100.0, "quantity": 1.0,
+        "created_at": old_time,
+    })
+    await repo.create_pending_order({
+        "client_order_id": "TEST_STALE_MARKET",
+        "bot_id": 999, "strategy_id": "TEST_STRAT", "symbol": "BTCUSDT",
+        "side": OrderSide.BUY, "order_type": OrderType.MARKET,
+        "status": OrderStatus.NEW, "price": 100.0, "quantity": 1.0,
+        "created_at": old_time,
+    })
+    await repo.create_pending_order({
+        "client_order_id": "TEST_STALE_PENDING_LIMIT",
+        "bot_id": 999, "strategy_id": "TEST_STRAT", "symbol": "BTCUSDT",
+        "side": OrderSide.SELL, "order_type": OrderType.LIMIT,
+        "status": OrderStatus.PENDING_NEW, "price": 100.0, "quantity": 1.0,
+        "created_at": old_time,
+    })
+
+    stale_ids = {o.client_order_id for o in await repo.get_stale_orders(older_than_seconds=30)}
+    assert "TEST_STALE_RESTING_LIMIT" not in stale_ids
+    assert "TEST_STALE_MARKET" in stale_ids
+    assert "TEST_STALE_PENDING_LIMIT" in stale_ids

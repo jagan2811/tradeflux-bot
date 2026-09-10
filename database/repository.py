@@ -3,14 +3,14 @@ from typing import List, Optional, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import update as sa_update, text
+from sqlalchemy import update as sa_update, text, or_, and_
 
 from database.models.market import Candlestick
 from database.models.execution import OrderExecution
 from database.models.position import Position
 from database.models.watchlist import WatchlistSymbol
 from core.models.events import CandleEvent
-from core.models.enums import OrderStatus, PositionStatus
+from core.models.enums import OrderStatus, OrderType, PositionStatus
 from core.logging import setup_logger
 
 _DEFAULT_BOT_CONFIG = {
@@ -105,15 +105,28 @@ class TradingRepository:
 
     async def get_stale_orders(self, older_than_seconds: float) -> List[OrderExecution]:
         """
-        Orders still sitting in PENDING_NEW/NEW past a timeout threshold —
-        candidates for the reconciliation loop to chase up with the broker
-        (or flag for manual review) rather than being forgotten.
+        Orders that look abandoned: still PENDING_NEW (no broker ack at
+        all, regardless of type) past the timeout, or a MARKET order still
+        NEW past the timeout (a market order should fill within seconds).
+
+        A LIMIT/STOP_MARKET/TAKE_PROFIT_MARKET order that reached NEW is
+        *supposed* to sit there indefinitely until its trigger price is
+        hit — that's it working correctly, not staleness. Previously this
+        flagged ANY PENDING_NEW/NEW order purely by age regardless of
+        type, so a legitimately resting conditional order (e.g. a
+        dashboard "Limit Close Position" waiting hours for its price) got
+        re-checked against the broker every reconciliation cycle forever
+        and tripped monitor_loop's "reconciliation may be hung" false
+        alarm after just 2 minutes, even though nothing was wrong.
         """
         cutoff = datetime.utcnow() - timedelta(seconds=older_than_seconds)
         result = await self.session.execute(
             select(OrderExecution).where(
-                OrderExecution.status.in_([OrderStatus.PENDING_NEW, OrderStatus.NEW]),
                 OrderExecution.created_at < cutoff,
+                or_(
+                    OrderExecution.status == OrderStatus.PENDING_NEW,
+                    and_(OrderExecution.status == OrderStatus.NEW, OrderExecution.order_type == OrderType.MARKET),
+                ),
             )
         )
         return list(result.scalars().all())
