@@ -977,14 +977,30 @@ async def trigger_emergency_stop(
 
     try:
         await _set_kill_switch_flag(session, active=True)
+        # The kill switch alone only blocks new orders and flattens what's
+        # already open -- it doesn't touch a bot's own Running/Paused/
+        # Stopped state, so the Bot Center kept showing every bot as
+        # "Running" right after an emergency stop even though nothing
+        # could actually trade. Stop every bot too, so the dashboard
+        # reflects reality and nothing quietly resumes generating signals
+        # the moment the kill switch is later reset. Left Stopped (not
+        # auto-restarted) on emergency-reset -- resuming trading after an
+        # incident should be a deliberate per-bot choice, not automatic.
+        await session.execute(text("""
+            INSERT INTO bot_status (bot_id, status, updated_at)
+            SELECT unnest(CAST(:bot_ids AS int[])), 'Stopped', NOW()
+            ON CONFLICT (bot_id) DO UPDATE
+                SET status     = 'Stopped',
+                    updated_at = EXCLUDED.updated_at
+        """), {"bot_ids": [b["id"] for b in BOT_METADATA]})
         await session.commit()
-        logger.info("Kill switch flag set in DB. Trading engine will cancel orders and flatten positions within 5 seconds.")
+        logger.info("Kill switch flag set in DB and every bot marked Stopped. Trading engine will cancel orders and flatten positions within 5 seconds.")
     except Exception as e:
-        logger.error(f"Failed to write kill switch flag to DB: {e}")
+        logger.error(f"Failed to write kill switch flag / stop bots in DB: {e}")
 
     return {
         "status":           "emergency_stop_activated",
-        "message":          "Kill switch written to DB. Trading engine will halt, cancel open orders, and flatten open positions within 5 seconds.",
+        "message":          "Kill switch written to DB and every bot marked Stopped. Trading engine will halt, cancel open orders, and flatten open positions within 5 seconds.",
         "affected_symbols": active_symbols,
     }
 
