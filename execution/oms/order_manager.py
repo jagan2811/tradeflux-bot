@@ -1,4 +1,5 @@
-from typing import Dict, Optional
+from datetime import date
+from typing import Dict, Optional, Tuple
 
 from core.config.settings import settings
 from core.exceptions import RiskViolationError, ExecutionError
@@ -65,6 +66,32 @@ class OrderManager:
         self.position_store = position_store
         self.mark_prices = mark_prices
         self.broker.set_execution_report_handler(self.on_execution_report)
+        self._daily_baseline_cache: Optional[Tuple[date, float]] = None
+
+    async def _get_daily_equity_baseline(self) -> float:
+        """
+        Today's frozen starting equity -- the reference point RiskEngine's
+        percentage-based notional limits are computed against. Using a
+        value fixed for the day (not continuously-fluctuating live equity)
+        avoids a pro-cyclical feedback loop where a losing day shrinks the
+        limit right when positions are already open against the old,
+        larger one. Shared with monitor_loop.py's drawdown baseline (same
+        daily_equity_snapshots row via get_or_create_daily_baseline) --
+        whichever process checks first each day creates it. Cached
+        in-memory and only refreshed once per calendar day, so this
+        doesn't cost a DB round-trip on every single signal.
+        """
+        today = date.today()
+        if self._daily_baseline_cache is not None and self._daily_baseline_cache[0] == today:
+            return self._daily_baseline_cache[1]
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            current_equity = await repo.get_current_equity(settings.INITIAL_PAPER_BALANCE, use_live_prices=True)
+            baseline = await repo.get_or_create_daily_baseline(current_equity)
+
+        self._daily_baseline_cache = (today, baseline)
+        return baseline
 
     # ------------------------------------------------------------------
     # Entry
@@ -88,8 +115,9 @@ class OrderManager:
             return
 
         try:
+            equity_baseline = await self._get_daily_equity_baseline()
             self.risk_manager.validate_signal(
-                symbol, price, qty,
+                symbol, price, qty, equity_baseline,
                 open_position_count=self.position_store.open_count(),
                 current_aggregate_notional=self.position_store.aggregate_notional(self.mark_prices),
             )

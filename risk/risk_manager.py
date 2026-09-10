@@ -19,19 +19,22 @@ class RiskManager:
         symbol: str,
         price: float,
         quantity: float,
+        equity_baseline: float,
         open_position_count: int = 0,
         current_aggregate_notional: float = 0.0,
     ) -> bool:
         """
         Validates a signal against all risk parameters before execution:
         kill switch, per-order notional, and portfolio-wide exposure
-        (concurrent position count + aggregate notional).
+        (concurrent position count + aggregate notional) -- the notional
+        limits are percentages of equity_baseline (the day's frozen
+        starting equity; see RiskEngine's docstring for why).
         """
         if self.kill_switch.is_active:
             raise RiskViolationError("Execution blocked: Emergency Kill Switch is ACTIVE.")
 
-        self.limits.validate_order(symbol, price, quantity)
+        self.limits.validate_order(symbol, price, quantity, equity_baseline)
         self.limits.validate_portfolio_exposure(
-            open_position_count, current_aggregate_notional, price * quantity
+            open_position_count, current_aggregate_notional, price * quantity, equity_baseline
         )
         return True

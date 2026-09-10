@@ -111,10 +111,10 @@ class TradingEngine:
         self.kill_switch = EmergencyKillSwitch(rest_client=self.broker)
         self.risk_manager = RiskManager(
             limits=RiskEngine(
-                max_notional_per_order=settings.MAX_NOTIONAL_PER_ORDER,
+                max_notional_per_order_pct=settings.MAX_NOTIONAL_PER_ORDER_PCT,
                 max_daily_drawdown_pct=settings.MAX_DAILY_DRAWDOWN_PCT,
                 max_concurrent_positions=settings.MAX_CONCURRENT_POSITIONS,
-                max_aggregate_notional=settings.MAX_AGGREGATE_NOTIONAL,
+                max_aggregate_notional_pct=settings.MAX_AGGREGATE_NOTIONAL_PCT,
             ),
             kill_switch=self.kill_switch,
         )

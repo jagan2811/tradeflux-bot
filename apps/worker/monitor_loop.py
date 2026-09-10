@@ -1,5 +1,4 @@
 import asyncio
-from datetime import date
 
 from sqlalchemy import text
 
@@ -8,7 +7,6 @@ from core.config.settings import settings
 from core.singleton_lock import claim_singleton, heartbeat_loop
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
-from database.models.daily_equity import DailyEquitySnapshot
 
 logger = setup_logger("MonitorLoop")
 
@@ -45,18 +43,6 @@ class SystemMonitor:
         return await repo.get_current_equity(settings.INITIAL_PAPER_BALANCE, use_live_prices=True)
 
     @staticmethod
-    async def _get_or_create_daily_baseline(session, current_equity: float) -> float:
-        today = date.today()
-        snapshot = await session.get(DailyEquitySnapshot, today)
-        if snapshot is None:
-            snapshot = DailyEquitySnapshot(trading_day=today, starting_equity=current_equity)
-            session.add(snapshot)
-            await session.commit()
-            logger.info(f"Recorded new daily equity baseline: ${current_equity:,.2f}")
-            return current_equity
-        return snapshot.starting_equity
-
-    @staticmethod
     async def _set_kill_switch_flag(session, active: bool):
         """Writes to the same system_flags table used by api_server.py."""
         await session.execute(text("""
@@ -77,7 +63,8 @@ class SystemMonitor:
         try:
             async with AsyncSessionLocal() as session:
                 current_equity = await self._get_equity(session)
-                baseline = await self._get_or_create_daily_baseline(session, current_equity)
+                repo = TradingRepository(session)
+                baseline = await repo.get_or_create_daily_baseline(current_equity)
 
                 if baseline <= 0:
                     return

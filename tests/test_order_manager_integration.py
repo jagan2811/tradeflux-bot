@@ -44,7 +44,14 @@ async def om(db_session):
 
     kill_switch = EmergencyKillSwitch(broker)
     risk_manager = RiskManager(
-        limits=RiskEngine(max_notional_per_order=5000.0, max_concurrent_positions=4, max_aggregate_notional=20000.0),
+        # Percentages deliberately huge: these tests exercise OMS/order
+        # lifecycle behavior, not risk-limit enforcement (see
+        # test_risk_limits.py for that) -- and equity_baseline now comes
+        # from a real query against this shared, live-trading DB (see
+        # OrderManager._get_daily_equity_baseline), so a tight percentage
+        # here would make these tests flaky against whatever the real
+        # account's equity happens to be at test time.
+        limits=RiskEngine(max_notional_per_order_pct=1e6, max_concurrent_positions=4, max_aggregate_notional_pct=1e6),
         kill_switch=kill_switch,
     )
     position_store = PositionStore()

@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import List, Optional, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,6 +10,7 @@ from database.models.execution import OrderExecution
 from database.models.position import Position
 from database.models.watchlist import WatchlistSymbol
 from database.models.live_price import LivePrice
+from database.models.daily_equity import DailyEquitySnapshot
 from core.models.events import CandleEvent
 from core.models.enums import OrderStatus, OrderType, PositionStatus
 from core.logging import setup_logger
@@ -288,6 +289,28 @@ class TradingRepository:
                 unrealized += (position.avg_entry_price - price) * position.size
 
         return initial_balance + realized - commission + unrealized
+
+    async def get_or_create_daily_baseline(self, current_equity: float) -> float:
+        """
+        Today's frozen starting equity -- the reference point for both the
+        drawdown kill switch (monitor_loop.py) and percentage-based risk
+        limits (RiskEngine, via OrderManager). Idempotent: whichever
+        process checks first each day creates the row with whatever
+        current_equity it computed; every later caller that day (from
+        either process) gets that same frozen value back, ignoring
+        whatever current_equity they passed. Shared here (rather than
+        duplicated per-process) so both processes can never disagree on
+        when the day rolled over or what today's baseline actually is.
+        """
+        today = date.today()
+        snapshot = await self.session.get(DailyEquitySnapshot, today)
+        if snapshot is None:
+            snapshot = DailyEquitySnapshot(trading_day=today, starting_equity=current_equity)
+            self.session.add(snapshot)
+            await self.session.commit()
+            logger.info(f"Recorded new daily equity baseline: ${current_equity:,.2f}")
+            return current_equity
+        return snapshot.starting_equity
 
     # ------------------------------------------------------------------
     # Bot configuration (stop_loss_pct / take_profit_pct / grid band)

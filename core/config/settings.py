@@ -23,9 +23,15 @@ class Settings(BaseSettings):
     INITIAL_PAPER_BALANCE: float = 10000.0
 
     # --- Risk ---------------------------------------------------------------
-    MAX_NOTIONAL_PER_ORDER: float = 2000.0
+    # Percentages of the day's frozen starting equity (not fixed dollar
+    # amounts, which go stale as the account grows or shrinks) -- see
+    # RiskEngine's docstring. MAX_AGGREGATE_NOTIONAL_PCT is deliberately
+    # less than MAX_NOTIONAL_PER_ORDER_PCT * MAX_CONCURRENT_POSITIONS so
+    # positions can't all simultaneously sit at their individual max with
+    # zero margin buffer left.
+    MAX_NOTIONAL_PER_ORDER_PCT: float = 0.10
     MAX_CONCURRENT_POSITIONS: int = 4
-    MAX_AGGREGATE_NOTIONAL: float = 6000.0
+    MAX_AGGREGATE_NOTIONAL_PCT: float = 0.50
     MAX_DAILY_DRAWDOWN_PCT: float = 0.05
 
     # --- Database Configuration (TimescaleDB / PostgreSQL) ------------------
