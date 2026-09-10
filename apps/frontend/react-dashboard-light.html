@@ -924,10 +924,10 @@
                         </div>
                     </div>
 
-                    <div className="space-y-4 flex-1 overflow-y-auto no-scrollbar">
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 flex-1 overflow-y-auto no-scrollbar content-start">
                         {isLoading && <div className="absolute inset-0 flex items-center justify-center text-slate-500 font-bold z-10">Listening for signals...</div>}
-                        {!isLoading && filtered.length === 0 && <div className="text-center text-slate-500 dark:text-zinc-500 mt-10">No active signals generated yet.</div>}
-                        
+                        {!isLoading && filtered.length === 0 && <div className="col-span-full text-center text-slate-500 dark:text-zinc-500 mt-10">No active signals generated yet.</div>}
+
                         {filtered.map(sig => {
                             const isBuy = sig.side === 'BUY';
                             const sideColor = isBuy ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20' : 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/20';
