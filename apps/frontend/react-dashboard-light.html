@@ -218,7 +218,7 @@
         const Header = ({ onKillModalOpen, theme, toggleTheme }) => {
             const [time, setTime] = useState("");
             useEffect(() => {
-                const timer = setInterval(() => setTime(new Date().toLocaleTimeString('en-IN', { hour12: false })), 1000);
+                const timer = setInterval(() => setTime(new Date().toLocaleTimeString('en-GB', { hour12: false, timeZone: 'UTC' })), 1000);
                 return () => clearInterval(timer);
             }, []);
 
@@ -236,7 +236,7 @@
                         <div className="flex items-center gap-3">
                             <div className="hidden md:flex items-center gap-4 text-xs mr-2">
                                 <div><div className="text-slate-500 dark:text-zinc-500">Latency</div><div className="text-slate-800 dark:text-zinc-300 font-mono">24ms</div></div>
-                                <div><div className="text-slate-500 dark:text-zinc-500">Time</div><div className="text-slate-800 dark:text-zinc-300 font-mono">{time}</div></div>
+                                <div><div className="text-slate-500 dark:text-zinc-500">Time (UTC)</div><div className="text-slate-800 dark:text-zinc-300 font-mono">{time}</div></div>
                             </div>
                             <button
                                 onClick={() => { const key = prompt('Internal API Key (must match INTERNAL_API_KEY in .env):', getApiKey()); if (key !== null) setApiKey(key.trim()); }}
@@ -773,16 +773,16 @@
                             {!isLoading && filtered.length > 0 && (
                                 <div className="min-w-[620px]">
                                     <div className="grid grid-cols-[1.1fr_0.7fr_1fr_1fr_1fr_0.9fr] gap-3 px-2 pb-2 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
-                                        <div>Date</div><div>Side</div><div className="text-right">Entry</div><div className="text-right">Exit</div><div className="text-right">P&amp;L</div><div>Status</div>
+                                        <div>Date (UTC)</div><div>Side</div><div className="text-right">Entry</div><div className="text-right">Exit</div><div className="text-right">P&amp;L</div><div>Status</div>
                                     </div>
                                     {filtered.map(t => (
                                         <div key={t.id} className="grid grid-cols-[1.1fr_0.7fr_1fr_1fr_1fr_0.9fr] gap-3 items-center px-2 py-3 border-b border-slate-100 dark:border-zinc-800/50 text-sm">
                                             <div>
                                                 <div className="text-xs font-bold text-slate-900 dark:text-white">
-                                                    {t.timestamp ? new Date(t.timestamp).toLocaleDateString(undefined, { month: 'short', day: '2-digit' }) : '—'}
+                                                    {t.timestamp ? new Date(t.timestamp).toLocaleDateString(undefined, { month: 'short', day: '2-digit', timeZone: 'UTC' }) : '—'}
                                                 </div>
                                                 <div className="text-[10px] text-slate-500 dark:text-zinc-500 font-mono">
-                                                    {t.timestamp ? new Date(t.timestamp).toLocaleTimeString(undefined, { hour12: false }) : ''}
+                                                    {t.timestamp ? new Date(t.timestamp).toLocaleTimeString(undefined, { hour12: false, timeZone: 'UTC' }) : ''}
                                                 </div>
                                             </div>
                                             <div>
@@ -1155,7 +1155,7 @@
                     <div className="flex-1 overflow-x-auto no-scrollbar">
                         <div className="min-w-[900px]">
                             <div className="grid grid-cols-[1.5fr_1fr_1fr_1fr_1fr_1fr_1.5fr] gap-4 px-4 py-3 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
-                                <div>PAIR</div><div>TYPE</div><div className="text-right">ENTRY</div><div className="text-right">EXIT</div><div className="text-right">P/L</div><div>STATUS</div><div>DATE</div>
+                                <div>PAIR</div><div>TYPE</div><div className="text-right">ENTRY</div><div className="text-right">EXIT</div><div className="text-right">P/L</div><div>STATUS</div><div>DATE (UTC)</div>
                             </div>
 
                             <div className="flex flex-col relative min-h-[100px]">
@@ -1180,7 +1180,7 @@
                                             <span className={`px-2.5 py-1 rounded text-[10px] font-bold border ${trade.status === 'Profit' ? 'text-emerald-600 dark:text-emerald-500 bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/20' : trade.status === 'Loss' ? 'text-red-600 dark:text-red-500 bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20' : 'text-amber-600 dark:text-amber-500 bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/20'}`}>{trade.status}</span>
                                         </div>
                                         <div className="text-slate-600 dark:text-zinc-400 text-sm font-medium">
-                                            {trade.timestamp ? new Date(trade.timestamp).toLocaleDateString(undefined, { month: 'short', day: '2-digit' }) : '—'}, {trade.timestamp ? new Date(trade.timestamp).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : ''}
+                                            {trade.timestamp ? new Date(trade.timestamp).toLocaleDateString(undefined, { month: 'short', day: '2-digit', timeZone: 'UTC' }) : '—'}, {trade.timestamp ? new Date(trade.timestamp).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZone: 'UTC' }) : ''}
                                         </div>
                                     </div>
                                 ))}
@@ -2281,7 +2281,7 @@
                                 {/* Header */}
                                 <div className="grid grid-cols-[1.2fr_1.2fr_0.8fr_0.8fr_1fr_1fr_1.2fr_1.2fr_1fr] gap-3 px-4 py-3 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
                                     {[
-                                        ['date', 'Date'], ['pair', 'Pair'], ['type', 'Type'], ['side', 'Side'],
+                                        ['date', 'Date (UTC)'], ['pair', 'Pair'], ['type', 'Type'], ['side', 'Side'],
                                         ['price', 'Price'], ['amount', 'Amount'], ['filled', 'Filled'],
                                         ['total', 'Total'], ['status', 'Status'],
                                     ].map(([key, label]) => (
@@ -2317,13 +2317,13 @@
                                     )}
                                     {paginated.map(order => (
                                         <div key={order.id} className="grid grid-cols-[1.2fr_1.2fr_0.8fr_0.8fr_1fr_1fr_1.2fr_1.2fr_1fr] gap-3 items-center px-4 py-3 border-b border-slate-100 dark:border-zinc-800/50 hover:bg-slate-50 dark:hover:bg-zinc-900/30 transition-colors">
-                                            {/* Date + Time — rendered in the viewer's local timezone, matching Binance's own UI */}
+                                            {/* Date + Time — always shown in UTC */}
                                             <div>
                                                 <div className="text-xs font-bold text-slate-900 dark:text-white">
-                                                    {order.timestamp ? new Date(order.timestamp).toLocaleDateString(undefined, { month: 'short', day: '2-digit', year: 'numeric' }) : 'Today'}
+                                                    {order.timestamp ? new Date(order.timestamp).toLocaleDateString(undefined, { month: 'short', day: '2-digit', year: 'numeric', timeZone: 'UTC' }) : 'Today'}
                                                 </div>
                                                 <div className="text-[10px] text-slate-500 dark:text-zinc-500 font-mono mt-0.5">
-                                                    {order.timestamp ? new Date(order.timestamp).toLocaleTimeString(undefined, { hour12: false }) : '--:--:--'}
+                                                    {order.timestamp ? new Date(order.timestamp).toLocaleTimeString(undefined, { hour12: false, timeZone: 'UTC' }) : '--:--:--'}
                                                 </div>
                                             </div>
                                             {/* Pair */}
