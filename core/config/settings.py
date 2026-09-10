@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     RECONCILE_INTERVAL_SECONDS: float = 15.0
     STALE_ORDER_TIMEOUT_SECONDS: float = 30.0
 
+    # How often monitor_loop.py re-checks drawdown/stale orders. Lowered
+    # from a hardcoded 30s -- crypto can move enough in 30s that a slower
+    # check meaningfully delays the drawdown kill switch tripping.
+    MONITOR_LOOP_INTERVAL_SECONDS: float = 5.0
+
     # --- Alerting --------------------------------------------------------------
     # Optional webhook for critical events (kill switch, duplicate-instance
     # rejection, position-ledger mismatch). Works with Slack or Discord

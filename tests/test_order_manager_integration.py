@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import text
 
-from core.models.enums import OrderSide, OrderType, OrderStatus, ExitReason
+from core.models.enums import OrderSide, OrderType, OrderStatus, ExitReason, PositionSide, PositionStatus
 from core.models.events import SignalEvent, ExecutionReportEvent
 from database.repository import TradingRepository
 from execution.brokers.paper_broker import PaperBrokerClient
@@ -459,3 +459,61 @@ async def test_get_stale_orders_ignores_legitimately_resting_conditional_orders(
     assert "TEST_STALE_RESTING_LIMIT" not in stale_ids
     assert "TEST_STALE_MARKET" in stale_ids
     assert "TEST_STALE_PENDING_LIMIT" in stale_ids
+
+
+async def test_get_current_equity_prefers_live_price_over_candle_close(db_session):
+    """
+    The drawdown kill switch needs prices fresh enough to react within a
+    single candle, not just at candle close -- crypto can move a lot in
+    a minute. get_current_equity(use_live_prices=True) should mark
+    unrealized PnL against the latest WS tick (live_prices, written by
+    trading_engine.py on every tick) when there is a fresh one, falling
+    back to the last saved candle close otherwise. use_live_prices=False
+    (the dashboard summary's existing behavior) must stay candle-only.
+    """
+    # A dedicated fake symbol, not a real traded pair -- candlesticks and
+    # live_prices are shared, unscoped tables (not tagged by TEST_BOT_ID
+    # like positions/orders), so a real symbol here risks colliding with
+    # whatever the live trading_engine.py process is concurrently writing.
+    symbol = "NXSTESTUSDT"
+    repo = TradingRepository(db_session)
+
+    await repo.create_position({
+        "bot_id": 999, "strategy_id": "TEST_STRAT", "symbol": symbol,
+        "side": PositionSide.LONG, "size": 1.0, "avg_entry_price": 100.0,
+        "commission_paid": 0.0, "status": PositionStatus.OPEN,
+    })
+    try:
+        await db_session.execute(text("""
+            INSERT INTO candlesticks (symbol, timestamp, interval, open, high, low, close, volume)
+            VALUES (:symbol, NOW(), '1m', 100, 106, 99, 105, 10)
+        """), {"symbol": symbol})
+        await db_session.commit()
+
+        # This runs against the same shared, non-isolated DB the live
+        # trading_engine.py process writes to (see conftest.py), so other
+        # bots' real realized PnL/commission can shift the absolute
+        # equity number between assertions -- assert the DELTA the live
+        # tick introduces instead of an exact total, which is robust
+        # regardless of concurrent live activity.
+
+        # No live tick yet -- falls back to the candle close (105).
+        equity_before_tick = await repo.get_current_equity(1000.0, use_live_prices=True)
+
+        # A live tick arrives at 110 -- should now be preferred, adding
+        # exactly $5 more unrealized PnL on this 1.0-size test position
+        # (110 - 105 = 5) versus the candle-close-only figure.
+        await repo.update_live_price(symbol, 110.0)
+        await db_session.commit()
+        equity_with_tick = await repo.get_current_equity(1000.0, use_live_prices=True)
+        assert equity_with_tick - equity_before_tick == pytest.approx(5.0)
+
+        # Dashboard's existing (candle-only) path is unaffected by the tick.
+        equity_candle_only = await repo.get_current_equity(1000.0, use_live_prices=False)
+        assert equity_candle_only == pytest.approx(equity_before_tick)
+    finally:
+        # candlesticks/live_prices aren't scoped to TEST_BOT_ID, so the
+        # autouse cleanup fixture won't touch them -- clean up explicitly.
+        await db_session.execute(text("DELETE FROM candlesticks WHERE symbol = :symbol"), {"symbol": symbol})
+        await db_session.execute(text("DELETE FROM live_prices WHERE symbol = :symbol"), {"symbol": symbol})
+        await db_session.commit()

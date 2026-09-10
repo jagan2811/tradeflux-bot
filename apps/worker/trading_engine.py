@@ -44,6 +44,13 @@ logger = setup_logger("TradingEngine")
 # previously every single WS tick triggered a fresh HTTP round trip.
 _TICK_BROADCAST_INTERVAL_SECONDS = 0.5
 
+# How often each symbol's live tick price is persisted to the live_prices
+# table (read by monitor_loop.py's drawdown check). Coarser than the
+# dashboard broadcast throttle above -- the drawdown check only polls every
+# MONITOR_LOOP_INTERVAL_SECONDS anyway, so writing more often than that
+# would just add DB load with no one reading the extra freshness.
+_LIVE_PRICE_DB_WRITE_INTERVAL_SECONDS = 2.0
+
 
 class TradingEngine:
     """
@@ -122,6 +129,7 @@ class TradingEngine:
 
         self._http_client: Optional[httpx.AsyncClient] = None
         self._last_tick_broadcast: Dict[str, float] = {}
+        self._last_live_price_write: Dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Internal dashboard notifications (best-effort, never blocks trading)
@@ -143,6 +151,28 @@ class TradingEngine:
             return
         self._last_tick_broadcast[symbol] = now
         await self._post_internal("/api/internal/tick", {"symbol": symbol, "price": price, "change_pct": change_pct})
+
+    async def _maybe_persist_live_price(self, symbol: str, price: float) -> None:
+        """
+        Throttled upsert into live_prices -- the drawdown check in
+        monitor_loop.py (a separate process, no WS connection of its own)
+        reads this instead of the 1-minute candlesticks table, so it can
+        react to a fast move within the same minute instead of only at the
+        next candle close. Best-effort: a failed write here should never
+        interrupt tick processing.
+        """
+        now = time.monotonic()
+        last = self._last_live_price_write.get(symbol, 0.0)
+        if now - last < _LIVE_PRICE_DB_WRITE_INTERVAL_SECONDS:
+            return
+        self._last_live_price_write[symbol] = now
+        try:
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                await repo.update_live_price(symbol, price)
+                await session.commit()
+        except Exception as e:
+            logger.debug(f"Failed to persist live price for {symbol}: {e}")
 
     async def _notify_signal(self, signal: SignalEvent) -> None:
         await self._post_internal("/api/internal/log", {
@@ -384,6 +414,7 @@ class TradingEngine:
                     self.broker.update_mock_price(symbol, price)
 
                 await self._maybe_broadcast_tick(symbol, price, change_pct)
+                await self._maybe_persist_live_price(symbol, price)
                 logger.debug(f"[TICK] {symbol} @ {price} ({change_pct:+.2f}%)")
 
             elif "kline" in stream_name:

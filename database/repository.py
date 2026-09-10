@@ -9,6 +9,7 @@ from database.models.market import Candlestick
 from database.models.execution import OrderExecution
 from database.models.position import Position
 from database.models.watchlist import WatchlistSymbol
+from database.models.live_price import LivePrice
 from core.models.events import CandleEvent
 from core.models.enums import OrderStatus, OrderType, PositionStatus
 from core.logging import setup_logger
@@ -226,21 +227,58 @@ class TradingRepository:
         row = result.first()
         return float(row[0]) if row else None
 
-    async def get_current_equity(self, initial_balance: float) -> float:
+    async def update_live_price(self, symbol: str, price: float) -> None:
+        """Upserts this symbol's latest WS tick price -- one row per symbol,
+        overwritten on every update. See LivePrice's docstring."""
+        await self.session.execute(text("""
+            INSERT INTO live_prices (symbol, price, updated_at)
+            VALUES (:symbol, :price, NOW())
+            ON CONFLICT (symbol) DO UPDATE SET price = EXCLUDED.price, updated_at = EXCLUDED.updated_at
+        """), {"symbol": symbol, "price": price})
+
+    async def get_live_price(self, symbol: str, max_age_seconds: float = 60.0) -> Optional[float]:
+        """
+        Latest live tick price, or None if there isn't one yet or it's
+        older than max_age_seconds (e.g. a thin/illiquid symbol that
+        hasn't ticked in a while) -- callers should fall back to
+        get_latest_price (candle close) in that case rather than trust a
+        stale "live" price that's actually staler than a fresh candle.
+        """
+        result = await self.session.execute(
+            select(LivePrice.price, LivePrice.updated_at).where(LivePrice.symbol == symbol)
+        )
+        row = result.first()
+        if row is None:
+            return None
+        price, updated_at = row
+        if (datetime.utcnow() - updated_at).total_seconds() > max_age_seconds:
+            return None
+        return float(price)
+
+    async def get_current_equity(self, initial_balance: float, use_live_prices: bool = False) -> float:
         """
         Single source of truth for "what is the account worth right now":
         starting balance + realized PnL - commission paid + unrealized PnL
-        on open positions (marked against the latest saved candle close).
-        Used by both the drawdown kill switch (apps/worker/monitor_loop.py)
-        and the dashboard's portfolio summary, so the two can never
-        silently disagree on what "current equity" means.
+        on open positions. Used by both the drawdown kill switch
+        (apps/worker/monitor_loop.py) and the dashboard's portfolio
+        summary -- they can report slightly different numbers now, by
+        design: use_live_prices=True marks against the latest WS tick
+        (falling back to the last candle close if there isn't a fresh
+        one), which the drawdown check needs since crypto can move
+        meaningfully within a single 1-minute candle; the dashboard summary
+        stays on plain candle closes, which is fresh enough for display and
+        keeps that number's trend continuous rather than jumpy tick-to-tick.
         """
         realized = await self.get_realized_pnl_summary()
         commission = await self.get_total_commission()
 
         unrealized = 0.0
         for position in await self.list_open_positions():
-            price = await self.get_latest_price(position.symbol)
+            price = None
+            if use_live_prices:
+                price = await self.get_live_price(position.symbol)
+            if price is None:
+                price = await self.get_latest_price(position.symbol)
             if price is None:
                 continue
             side = position.side.value if hasattr(position.side, "value") else position.side

@@ -34,11 +34,15 @@ class SystemMonitor:
         self.is_running = False
 
     async def _get_equity(self, session) -> float:
-        # Shared with the dashboard's portfolio summary (apps/api/api_server.py)
-        # via TradingRepository.get_current_equity, so the two can never
-        # silently disagree on what "current equity" means.
+        # use_live_prices=True: mark against the latest WS tick
+        # (trading_engine.py writes to live_prices on every tick, throttled)
+        # rather than the last 1-minute candle close -- crypto can move
+        # meaningfully within a single candle, and this number specifically
+        # feeds the drawdown kill switch, so it should be as fresh as
+        # possible. Falls back to the candle close per-symbol if a symbol
+        # has no live_prices row yet or it's gone stale (see get_live_price).
         repo = TradingRepository(session)
-        return await repo.get_current_equity(settings.INITIAL_PAPER_BALANCE)
+        return await repo.get_current_equity(settings.INITIAL_PAPER_BALANCE, use_live_prices=True)
 
     @staticmethod
     async def _get_or_create_daily_baseline(session, current_equity: float) -> float:
@@ -126,7 +130,7 @@ class SystemMonitor:
                 self._check_global_drawdown(),
                 self._check_stale_orders(),
             )
-            await asyncio.sleep(30)
+            await asyncio.sleep(settings.MONITOR_LOOP_INTERVAL_SECONDS)
 
     def stop(self):
         """Gracefully halts the monitor loop."""

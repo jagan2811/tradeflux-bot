@@ -11,6 +11,7 @@ import database.models.system
 import database.models.daily_equity
 import database.models.bot_config
 import database.models.watchlist
+import database.models.live_price
 
 # Every DB-touching test uses this bot_id as its "test bot" convention
 # (see test_order_manager_integration.py). Centralized here so cleanup
