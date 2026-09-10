@@ -718,15 +718,17 @@ async def get_orders(session: AsyncSession = Depends(get_db_session), bot_id: in
         # portfolio-wide 50-row cap.
         limit = 200 if bot_id is not None else 50
         query = """
-            SELECT id, symbol, side, order_type, price, avg_fill_price, quantity,
-                   filled_quantity, status, created_at as timestamp
-            FROM order_executions
+            SELECT oe.id, oe.symbol, oe.side, oe.order_type, oe.price, oe.avg_fill_price,
+                   oe.quantity, oe.filled_quantity, oe.status, oe.created_at as timestamp,
+                   oe.client_order_id, p.realized_pnl as position_realized_pnl
+            FROM order_executions oe
+            LEFT JOIN positions p ON oe.position_id = p.id
         """
         params = {"limit": limit}
         if bot_id is not None:
-            query += " WHERE bot_id = :bot_id"
+            query += " WHERE oe.bot_id = :bot_id"
             params["bot_id"] = bot_id
-        query += " ORDER BY created_at DESC LIMIT :limit"
+        query += " ORDER BY oe.created_at DESC LIMIT :limit"
 
         result = await session.execute(text(query), params)
         orders = []
@@ -735,6 +737,19 @@ async def get_orders(session: AsyncSession = Depends(get_db_session), bot_id: in
             total_val  = display_price * float(row["quantity"])
             status     = row["status"].capitalize()
             filled_pct = round((float(row["filled_quantity"] or 0) / float(row["quantity"])) * 100) if row["quantity"] else 0
+
+            # P&L only exists on the order that actually closed a position —
+            # an entry order, or a bracket that never fired (Expired), has
+            # none. Exit/bracket orders follow the NXS_EXIT_<position_id>_*
+            # client_order_id convention used everywhere else in this
+            # codebase (order_manager.py's IdempotencyKeyGenerator), which
+            # is how we tell an exit apart from an entry sharing the same
+            # position_id.
+            is_exit_order = (row["client_order_id"] or "").startswith("NXS_EXIT_")
+            pnl = None
+            if is_exit_order and row["status"] == "FILLED" and row["position_realized_pnl"] is not None:
+                pnl = float(row["position_realized_pnl"])
+
             orders.append({
                 "id":        row["id"],
                 # Sent as UTC ISO-8601 (created_at is stored via datetime.utcnow())
@@ -751,6 +766,7 @@ async def get_orders(session: AsyncSession = Depends(get_db_session), bot_id: in
                 "filledPct": filled_pct,
                 "total":     f"${total_val:,.2f}",
                 "status":    status,
+                "pnl":       round(pnl, 2) if pnl is not None else None,
             })
         return orders
     except Exception as e:
