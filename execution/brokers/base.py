@@ -45,8 +45,23 @@ class BrokerClient(ABC):
         price: Optional[float] = None,
         stop_price: Optional[float] = None,
         reduce_only: bool = False,
+        oco_group: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Routes a new order. Returns the raw exchange-shaped acknowledgement."""
+        """
+        Routes a new order. Returns the raw exchange-shaped acknowledgement.
+        oco_group is a PaperBrokerClient-only simulation detail (cancel the
+        sibling bracket leg when one fills) -- Binance has no such concept
+        server-side for STOP_MARKET/TAKE_PROFIT_MARKET pairs, so
+        LiveBrokerClient accepts and ignores it; the OMS already cancels
+        the sibling manually on fill (see OrderManager._handle_exit_fill).
+        Declared here so every implementation's signature actually matches
+        what OrderManager._place_and_track calls with, instead of only
+        PaperBrokerClient happening to accept it — confirmed live: this
+        mismatch made every bracket order placement on the live broker
+        fail with "unexpected keyword argument 'oco_group'", silently
+        leaving newly-opened positions with no stop-loss/take-profit on
+        the exchange at all.
+        """
         raise NotImplementedError
 
     @abstractmethod

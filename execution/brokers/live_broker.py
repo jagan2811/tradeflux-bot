@@ -51,7 +51,11 @@ class LiveBrokerClient(BrokerClient):
         price: Optional[float] = None,
         stop_price: Optional[float] = None,
         reduce_only: bool = False,
+        oco_group: Optional[str] = None,
     ) -> Dict[str, Any]:
+        # oco_group is accepted (to match BrokerClient's contract) but not
+        # forwarded to Binance -- it has no server-side meaning there. See
+        # BrokerClient.place_order's docstring.
         return await self.rest.place_order(
             symbol, side, order_type, quantity, client_order_id,
             price=price, stop_price=stop_price, reduce_only=reduce_only,

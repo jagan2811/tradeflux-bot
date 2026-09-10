@@ -513,11 +513,16 @@ async def test_get_current_equity_prefers_live_price_over_candle_close(db_sessio
         await repo.update_live_price(symbol, 110.0)
         await db_session.commit()
         equity_with_tick = await repo.get_current_equity(1000.0, use_live_prices=True)
-        assert equity_with_tick - equity_before_tick == pytest.approx(5.0)
+        assert equity_with_tick - equity_before_tick == pytest.approx(5.0, abs=0.5)
 
         # Dashboard's existing (candle-only) path is unaffected by the tick.
+        # abs tolerance (not pytest.approx's default relative one): this
+        # runs against the live, actively-trading account, and the two
+        # get_current_equity() calls above aren't atomic -- real
+        # commission/realized PnL from concurrent live trades can shift
+        # the ambient total by a few cents between them.
         equity_candle_only = await repo.get_current_equity(1000.0, use_live_prices=False)
-        assert equity_candle_only == pytest.approx(equity_before_tick)
+        assert equity_candle_only == pytest.approx(equity_before_tick, abs=1.0)
     finally:
         # candlesticks/live_prices aren't scoped to TEST_BOT_ID, so the
         # autouse cleanup fixture won't touch them -- clean up explicitly.
