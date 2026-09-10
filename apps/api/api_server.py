@@ -681,31 +681,79 @@ async def get_portfolio_summary(
     }
 
 @app.get("/api/trades")
-async def get_recent_trades(session: AsyncSession = Depends(get_db_session)):
+async def get_recent_trades(session: AsyncSession = Depends(get_db_session), bot_id: int | None = None):
+    """
+    Real per-trade (per-position) history — previously this queried raw
+    order_executions rows and hardcoded exit price and P&L to "—" always,
+    regardless of what actually happened. A "trade" here means a round
+    trip (open -> close), matching what /api/bots already counts as
+    "Trades" for a bot — not a raw order row (an entry alone produces an
+    order, plus a stop-loss order, plus a take-profit order, most of
+    which never fill; showing those as separate "trades" overcounts by
+    a lot, which is exactly what the old order-level Bot Trades popup did).
+
+    Exit price comes from whichever order actually closed the position
+    (the NXS_EXIT_<position_id>_* convention used everywhere else in this
+    codebase to identify a bracket/exit order, same as /api/orders' P&L
+    join). A still-OPEN position has no exit order yet, so its "exit" is
+    the current mark price and its P&L is unrealized rather than realized.
+    """
     try:
-        result = await session.execute(text("""
-            SELECT id, symbol, side, price, avg_fill_price, quantity, status, created_at as timestamp
-            FROM order_executions
-            WHERE status = 'FILLED'
-            ORDER BY created_at DESC LIMIT 20
-        """))
+        limit = 200 if bot_id is not None else 20
+        query = """
+            SELECT p.id, p.bot_id, p.strategy_id, p.symbol, p.side, p.size, p.avg_entry_price,
+                   p.realized_pnl, p.status, p.opened_at, p.closed_at,
+                   exit_order.avg_fill_price as exit_price
+            FROM positions p
+            LEFT JOIN order_executions exit_order
+                ON exit_order.position_id = p.id
+               AND exit_order.status = 'FILLED'
+               AND exit_order.client_order_id LIKE 'NXS_EXIT_%'
+        """
+        params = {"limit": limit}
+        if bot_id is not None:
+            query += " WHERE p.bot_id = :bot_id"
+            params["bot_id"] = bot_id
+        query += " ORDER BY p.opened_at DESC LIMIT :limit"
+
+        result = await session.execute(text(query), params)
         rows = result.mappings().fetchall()
-        return [
-            {
-                "id":     row["id"],
-                "pair":   row["symbol"],
-                "type":   "Crypto",
-                "icon":   row["symbol"][0],
-                "iconBg": "bg-indigo-500/20 text-indigo-500",
-                "side":   row["side"].upper(),
-                "entry":  f"${float(row['avg_fill_price'] or row['price']):,.2f}",
-                "exit":   "—",
-                "pnl":    "—",
-                "status": row["status"].capitalize(),
-                "date":   row["timestamp"].strftime("%b %d, %H:%M") if row["timestamp"] else "Live",
-            }
-            for row in rows
-        ]
+
+        trades = []
+        for row in rows:
+            is_open = row["status"] == "OPEN"
+            entry = float(row["avg_entry_price"])
+            size = float(row["size"])
+            is_long = row["side"] == "LONG"
+
+            if is_open:
+                mark_row = await session.execute(
+                    text("SELECT close FROM candlesticks WHERE symbol = :symbol ORDER BY timestamp DESC LIMIT 1"),
+                    {"symbol": row["symbol"]},
+                )
+                mark = mark_row.scalar()
+                exit_price = float(mark) if mark is not None else entry
+                pnl = (exit_price - entry) * size if is_long else (entry - exit_price) * size
+                status = "Open"
+            else:
+                exit_price = float(row["exit_price"]) if row["exit_price"] is not None else None
+                pnl = float(row["realized_pnl"]) if row["realized_pnl"] is not None else None
+                status = "Profit" if (pnl or 0) >= 0 else "Loss"
+
+            trades.append({
+                "id":        row["id"],
+                "botId":     row["bot_id"],
+                "pair":      row["symbol"],
+                "type":      row["strategy_id"],
+                "side":      row["side"],
+                "entry":     round(entry, 8),
+                "exit":      round(exit_price, 8) if exit_price is not None else None,
+                "pnl":       round(pnl, 2) if pnl is not None else None,
+                "status":    status,
+                "timestamp": row["opened_at"].isoformat() + "Z" if row["opened_at"] else None,
+                "closedAt":  row["closed_at"].isoformat() + "Z" if row["closed_at"] else None,
+            })
+        return trades
     except Exception as e:
         logger.error(f"Failed to fetch trades: {e}")
         return []

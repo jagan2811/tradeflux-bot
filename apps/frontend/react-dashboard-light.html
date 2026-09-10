@@ -691,6 +691,8 @@
         const BotTradesModal = ({ bot, onClose }) => {
             const [trades, setTrades] = useState([]);
             const [isLoading, setIsLoading] = useState(true);
+            const [searchQuery, setSearchQuery] = useState('');
+            const [statusFilter, setStatusFilter] = useState('All');
 
             useEffect(() => {
                 if (!bot) return;
@@ -698,7 +700,7 @@
                 const fetchTrades = async () => {
                     setIsLoading(true);
                     try {
-                        const res = await fetch(`http://localhost:8000/api/orders?bot_id=${bot.id}`);
+                        const res = await fetch(`http://localhost:8000/api/trades?bot_id=${bot.id}`);
                         if (res.ok && !cancelled) setTrades(await res.json());
                     } catch (err) {
                         console.error("Bot trades fetch error:", err);
@@ -713,14 +715,23 @@
             if (!bot) return null;
 
             const statusStyle = (s) => {
-                if (s === 'Filled')   return 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/20';
-                if (s === 'Canceled' || s === 'Cancelled' || s === 'Rejected' || s === 'Expired') return 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/20';
-                return 'bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-500/20';
+                if (s === 'Profit') return 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/20';
+                if (s === 'Loss')   return 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/20';
+                return 'bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-500/20'; // Open
             };
+            const fmtPrice = (n) => n == null ? '—' : `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
+            const fmtPnl   = (n) => n == null ? '—' : `${n >= 0 ? '+' : ''}$${n.toFixed(2)}`;
+
+            const filtered = trades.filter(t => {
+                const matchStatus = statusFilter === 'All' || t.status === statusFilter;
+                const matchSearch = t.side.toLowerCase().includes(searchQuery.toLowerCase())
+                    || t.status.toLowerCase().includes(searchQuery.toLowerCase());
+                return matchStatus && matchSearch;
+            });
 
             return (
                 <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/20 dark:bg-black/80 backdrop-blur-sm px-4" onClick={onClose}>
-                    <div className="w-full max-w-3xl max-h-[80vh] rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-2xl flex flex-col" onClick={e => e.stopPropagation()}>
+                    <div className="w-full max-w-3xl max-h-[85vh] rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-2xl flex flex-col" onClick={e => e.stopPropagation()}>
                         <div className="p-5 border-b border-slate-200 dark:border-zinc-800 flex items-center justify-between shrink-0">
                             <div>
                                 <h2 className="text-base font-bold text-slate-900 dark:text-white">{bot.name} — Trades</h2>
@@ -731,20 +742,41 @@
                             </button>
                         </div>
 
+                        <div className="px-5 pt-4 flex flex-wrap items-center gap-3 shrink-0">
+                            <div className="relative">
+                                <svg className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
+                                <input type="text" placeholder="Search side or status..." value={searchQuery} onChange={e => setSearchQuery(e.target.value)}
+                                    className="bg-transparent border border-slate-200 dark:border-zinc-800 rounded-lg pl-9 pr-4 py-1.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 outline-none focus:border-indigo-500 transition-colors w-52" />
+                            </div>
+                            <ThemedSelect
+                                value={statusFilter}
+                                onChange={setStatusFilter}
+                                options={[
+                                    { value: 'All', label: 'All' },
+                                    { value: 'Profit', label: 'Profit' },
+                                    { value: 'Loss', label: 'Loss' },
+                                    { value: 'Open', label: 'Open' },
+                                ]}
+                                className="text-sm"
+                            />
+                        </div>
+
                         <div className="flex-1 overflow-y-auto p-5 relative min-h-[160px]">
                             {isLoading && (
                                 <div className="absolute inset-0 flex items-center justify-center text-slate-500 dark:text-zinc-500 text-sm font-bold">Loading trades...</div>
                             )}
-                            {!isLoading && trades.length === 0 && (
-                                <div className="p-10 text-center text-slate-500 dark:text-zinc-500">No trades yet for this bot.</div>
+                            {!isLoading && filtered.length === 0 && (
+                                <div className="p-10 text-center text-slate-500 dark:text-zinc-500">
+                                    {trades.length === 0 ? 'No trades yet for this bot.' : 'No trades match your filters.'}
+                                </div>
                             )}
-                            {!isLoading && trades.length > 0 && (
-                                <div className="min-w-[680px]">
-                                    <div className="grid grid-cols-[1.2fr_0.8fr_0.8fr_1fr_1fr_1fr_0.9fr] gap-3 px-2 pb-2 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
-                                        <div>Date</div><div>Type</div><div>Side</div><div>Price</div><div>Amount</div><div>Status</div><div>P&amp;L</div>
+                            {!isLoading && filtered.length > 0 && (
+                                <div className="min-w-[620px]">
+                                    <div className="grid grid-cols-[1.1fr_0.7fr_1fr_1fr_1fr_0.9fr] gap-3 px-2 pb-2 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
+                                        <div>Date</div><div>Side</div><div className="text-right">Entry</div><div className="text-right">Exit</div><div className="text-right">P&amp;L</div><div>Status</div>
                                     </div>
-                                    {trades.map(t => (
-                                        <div key={t.id} className="grid grid-cols-[1.2fr_0.8fr_0.8fr_1fr_1fr_1fr_0.9fr] gap-3 items-center px-2 py-3 border-b border-slate-100 dark:border-zinc-800/50 text-sm">
+                                    {filtered.map(t => (
+                                        <div key={t.id} className="grid grid-cols-[1.1fr_0.7fr_1fr_1fr_1fr_0.9fr] gap-3 items-center px-2 py-3 border-b border-slate-100 dark:border-zinc-800/50 text-sm">
                                             <div>
                                                 <div className="text-xs font-bold text-slate-900 dark:text-white">
                                                     {t.timestamp ? new Date(t.timestamp).toLocaleDateString(undefined, { month: 'short', day: '2-digit' }) : '—'}
@@ -753,19 +785,18 @@
                                                     {t.timestamp ? new Date(t.timestamp).toLocaleTimeString(undefined, { hour12: false }) : ''}
                                                 </div>
                                             </div>
-                                            <div className="text-xs font-medium text-slate-600 dark:text-zinc-400">{t.type}</div>
                                             <div>
-                                                <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${t.side === 'BUY' ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/20' : 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/20'}`}>
+                                                <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${t.side === 'LONG' ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/20' : 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/20'}`}>
                                                     {t.side}
                                                 </span>
                                             </div>
-                                            <div className="text-xs text-slate-700 dark:text-zinc-300">{t.price}</div>
-                                            <div className="text-xs text-slate-700 dark:text-zinc-300">{t.amount}</div>
+                                            <div className="text-xs text-slate-700 dark:text-zinc-300 text-right number">{fmtPrice(t.entry)}</div>
+                                            <div className="text-xs text-slate-700 dark:text-zinc-300 text-right number">{fmtPrice(t.exit)}</div>
+                                            <div className={`text-xs font-bold text-right number ${t.pnl == null ? 'text-slate-400 dark:text-zinc-600' : t.pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
+                                                {fmtPnl(t.pnl)}
+                                            </div>
                                             <div>
                                                 <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${statusStyle(t.status)}`}>{t.status}</span>
-                                            </div>
-                                            <div className={`text-xs font-bold ${t.pnl == null ? 'text-slate-400 dark:text-zinc-600' : t.pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
-                                                {t.pnl == null ? '—' : `${t.pnl >= 0 ? '+' : ''}$${t.pnl.toFixed(2)}`}
                                             </div>
                                         </div>
                                     ))}
@@ -1054,7 +1085,7 @@
                         setIsLoading(false);
                     }
                 };
-                
+
                 fetchTrades();
                 // Poll API every 10 seconds for new executions
                 const interval = setInterval(fetchTrades, 10000);
@@ -1070,6 +1101,9 @@
             const totalPages = Math.ceil(filtered.length / itemsPerPage) || 1;
             const paginated = filtered.slice((page - 1) * itemsPerPage, page * itemsPerPage);
 
+            const fmtPrice = (n) => n == null ? '—' : `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
+            const fmtPnl   = (n) => n == null ? '—' : `${n >= 0 ? '+' : ''}$${n.toFixed(2)}`;
+
             return (
                 <div className="panel p-5 rounded-2xl flex flex-col w-full">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
@@ -1082,47 +1116,49 @@
                                 <svg className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
                                 <input type="text" placeholder="Search trades..." value={searchQuery} onChange={(e) => {setSearchQuery(e.target.value); setPage(1);}} className="bg-transparent border border-slate-200 dark:border-zinc-800 rounded-lg pl-9 pr-4 py-1.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 outline-none focus:border-indigo-500 transition-colors w-48" />
                             </div>
-                            <select value={statusFilter} onChange={(e) => {setStatusFilter(e.target.value); setPage(1);}} className="bg-transparent border border-slate-200 dark:border-zinc-800 text-slate-800 dark:text-zinc-200 text-sm rounded-lg px-3 py-1.5 outline-none font-medium cursor-pointer appearance-none pr-8 relative">
-                                <option value="All Status">All Status</option>
-                                <option value="Profit">Profit</option>
-                                <option value="Loss">Loss</option>
-                                <option value="Open">Open</option>
-                            </select>
+                            <ThemedSelect
+                                value={statusFilter}
+                                onChange={(v) => { setStatusFilter(v); setPage(1); }}
+                                options={[
+                                    { value: 'All Status', label: 'All Status' },
+                                    { value: 'Profit', label: 'Profit' },
+                                    { value: 'Loss', label: 'Loss' },
+                                    { value: 'Open', label: 'Open' },
+                                ]}
+                                className="text-sm"
+                            />
                         </div>
                     </div>
 
                     <div className="flex-1 overflow-x-auto no-scrollbar">
                         <div className="min-w-[900px]">
-                            <div className="grid grid-cols-[1.5fr_1fr_1fr_1fr_1fr_1fr_1.5fr_0.5fr] gap-4 px-4 py-3 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
-                                <div>PAIR</div><div>TYPE</div><div>ENTRY</div><div>EXIT</div><div>P/L</div><div>STATUS</div><div>DATE</div><div className="text-right"></div>
+                            <div className="grid grid-cols-[1.5fr_1fr_1fr_1fr_1fr_1fr_1.5fr] gap-4 px-4 py-3 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
+                                <div>PAIR</div><div>TYPE</div><div className="text-right">ENTRY</div><div className="text-right">EXIT</div><div className="text-right">P/L</div><div>STATUS</div><div>DATE</div>
                             </div>
-                            
+
                             <div className="flex flex-col relative min-h-[100px]">
                                 {isLoading && <div className="absolute inset-0 flex items-center justify-center bg-white/50 dark:bg-zinc-950/50 backdrop-blur-sm z-10 text-slate-500 font-bold">Fetching Live Data...</div>}
-                                
+
                                 {paginated.map((trade) => (
-                                    <div key={trade.id} className="grid grid-cols-[1.5fr_1fr_1fr_1fr_1fr_1fr_1.5fr_0.5fr] gap-4 items-center px-4 py-3 border-b border-slate-100 dark:border-zinc-800/50 hover:bg-slate-50 dark:hover:bg-zinc-900/30 transition-colors">
+                                    <div key={trade.id} className="grid grid-cols-[1.5fr_1fr_1fr_1fr_1fr_1fr_1.5fr] gap-4 items-center px-4 py-3 border-b border-slate-100 dark:border-zinc-800/50 hover:bg-slate-50 dark:hover:bg-zinc-900/30 transition-colors">
                                         <div className="flex items-center gap-3">
-                                            <div className={`w-8 h-8 rounded-lg flex items-center justify-center font-bold text-[10px] ${trade.iconBg}`}>{trade.icon}</div>
+                                            <div className="w-8 h-8 rounded-lg flex items-center justify-center font-bold text-[10px] bg-indigo-500/20 text-indigo-500">{trade.pair.substring(0, 3)}</div>
                                             <div>
                                                 <div className="font-bold text-slate-900 dark:text-white text-sm leading-tight">{trade.pair}</div>
                                                 <div className="text-[11px] text-slate-500 dark:text-zinc-500">{trade.type}</div>
                                             </div>
                                         </div>
                                         <div>
-                                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${trade.side === 'BUY' ? 'text-emerald-600 dark:text-emerald-500 bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/20' : 'text-red-600 dark:text-red-500 bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20'}`}>{trade.side}</span>
+                                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${trade.side === 'LONG' ? 'text-emerald-600 dark:text-emerald-500 bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/20' : 'text-red-600 dark:text-red-500 bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20'}`}>{trade.side}</span>
                                         </div>
-                                        <div className="font-bold text-slate-900 dark:text-white number text-sm">{trade.entry}</div>
-                                        <div className="font-bold text-slate-900 dark:text-white number text-sm">{trade.exit}</div>
-                                        <div className={`font-bold number text-sm ${trade.pnl.startsWith('+') ? 'text-emerald-600 dark:text-emerald-500' : trade.pnl.startsWith('-') ? 'text-red-600 dark:text-red-500' : 'text-slate-900 dark:text-white'}`}>{trade.pnl}</div>
+                                        <div className="font-bold text-slate-900 dark:text-white number text-sm text-right">{fmtPrice(trade.entry)}</div>
+                                        <div className="font-bold text-slate-900 dark:text-white number text-sm text-right">{fmtPrice(trade.exit)}</div>
+                                        <div className={`font-bold number text-sm text-right ${trade.pnl == null ? 'text-slate-900 dark:text-white' : trade.pnl >= 0 ? 'text-emerald-600 dark:text-emerald-500' : 'text-red-600 dark:text-red-500'}`}>{fmtPnl(trade.pnl)}</div>
                                         <div>
                                             <span className={`px-2.5 py-1 rounded text-[10px] font-bold border ${trade.status === 'Profit' ? 'text-emerald-600 dark:text-emerald-500 bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/20' : trade.status === 'Loss' ? 'text-red-600 dark:text-red-500 bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20' : 'text-amber-600 dark:text-amber-500 bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/20'}`}>{trade.status}</span>
                                         </div>
-                                        <div className="text-slate-600 dark:text-zinc-400 text-sm font-medium">{trade.date}</div>
-                                        <div className="text-right">
-                                            <button className="w-8 h-8 rounded-lg border border-slate-200 dark:border-zinc-700 flex items-center justify-center text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-zinc-800 transition-colors ml-auto">
-                                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"/></svg>
-                                            </button>
+                                        <div className="text-slate-600 dark:text-zinc-400 text-sm font-medium">
+                                            {trade.timestamp ? new Date(trade.timestamp).toLocaleDateString(undefined, { month: 'short', day: '2-digit' }) : '—'}, {trade.timestamp ? new Date(trade.timestamp).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false }) : ''}
                                         </div>
                                     </div>
                                 ))}
