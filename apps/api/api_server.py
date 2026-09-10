@@ -607,6 +607,22 @@ async def get_portfolio_summary(
     initial_balance = cfg.INITIAL_PAPER_BALANCE
     current_equity = await repo.get_current_equity(initial_balance)
 
+    # current_equity above is our own locally-simulated ledger (starting
+    # balance + realized PnL - commission + unrealized PnL), which the
+    # historical P&L deltas below are intentionally still computed against.
+    # But as the *displayed* "right now" total it drifts from the real
+    # account once TRADING_MODE=live — it never sees funding fees, manual
+    # transfers, or Binance's own mark price. Confirmed live: it showed
+    # $10,028 while Binance's own Margin Balance was $10,796. Prefer the
+    # real account total for display only; fall back to the local value
+    # if Binance can't be reached.
+    display_equity = current_equity
+    if cfg.TRADING_MODE == "live":
+        try:
+            display_equity = await _rest_client.get_total_margin_balance_usd()
+        except Exception as e:
+            logger.warning(f"Could not fetch live account balance from Binance, falling back to local ledger equity: {e}")
+
     daily_rows = (await session.execute(text("""
         SELECT DATE(closed_at) as date, SUM(realized_pnl) as daily_pnl
         FROM positions
@@ -669,7 +685,7 @@ async def get_portfolio_summary(
     recent_signals_sell = sum(1 for s in RECENT_SIGNALS if s.get("side") == "SELL")
 
     return {
-        "total_equity":        round(current_equity, 2),
+        "total_equity":        round(display_equity, 2),
         "change_24h_abs":      round(pnl_today, 2),
         "change_24h_pct":      round((pnl_today / equity_yesterday * 100), 2) if equity_yesterday else 0.0,
         "pnl_today":           round(pnl_today, 2),
@@ -831,13 +847,33 @@ async def get_orders(session: AsyncSession = Depends(get_db_session), bot_id: in
         return []
 
 @app.get("/api/positions")
-async def get_active_positions(session: AsyncSession = Depends(get_db_session)):
+async def get_active_positions(
+    session: AsyncSession = Depends(get_db_session),
+    cfg:     Settings     = Depends(get_current_settings),
+):
     """
     Reads the real position ledger (positions table, status=OPEN) rather
     than deriving exposure from order_executions summed across every
     status — the old query counted NEW/REJECTED/CANCELED quantities as
     if they were live exposure.
     """
+    # In live mode, bot_configs.leverage is just what the dashboard *asked*
+    # for — the account's actual per-symbol leverage on Binance can differ
+    # (e.g. set manually, or changed outside this app) and that's what
+    # actually determines margin. /fapi/v2/positionRisk returns Binance's
+    # real leverage per symbol, so prefer it over the DB value whenever we
+    # can reach it; paper mode has no real account to ask, so it always
+    # uses the configured value.
+    live_leverage_by_symbol: dict = {}
+    if cfg.TRADING_MODE == "live":
+        try:
+            risk_rows = await _rest_client.get_positions()
+            live_leverage_by_symbol = {
+                row["symbol"]: float(row["leverage"]) for row in risk_rows if row.get("leverage") is not None
+            }
+        except Exception as e:
+            logger.warning(f"Could not fetch live leverage from Binance, falling back to configured values: {e}")
+
     try:
         result = await session.execute(text("""
             SELECT p.id, p.bot_id, p.strategy_id, p.symbol, p.side, p.size, p.avg_entry_price,
@@ -880,7 +916,7 @@ async def get_active_positions(session: AsyncSession = Depends(get_db_session)):
                 "take_profit":     row["take_profit_price"],
                 "stop_loss":       row["stop_loss_price"],
                 "opened_at":       row["opened_at"].strftime("%b %d, %H:%M") if row["opened_at"] else None,
-                "leverage":        float(row["leverage"]),
+                "leverage":        live_leverage_by_symbol.get(row["symbol"], float(row["leverage"])),
             })
         return positions
     except Exception as e:

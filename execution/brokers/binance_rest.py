@@ -326,6 +326,44 @@ class BinanceRestClient:
     async def get_account_balance(self) -> list:
         return await self._request("GET", "/fapi/v2/balance", {}, retryable=True)
 
+    # Stablecoins Binance Futures accepts as margin, valued 1:1 with USD —
+    # no ticker lookup needed for these.
+    _USD_STABLES = {"USDT", "USDC", "BUSD", "FDUSD", "DAI"}
+
+    async def get_total_margin_balance_usd(self) -> float:
+        """
+        The account's real cross-asset equity in USD, matching what
+        Binance's own UI shows as "Margin Balance" — sum of every margin
+        asset's (crossWalletBalance + crossUnPnl), converted to USD.
+
+        NOT the same as /fapi/v2/account's totalMarginBalance: that field
+        is scoped to the USDT-margined book alone. Confirmed live: on an
+        account holding USDT, USDC, and BTC as margin (Multi-Assets Mode
+        off), totalMarginBalance reported only the USDT portion (~$5,037)
+        while the account's real combined balance was ~$10,797. This sums
+        every asset explicitly instead, pricing non-stable assets off
+        their own <ASSET>USDT ticker.
+        """
+        balances = await self._request("GET", "/fapi/v2/balance", {}, retryable=True)
+        prices = await self._request("GET", "/fapi/v1/ticker/price", {}, signed=False, retryable=True)
+        price_by_symbol = {p["symbol"]: float(p["price"]) for p in prices}
+
+        total_usd = 0.0
+        for b in balances:
+            value = float(b["crossWalletBalance"]) + float(b["crossUnPnl"])
+            if value == 0:
+                continue
+            asset = b["asset"]
+            if asset in self._USD_STABLES:
+                total_usd += value
+                continue
+            price = price_by_symbol.get(f"{asset}USDT")
+            if price is None:
+                logger.warning(f"No USDT ticker for margin asset {asset}; excluding ${value:.4f} from total equity")
+                continue
+            total_usd += value * price
+        return total_usd
+
     # ------------------------------------------------------------------
     # User-data-stream (listenKey) lifecycle — consumed by
     # market_data/adapters/binance_user_stream.py
