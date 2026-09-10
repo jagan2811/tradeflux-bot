@@ -116,6 +116,7 @@
         // so every pixel of it — closed and open — follows the app's theme.
         const ThemedSelect = ({ value, onChange, options, className = '', menuClassName = '' }) => {
             const [isOpen, setIsOpen] = useState(false);
+            const [dropUp, setDropUp] = useState(false);
             const containerRef = useRef(null);
             const selected = options.find(o => o.value === value) || options[0];
 
@@ -129,18 +130,32 @@
                 return () => document.removeEventListener('mousedown', handleClickOutside);
             }, []);
 
+            const toggleOpen = () => {
+                if (!isOpen && containerRef.current) {
+                    // Flip the menu upward when there isn't enough room below in
+                    // the viewport (e.g. a "per page" selector in a table's
+                    // bottom pagination row) -- otherwise it opens off-screen /
+                    // under the OS taskbar with no way to reach the options.
+                    const rect = containerRef.current.getBoundingClientRect();
+                    const estimatedMenuHeight = options.length * 36 + 16;
+                    const spaceBelow = window.innerHeight - rect.bottom;
+                    setDropUp(spaceBelow < estimatedMenuHeight && rect.top > estimatedMenuHeight);
+                }
+                setIsOpen(o => !o);
+            };
+
             return (
                 <div ref={containerRef} className="relative inline-block">
                     <button
                         type="button"
-                        onClick={() => setIsOpen(o => !o)}
+                        onClick={toggleOpen}
                         className={`flex items-center justify-between gap-2 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-800 dark:text-zinc-200 text-sm rounded-xl px-4 py-2 outline-none font-bold cursor-pointer hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors ${className}`}
                     >
                         <span>{selected ? selected.label : ''}</span>
                         <svg className={`w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 transition-transform shrink-0 ${isOpen ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" /></svg>
                     </button>
                     {isOpen && (
-                        <div className={`absolute right-0 mt-2 min-w-full w-max bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl shadow-lg dark:shadow-black/40 z-50 overflow-hidden py-1 ${menuClassName}`}>
+                        <div className={`absolute right-0 ${dropUp ? 'bottom-full mb-2' : 'mt-2'} min-w-full w-max bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl shadow-lg dark:shadow-black/40 z-50 overflow-hidden py-1 ${menuClassName}`}>
                             {options.map(opt => (
                                 <button
                                     key={opt.value}
@@ -196,7 +211,7 @@
                                         {group.items.map(item => {
                                             const isActive = activeTab === item;
                                             return (
-                                                <button key={item} onClick={() => setActiveTab(item)} title={isCollapsed ? item : ''} className={`relative w-full flex items-center px-3 py-2.5 text-sm font-medium rounded-lg transition-colors ${isActive ? 'bg-emerald-500 dark:bg-emerald-500 text-white shadow-sm' : 'text-slate-600 dark:text-zinc-400 border border-transparent hover:bg-slate-50 dark:hover:bg-zinc-900/50 hover:text-slate-900 dark:hover:text-zinc-100'}`}>
+                                                <button key={item} onClick={() => setActiveTab(item)} title={isCollapsed ? item : ''} className={`relative w-full flex items-center px-3 py-2.5 text-sm font-medium rounded-lg outline-none transition-colors ${isActive ? 'bg-emerald-500 dark:bg-emerald-500 text-white shadow-sm' : 'text-slate-600 dark:text-zinc-400 border border-transparent hover:bg-slate-50 dark:hover:bg-zinc-900/50 hover:text-slate-900 dark:hover:text-zinc-100'}`}>
                                                     <svg className={`w-5 h-5 shrink-0 ${isActive ? 'text-white' : 'text-slate-400 dark:text-zinc-500'} ${isCollapsed ? 'mx-auto' : 'mr-3'}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">{Icons[item]}</svg>
                                                     {!isCollapsed && <span className="whitespace-nowrap flex-1 text-left">{item}</span>}
                                                     {!isCollapsed && item === 'Live Signals' && (
