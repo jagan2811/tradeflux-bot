@@ -903,7 +903,9 @@
                 return () => clearInterval(interval);
             }, []);
 
-            let filtered = signals.filter(sig => filterSide === 'All' || sig.side === filterSide.toUpperCase());
+            let filtered = signals
+                .filter(sig => filterSide === 'All' || sig.side === filterSide.toUpperCase())
+                .sort((a, b) => b.conf - a.conf); // Confidence, high to low
 
             return (
                 <div className="panel p-5 rounded-2xl flex flex-col h-full min-h-[500px] relative">
