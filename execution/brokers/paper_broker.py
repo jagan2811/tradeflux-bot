@@ -86,6 +86,17 @@ class PaperBrokerClient(BrokerClient):
             if order["side"] == OrderSide.BUY.value:
                 return price <= stop_price
             return price >= stop_price
+        if order_type == OrderType.LIMIT.value:
+            # Previously missing entirely -- a LIMIT order rested forever
+            # and never filled in paper mode (only STOP_MARKET/
+            # TAKE_PROFIT_MARKET were handled). BUY fills at-or-below the
+            # limit; SELL fills at-or-above it -- standard limit semantics.
+            limit_price = order.get("price")
+            if limit_price is None:
+                return False
+            if order["side"] == OrderSide.BUY.value:
+                return price <= limit_price
+            return price >= limit_price
         return False
 
     async def _fill_resting_order(self, order: Dict[str, Any], fill_price: float) -> None:
@@ -185,6 +196,7 @@ class PaperBrokerClient(BrokerClient):
             "reduce_only": reduce_only,
             "oco_group": oco_group,
             "stop_price": stop_price,
+            "price": price,
         }
 
         if order_type.upper() == OrderType.MARKET.value:

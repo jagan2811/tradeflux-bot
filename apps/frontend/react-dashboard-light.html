@@ -1837,6 +1837,11 @@
         const TabPositions = ({ showToast, prices }) => {
             const [positions, setPositions] = useState([]);
             const [isLoading, setIsLoading] = useState(true);
+            const [searchQuery, setSearchQuery] = useState('');
+            const [sideFilter, setSideFilter] = useState('All');
+            const [sortBy, setSortBy] = useState('default');
+            const [limitCloseFor, setLimitCloseFor] = useState(null); // position id currently showing the limit-price input
+            const [limitPriceInput, setLimitPriceInput] = useState('');
 
             useEffect(() => {
                 const fetchPositions = async () => {
@@ -1855,14 +1860,18 @@
                 return () => clearInterval(interval);
             }, []);
 
-            const handleClosePosition = async (position) => {
+            const requestClose = async (position, limitPrice) => {
                 try {
                     const res = await fetch(`http://localhost:8000/api/positions/${position.id}/close`, {
                         method: 'POST',
-                        headers: authHeaders(),
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ limit_price: limitPrice ?? null }),
                     });
                     if (res.ok) {
-                        showToast(`Closing ${position.symbol} at market — should reflect within a few seconds.`);
+                        showToast(limitPrice
+                            ? `Limit close for ${position.symbol} @ $${limitPrice} queued — should reflect within a few seconds.`
+                            : `Closing ${position.symbol} at market — should reflect within a few seconds.`);
+                        setLimitCloseFor(null);
                     } else if (res.status === 401 || res.status === 403) {
                         showToast('Closing failed: set the Internal API Key first (top-right key icon).');
                     } else {
@@ -1874,6 +1883,37 @@
                 }
             };
 
+            const handleClosePosition = (position) => requestClose(position, null);
+
+            const handleLimitCloseSubmit = (position) => {
+                const parsed = parseFloat(limitPriceInput);
+                if (!parsed || parsed <= 0) {
+                    showToast('Enter a valid limit price first.');
+                    return;
+                }
+                requestClose(position, parsed);
+            };
+
+            const filtered = positions.filter(pos => {
+                const isLong = pos.net_qty > 0;
+                const matchSide = sideFilter === 'All' || (sideFilter === 'Long' ? isLong : !isLong);
+                const matchSearch = pos.symbol.toLowerCase().includes(searchQuery.toLowerCase());
+                return matchSide && matchSearch;
+            });
+
+            const sorted = [...filtered].sort((a, b) => {
+                const aPrice = prices[a.symbol] || a.avg_entry;
+                const bPrice = prices[b.symbol] || b.avg_entry;
+                const aPnl = (aPrice - a.avg_entry) * Math.abs(a.net_qty) * (a.net_qty > 0 ? 1 : -1);
+                const bPnl = (bPrice - b.avg_entry) * Math.abs(b.net_qty) * (b.net_qty > 0 ? 1 : -1);
+                switch (sortBy) {
+                    case 'symbol':   return a.symbol.localeCompare(b.symbol);
+                    case 'pnl':      return bPnl - aPnl;                                           // highest P&L first
+                    case 'notional': return (bPrice * Math.abs(b.net_qty)) - (aPrice * Math.abs(a.net_qty)); // largest first
+                    default:         return 0; // API order
+                }
+            });
+
             return (
                 <div className="pb-5 relative min-h-[400px]">
                     {isLoading && <div className="absolute inset-0 flex items-center justify-center text-slate-500 font-bold z-10">Calculating Live Positions...</div>}
@@ -1882,9 +1922,42 @@
                             No active positions found. Bot is currently flat.
                         </div>
                     )}
-                    
+
+                    {positions.length > 0 && (
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5">
+                            <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-zinc-900/50 p-1 rounded-lg border border-slate-200 dark:border-zinc-800 w-fit">
+                                {['All', 'Long', 'Short'].map(s => (
+                                    <button key={s} onClick={() => setSideFilter(s)} className={`px-3 py-1 text-xs font-bold rounded-md transition-colors ${sideFilter === s ? 'bg-white dark:bg-zinc-700 text-slate-800 dark:text-white shadow-sm border border-slate-200 dark:border-transparent' : 'text-slate-400 dark:text-zinc-500 hover:text-slate-700 dark:hover:text-white'}`}>{s}</button>
+                                ))}
+                            </div>
+                            <div className="flex items-center gap-3">
+                                <div className="relative">
+                                    <svg className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
+                                    <input type="text" placeholder="Search symbol..." value={searchQuery} onChange={e => setSearchQuery(e.target.value)}
+                                        className="bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 rounded-xl pl-9 pr-4 py-1.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 outline-none focus:border-emerald-500 transition-colors w-44" />
+                                </div>
+                                <ThemedSelect
+                                    value={sortBy}
+                                    onChange={setSortBy}
+                                    options={[
+                                        { value: 'default',  label: 'Sort: Default' },
+                                        { value: 'symbol',   label: 'Sort: Symbol (A-Z)' },
+                                        { value: 'pnl',      label: 'Sort: Unrealized P&L' },
+                                        { value: 'notional', label: 'Sort: Notional Value' },
+                                    ]}
+                                    className="text-sm"
+                                />
+                            </div>
+                        </div>
+                    )}
+                    {!isLoading && positions.length > 0 && sorted.length === 0 && (
+                        <div className="p-12 text-center text-slate-500 border-2 border-dashed border-slate-200 dark:border-zinc-800 rounded-2xl">
+                            No positions match your filters.
+                        </div>
+                    )}
+
                     <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-                        {positions.map(pos => {
+                        {sorted.map(pos => {
                             // Link DB entry with live WebSocket price stream
                             const currentPrice = prices[pos.symbol] || pos.avg_entry;
                             const isLong = pos.net_qty > 0;
@@ -1948,12 +2021,45 @@
                                         </div>
                                     </div>
                                     
-                                    <button 
-                                        onClick={() => handleClosePosition(pos)}
-                                        className="w-full py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 font-bold text-xs hover:bg-red-50 dark:hover:bg-red-900/20 hover:text-red-600 dark:hover:text-red-400 hover:border-red-200 dark:hover:border-red-800 transition-colors mt-auto"
-                                    >
-                                        Market Close Position
-                                    </button>
+                                    {limitCloseFor === pos.id ? (
+                                        <div className="mt-auto space-y-2">
+                                            <div className="relative">
+                                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500 text-xs">$</span>
+                                                <input
+                                                    type="number" autoFocus value={limitPriceInput}
+                                                    onChange={e => setLimitPriceInput(e.target.value)}
+                                                    onKeyDown={e => { if (e.key === 'Enter') handleLimitCloseSubmit(pos); }}
+                                                    placeholder="Limit price"
+                                                    className="w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-700 rounded-xl pl-6 pr-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-indigo-500 transition-colors"
+                                                />
+                                            </div>
+                                            <div className="flex gap-2">
+                                                <button onClick={() => { setLimitCloseFor(null); setLimitPriceInput(''); }}
+                                                    className="flex-1 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-400 font-bold text-xs hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">
+                                                    Cancel
+                                                </button>
+                                                <button onClick={() => handleLimitCloseSubmit(pos)}
+                                                    className="flex-1 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-bold text-xs transition-colors">
+                                                    Confirm Limit Close
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <div className="flex gap-2 mt-auto">
+                                            <button
+                                                onClick={() => handleClosePosition(pos)}
+                                                className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 font-bold text-xs hover:bg-red-50 dark:hover:bg-red-900/20 hover:text-red-600 dark:hover:text-red-400 hover:border-red-200 dark:hover:border-red-800 transition-colors"
+                                            >
+                                                Market Close
+                                            </button>
+                                            <button
+                                                onClick={() => { setLimitCloseFor(pos.id); setLimitPriceInput(currentPrice.toFixed(4)); }}
+                                                className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 font-bold text-xs hover:bg-indigo-50 dark:hover:bg-indigo-900/20 hover:text-indigo-600 dark:hover:text-indigo-400 hover:border-indigo-200 dark:hover:border-indigo-800 transition-colors"
+                                            >
+                                                Limit Close
+                                            </button>
+                                        </div>
+                                    )}
                                 </div>
                             );
                         })}

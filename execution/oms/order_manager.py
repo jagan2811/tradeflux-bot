@@ -134,6 +134,7 @@ class OrderManager:
         side: str,
         order_type: str,
         qty: float,
+        price: Optional[float] = None,
         stop_price: Optional[float] = None,
         reduce_only: bool = False,
         oco_group: Optional[str] = None,
@@ -142,7 +143,7 @@ class OrderManager:
             extra = {"oco_group": oco_group} if oco_group else {}
             ack = await self.broker.place_order(
                 symbol=symbol, side=side, order_type=order_type, quantity=qty,
-                client_order_id=client_order_id, stop_price=stop_price,
+                client_order_id=client_order_id, price=price, stop_price=stop_price,
                 reduce_only=reduce_only, **extra,
             )
         except Exception as e:
@@ -410,20 +411,32 @@ class OrderManager:
             except Exception as e:
                 logger.error(f"Failed to flatten position {snap.id} ({snap.symbol}): {e}")
 
-    async def close_position(self, position_id: int, reason: ExitReason = ExitReason.MANUAL) -> None:
+    async def close_position(
+        self,
+        position_id: int,
+        reason: ExitReason = ExitReason.MANUAL,
+        limit_price: Optional[float] = None,
+    ) -> None:
         """
-        Closes a single open position at market — the same flatten logic
-        the emergency kill switch uses for every position, scoped to one.
-        Used by the dashboard's "Market Close Position" button, via
-        apps/worker/trading_engine.py's _poll_manual_close_requests.
+        Closes a single open position — the same flatten logic the
+        emergency kill switch uses for every position, scoped to one.
+        limit_price=None places an immediate reduce-only MARKET order
+        (the "Market Close Position" button); a value places a reduce-only
+        LIMIT order resting at that price instead ("Limit Close Position").
+        Used via apps/worker/trading_engine.py's _poll_manual_close_requests.
         """
         snap = next((p for p in self.position_store.all_open() if p.id == position_id), None)
         if snap is None:
             logger.warning(f"close_position: no open position found with id={position_id} (already closed?).")
             return
-        await self._flatten_position(snap, reason)
+        await self._flatten_position(snap, reason, limit_price=limit_price)
 
-    async def _flatten_position(self, snap: PositionSnapshot, reason: ExitReason) -> None:
+    async def _flatten_position(
+        self,
+        snap: PositionSnapshot,
+        reason: ExitReason,
+        limit_price: Optional[float] = None,
+    ) -> None:
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
             open_orders = await repo.get_open_orders(symbol=snap.symbol)
@@ -436,7 +449,12 @@ class OrderManager:
                 logger.warning(f"Failed to cancel bracket order {order.client_order_id} during flatten: {e}")
 
         exit_side = OrderSide.SELL if snap.side == PositionSide.LONG.value else OrderSide.BUY
-        client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(snap.id, reason.value[:10])
+        order_type = OrderType.LIMIT if limit_price is not None else OrderType.MARKET
+        # A distinct leg suffix for the limit variant so a market-close and
+        # a later limit-close request for the same position never collide
+        # on the same idempotency key -- each is independently retryable.
+        leg = f"{reason.value[:6]}_LMT" if limit_price is not None else reason.value[:10]
+        client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(snap.id, leg)
 
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
@@ -448,18 +466,21 @@ class OrderManager:
                 "strategy_id": snap.strategy_id,
                 "symbol": snap.symbol,
                 "side": exit_side,
-                "order_type": OrderType.MARKET,
+                "order_type": order_type,
                 "status": OrderStatus.PENDING_NEW,
-                "price": snap.avg_entry_price,
+                "price": limit_price if limit_price is not None else snap.avg_entry_price,
                 "quantity": abs(snap.size),
                 "position_id": snap.id,
             })
 
         await self._place_and_track(
-            client_order_id, snap.symbol, exit_side.value, OrderType.MARKET.value,
-            abs(snap.size), reduce_only=True,
+            client_order_id, snap.symbol, exit_side.value, order_type.value,
+            abs(snap.size), price=limit_price, reduce_only=True,
         )
-        logger.critical(f"[FLATTEN] pos={snap.id} {snap.symbol} closing at market due to {reason.value}")
+        if limit_price is not None:
+            logger.critical(f"[FLATTEN] pos={snap.id} {snap.symbol} closing with LIMIT @ {limit_price} due to {reason.value}")
+        else:
+            logger.critical(f"[FLATTEN] pos={snap.id} {snap.symbol} closing at market due to {reason.value}")
 
     # ------------------------------------------------------------------
     # Reconciliation — resolves orders left ambiguous by a timeout/crash

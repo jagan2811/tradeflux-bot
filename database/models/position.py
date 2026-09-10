@@ -37,11 +37,15 @@ class Position(Base):
 
     status = Column(SQLEnum(PositionStatus), nullable=False, default=PositionStatus.OPEN, index=True)
 
-    # Set by the dashboard's "Market Close Position" button (POST
-    # /api/positions/{id}/close); the trading engine's _poll_manual_close_requests
-    # picks it up within a few seconds and flattens the position at market,
-    # the same code path the emergency kill switch uses for a single position.
+    # Set by the dashboard's "Market Close Position" / "Limit Close Position"
+    # buttons (POST /api/positions/{id}/close); the trading engine's
+    # _poll_manual_close_requests picks it up within a few seconds and
+    # flattens the position, the same code path the emergency kill switch
+    # uses for a single position. close_limit_price is NULL for a market
+    # close (immediate), or set for a limit close (rests at that price
+    # instead of filling immediately).
     close_requested = Column(Boolean, nullable=False, default=False)
+    close_limit_price = Column(Float, nullable=True)
 
     opened_at = Column(DateTime, default=datetime.utcnow)
     closed_at = Column(DateTime, nullable=True)

@@ -221,24 +221,25 @@ class TradingEngine:
             await asyncio.sleep(10)
 
     # ------------------------------------------------------------------
-    # MANUAL CLOSE POLLING  (bridges the dashboard's "Market Close Position" button)
+    # MANUAL CLOSE POLLING  (bridges the "Market/Limit Close Position" buttons)
     # ------------------------------------------------------------------
     async def _poll_manual_close_requests(self):
         """
-        Reads positions.close_requested every 5 s. The API process doesn't
-        hold the live broker connection or position store — only this
-        worker process does — so a dashboard-initiated close is flagged in
-        the DB and picked up here, same bridging pattern as
-        _poll_kill_switch_flag and _poll_bot_commands.
+        Reads positions.close_requested (+ close_limit_price) every 5 s.
+        The API process doesn't hold the live broker connection or
+        position store — only this worker process does — so a
+        dashboard-initiated close is flagged in the DB and picked up here,
+        same bridging pattern as _poll_kill_switch_flag and _poll_bot_commands.
         """
         while self.is_running:
             try:
                 async with AsyncSessionLocal() as session:
                     repo = TradingRepository(session)
-                    position_ids = await repo.list_close_requested_position_ids()
-                for position_id in position_ids:
-                    logger.critical(f"[MANUAL CLOSE] Requested via dashboard for position id={position_id}")
-                    await self.order_manager.close_position(position_id, reason=ExitReason.MANUAL)
+                    requests = await repo.list_close_requested_positions()
+                for position_id, limit_price in requests:
+                    kind = f"LIMIT @ {limit_price}" if limit_price is not None else "MARKET"
+                    logger.critical(f"[MANUAL CLOSE] Requested via dashboard for position id={position_id} ({kind})")
+                    await self.order_manager.close_position(position_id, reason=ExitReason.MANUAL, limit_price=limit_price)
             except Exception as e:
                 logger.error(f"Manual close poll failed: {e}")
             await asyncio.sleep(5)

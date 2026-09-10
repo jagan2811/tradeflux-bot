@@ -101,6 +101,11 @@ class LogMessage(BaseModel):
 class WatchlistAddPayload(BaseModel):
     symbol: str
 
+class ClosePositionRequest(BaseModel):
+    # None (or an absent body) = immediate market close. A value = a
+    # reduce-only LIMIT order resting at that price instead.
+    limit_price: float | None = None
+
 # --- WEBSOCKET MANAGER (dashboard log console) ---
 class LogConnectionManager:
     def __init__(self):
@@ -878,26 +883,34 @@ async def get_active_positions(session: AsyncSession = Depends(get_db_session)):
 @app.post("/api/positions/{position_id}/close", dependencies=[Depends(verify_api_key)])
 async def request_close_position(
     position_id: int,
+    body: ClosePositionRequest = ClosePositionRequest(),
     session: AsyncSession = Depends(get_db_session),
 ):
     """
-    Requests a market close of one open position. Previously the
-    dashboard's "Market Close Position" button was an unwired placeholder
-    ("Requires Phase 4 API Keys") left over from before the live-trading
-    rewrite — this is the real implementation. The API process doesn't
-    hold the live broker connection or position store (the trading engine
-    worker process does), so — same pattern as bot start/pause/stop and
-    the emergency kill switch — this just flags the position in the DB;
-    the worker's _poll_manual_close_requests picks it up within a few
-    seconds and actually flattens it at market.
+    Requests a close of one open position — market (default) or, with
+    body.limit_price set, a reduce-only LIMIT order resting at that price
+    instead. Previously the dashboard's "Market Close Position" button
+    was an unwired placeholder ("Requires Phase 4 API Keys") left over
+    from before the live-trading rewrite — this is the real
+    implementation. The API process doesn't hold the live broker
+    connection or position store (the trading engine worker process
+    does), so — same pattern as bot start/pause/stop and the emergency
+    kill switch — this just flags the position (and the desired limit
+    price, if any) in the DB; the worker's _poll_manual_close_requests
+    picks it up within a few seconds and actually places the order.
     """
     repo = TradingRepository(session)
-    found = await repo.request_position_close(position_id)
+    found = await repo.request_position_close(position_id, limit_price=body.limit_price)
     if not found:
         raise HTTPException(status_code=404, detail="No open position with that id.")
+    message = (
+        f"Limit close order at ${body.limit_price:,.4f} will be placed within a few seconds."
+        if body.limit_price is not None
+        else "Position will be closed at market within a few seconds."
+    )
     return {
         "status": "close_requested",
-        "message": "Position will be closed at market within a few seconds.",
+        "message": message,
     }
 
 @app.post("/api/emergency-stop")

@@ -201,3 +201,45 @@ async def test_repeat_execution_report_backfills_commission(om, db_session):
     db_session.expire_all()  # on_execution_report writes via its own session; drop this session's stale identity-map cache
     order = await repo.get_order_by_client_id("TEST_COMMISSION_BACKFILL")
     assert order.commission_paid == pytest.approx(0.0621)
+
+
+async def test_close_position_with_limit_price_places_resting_limit_order(om, db_session):
+    """
+    "Limit Close Position": close_position(position_id, limit_price=...)
+    should place a reduce-only LIMIT order at that price instead of an
+    immediate MARKET order, and it should rest (not fill) until price
+    actually reaches it.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+
+    await om.close_position(snap.id, limit_price=110.0)
+    await _drain(broker)
+
+    # Position is still open -- a resting limit order hasn't filled yet.
+    assert om.position_store.get(999, "BTCUSDT") is not None
+
+    repo = TradingRepository(db_session)
+    orders = await repo.get_recent_orders(limit=50)
+    # The entry fill's own SL/TP brackets also have "EXIT" client_order_ids
+    # (and stay in the DB as CANCELED rows once _flatten_position cancels
+    # them) -- filter to the LIMIT order specifically.
+    limit_exit_orders = [o for o in orders if o.position_id == snap.id and o.order_type == OrderType.LIMIT]
+    assert len(limit_exit_orders) == 1
+    assert limit_exit_orders[0].price == pytest.approx(110.0)
+
+    # Now move price to the limit -- it should fill and close the position.
+    broker.update_mock_price("BTCUSDT", 110.0)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+    assert om.position_store.get(999, "BTCUSDT") is None

@@ -56,6 +56,34 @@ async def test_stop_market_rests_until_price_triggers(broker):
     assert fill_events[0].status == OrderStatus.FILLED
 
 
+async def test_limit_order_rests_until_price_triggers(broker):
+    """
+    Regression: _is_triggered previously had no branch for LIMIT at all
+    (only STOP_MARKET/TAKE_PROFIT_MARKET), so a LIMIT order rested forever
+    and never filled in paper mode -- and the resting-order dict never
+    even stored the limit price to check against. Found while building
+    the Positions tab's "Limit Close Position" feature.
+    """
+    # A reduce-only LIMIT SELL (closing a long) resting above market price.
+    await broker.place_order(
+        "BTCUSDT", "SELL", OrderType.LIMIT.value, 1.0, "test-limit-1",
+        price=105.0, reduce_only=True,
+    )
+    assert "test-limit-1" in broker.resting_orders
+
+    broker.update_mock_price("BTCUSDT", 102.0)  # not triggered yet -- below the limit
+    await _drain(broker)
+    assert "test-limit-1" in broker.resting_orders
+    assert not any(e.client_order_id == "test-limit-1" for e in broker.events)
+
+    broker.update_mock_price("BTCUSDT", 106.0)  # triggers -- at or above the limit
+    await _drain(broker)
+    assert "test-limit-1" not in broker.resting_orders
+    fill_events = [e for e in broker.events if e.client_order_id == "test-limit-1"]
+    assert len(fill_events) == 1
+    assert fill_events[0].status == OrderStatus.FILLED
+
+
 async def test_oco_bracket_cancels_sibling_on_fill(broker):
     await broker.place_order(
         "BTCUSDT", "SELL", OrderType.STOP_MARKET.value, 1.0, "bracket-sl",
