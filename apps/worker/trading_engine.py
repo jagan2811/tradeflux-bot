@@ -230,6 +230,18 @@ class TradingEngine:
         position store — only this worker process does — so a
         dashboard-initiated close is flagged in the DB and picked up here,
         same bridging pattern as _poll_kill_switch_flag and _poll_bot_commands.
+
+        close_requested stays True until the position actually closes, so
+        this re-polls (and re-calls close_position) every cycle for as
+        long as a resting LIMIT close order takes to fill — could be
+        hours. close_position/_flatten_position are idempotent no-ops once
+        an order for this leg already exists, so repeating the call is
+        harmless, but logging CRITICAL on every single cycle isn't: it
+        used to spam the terminal and (once the dashboard notification
+        center started forwarding CRITICAL) the notification bell every
+        5 seconds for the entire time an order sat resting. The one
+        CRITICAL log worth surfacing is _flatten_position's own [FLATTEN]
+        line, which only fires when an order is actually newly placed.
         """
         while self.is_running:
             try:
@@ -238,7 +250,7 @@ class TradingEngine:
                     requests = await repo.list_close_requested_positions()
                 for position_id, limit_price in requests:
                     kind = f"LIMIT @ {limit_price}" if limit_price is not None else "MARKET"
-                    logger.critical(f"[MANUAL CLOSE] Requested via dashboard for position id={position_id} ({kind})")
+                    logger.debug(f"[MANUAL CLOSE] Requested via dashboard for position id={position_id} ({kind})")
                     await self.order_manager.close_position(position_id, reason=ExitReason.MANUAL, limit_price=limit_price)
             except Exception as e:
                 logger.error(f"Manual close poll failed: {e}")
