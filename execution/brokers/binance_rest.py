@@ -158,22 +158,37 @@ class BinanceRestClient:
         raise ExecutionError(f"Request to {endpoint} failed after {attempts} attempt(s): {last_error}")
 
     async def _get_symbol_filters(self, symbol: str) -> tuple:
-        """Returns (tick_size, step_size) for a symbol, fetching+caching exchangeInfo on first use."""
+        """
+        Returns (tick_size, step_size, min_notional) for a symbol,
+        fetching+caching exchangeInfo on first use. MIN_NOTIONAL varies
+        per symbol -- confirmed live: BTCUSDT's is $50, but SOLUSDT and
+        ADAUSDC are both $5, a 10x difference the rest of this codebase
+        previously assumed away with one hardcoded universal $50.
+        """
         symbol = symbol.upper()
         if symbol in self._symbol_filters:
             return self._symbol_filters[symbol]
 
         info = await self._request("GET", "/fapi/v1/exchangeInfo", {}, signed=False, retryable=True)
         for s in info.get("symbols", []):
-            tick_size = step_size = None
+            tick_size = step_size = min_notional = None
             for f in s.get("filters", []):
                 if f.get("filterType") == "PRICE_FILTER":
                     tick_size = float(f["tickSize"])
                 elif f.get("filterType") == "LOT_SIZE":
                     step_size = float(f["stepSize"])
-            self._symbol_filters[s["symbol"]] = (tick_size, step_size)
+                elif f.get("filterType") == "MIN_NOTIONAL":
+                    min_notional = float(f["notional"])
+            self._symbol_filters[s["symbol"]] = (tick_size, step_size, min_notional)
 
-        return self._symbol_filters.get(symbol, (None, None))
+        return self._symbol_filters.get(symbol, (None, None, None))
+
+    async def get_min_notional(self, symbol: str, default: float = 5.0) -> float:
+        """The real minimum order notional Binance enforces for this specific
+        symbol -- falls back to `default` only if exchangeInfo has no
+        MIN_NOTIONAL filter for it (shouldn't normally happen)."""
+        _, _, min_notional = await self._get_symbol_filters(symbol)
+        return min_notional if min_notional is not None else default
 
     @staticmethod
     def _round_to_step(value: float, step: Optional[float]) -> float:
@@ -185,11 +200,11 @@ class BinanceRestClient:
         return round(round(value / step) * step, precision)
 
     async def _round_price(self, symbol: str, price: float) -> float:
-        tick_size, _ = await self._get_symbol_filters(symbol)
+        tick_size, _, _ = await self._get_symbol_filters(symbol)
         return self._round_to_step(price, tick_size)
 
     async def _round_quantity(self, symbol: str, quantity: float) -> float:
-        _, step_size = await self._get_symbol_filters(symbol)
+        _, step_size, _ = await self._get_symbol_filters(symbol)
         return self._round_to_step(quantity, step_size)
 
     # ------------------------------------------------------------------

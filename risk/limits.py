@@ -8,14 +8,30 @@ class RiskEngine:
     Evaluates generated trade signals against hard operational constraints
     before they are passed to the Order Management System.
 
-    Per-order and aggregate notional limits are percentages of an
-    `equity_baseline` passed in on each call, not fixed dollar amounts --
-    a fixed cap goes stale as the account grows or shrinks, either too
-    tight after growth or too loose after a drawdown. Callers should pass
-    the day's frozen starting equity (not continuously-fluctuating live
-    equity) as the baseline, so these limits stay stable through a trading
-    day instead of shrinking further the moment you're already in
-    drawdown -- see TradingRepository.get_or_create_daily_baseline.
+    Per-order and aggregate notional limits are percentages of tradeable
+    capacity (equity_baseline * leverage), not fixed dollar amounts and
+    not just equity alone:
+      - A fixed cap goes stale as the account grows or shrinks, either
+        too tight after growth or too loose after a drawdown.
+      - Equity alone ignores leverage entirely, which breaks down for
+        small accounts that specifically rely on leverage to reach a
+        tradeable size — confirmed live: with $30 equity and no leverage
+        factored in, a 10% cap allows only $3 of notional, which is
+        already below any real exchange minimum, so no order could ever
+        pass. Scaling by leverage restores the actual buying power a
+        leveraged account has (e.g. $30 equity * 20x leverage = $600 of
+        tradeable capacity), which is the whole point of trading on margin.
+
+    Callers should pass the day's frozen starting equity (not
+    continuously-fluctuating live equity) as equity_baseline, so these
+    limits stay stable through a trading day instead of shrinking further
+    the moment you're already in drawdown — see
+    TradingRepository.get_or_create_daily_baseline.
+
+    min_notional is passed per-call rather than fixed at construction,
+    since Binance's real MIN_NOTIONAL filter varies by symbol (confirmed
+    live: $50 for BTCUSDT, $5 for SOLUSDT/ADAUSDC) — see
+    BrokerClient.get_min_notional.
     """
     def __init__(
         self,
@@ -23,50 +39,44 @@ class RiskEngine:
         max_daily_drawdown_pct: float = 0.05,
         max_concurrent_positions: int = 4,
         max_aggregate_notional_pct: float = 0.50,
-        min_notional_per_order: float = 50.0,
     ):
         self.max_notional_pct = max_notional_per_order_pct
         self.max_drawdown = max_daily_drawdown_pct
         self.max_concurrent_positions = max_concurrent_positions
         self.max_aggregate_notional_pct = max_aggregate_notional_pct
-        # Binance Futures rejects any non-reduce-only order below $50
-        # notional (error -4164) — confirmed live. This is an exchange
-        # constraint, not a risk-sizing choice, so it stays a fixed dollar
-        # amount rather than a percentage: a percentage minimum could drift
-        # below Binance's actual floor as equity shrinks, and the order
-        # would still be rejected by the exchange regardless of what our
-        # config says. Previously nothing in this codebase checked a
-        # *minimum*, only a maximum, so strategies whose sizing isn't
-        # price-aware (e.g. EMACrossStrategy's hardcoded 0.01 units, fine
-        # for BTC but ~$1 notional on SOL) would generate an order, have
-        # the OMS write it to the DB, and only discover the rejection from
-        # the exchange itself — wasting a round trip and leaving a
-        # confusing stuck order behind. Checking here fails fast, locally,
-        # with a clear reason.
-        self.min_notional = min_notional_per_order
 
-    def validate_order(self, symbol: str, price: float, quantity: float, equity_baseline: float):
+    def validate_order(
+        self,
+        symbol: str,
+        price: float,
+        quantity: float,
+        equity_baseline: float,
+        leverage: float,
+        min_notional: float,
+    ):
         """
-        Validates an individual order request against max_notional_pct *
-        equity_baseline and the fixed exchange minimum.
+        Validates an individual order request against
+        max_notional_pct * (equity_baseline * leverage), and the
+        exchange's real per-symbol minimum notional.
         Raises RiskViolationError if the order breaches either bound.
         """
         if price <= 0 or quantity <= 0:
             raise RiskViolationError(f"Invalid order parameters: Price={price}, Qty={quantity}")
 
         notional = price * quantity
-        max_notional = equity_baseline * self.max_notional_pct
+        tradeable_capacity = equity_baseline * leverage
+        max_notional = tradeable_capacity * self.max_notional_pct
         if notional > max_notional:
-            logger.warning(f"Order rejected: Notional {notional:.2f} > {self.max_notional_pct*100:.0f}% of equity limit {max_notional:.2f}")
+            logger.warning(f"Order rejected: Notional {notional:.2f} > {self.max_notional_pct*100:.0f}% of tradeable capacity {max_notional:.2f}")
             raise RiskViolationError(
-                f"Order notional {notional:.2f} exceeds {self.max_notional_pct*100:.0f}% of equity "
-                f"(${equity_baseline:,.2f}) = ${max_notional:.2f}"
+                f"Order notional {notional:.2f} exceeds {self.max_notional_pct*100:.0f}% of tradeable capacity "
+                f"(${equity_baseline:,.2f} equity x {leverage:.0f}x leverage) = ${max_notional:.2f}"
             )
 
-        if notional < self.min_notional:
-            logger.warning(f"Order rejected: Notional {notional:.2f} < exchange minimum {self.min_notional}")
+        if notional < min_notional:
+            logger.warning(f"Order rejected: Notional {notional:.2f} < exchange minimum {min_notional} for {symbol}")
             raise RiskViolationError(
-                f"Order notional {notional:.2f} is below the exchange minimum of {self.min_notional} "
+                f"Order notional {notional:.2f} is below {symbol}'s exchange minimum of {min_notional} "
                 f"— the exchange would reject this itself; check the strategy's position sizing."
             )
 
@@ -78,12 +88,13 @@ class RiskEngine:
         current_aggregate_notional: float,
         new_order_notional: float,
         equity_baseline: float,
+        leverage: float,
     ) -> bool:
         """
         Validates a new entry against portfolio-wide (not just per-order)
         constraints: how many positions are already open, and how much
         total notional would be at risk across all of them combined,
-        capped at max_aggregate_notional_pct * equity_baseline.
+        capped at max_aggregate_notional_pct * (equity_baseline * leverage).
         """
         if open_position_count >= self.max_concurrent_positions:
             raise RiskViolationError(
@@ -91,12 +102,13 @@ class RiskEngine:
                 f"{self.max_concurrent_positions}); new entry rejected."
             )
 
-        max_aggregate = equity_baseline * self.max_aggregate_notional_pct
+        tradeable_capacity = equity_baseline * leverage
+        max_aggregate = tradeable_capacity * self.max_aggregate_notional_pct
         projected_total = current_aggregate_notional + new_order_notional
         if projected_total > max_aggregate:
             raise RiskViolationError(
                 f"Aggregate notional {projected_total:.2f} would exceed {self.max_aggregate_notional_pct*100:.0f}% "
-                f"of equity (${equity_baseline:,.2f}) = ${max_aggregate:.2f}; new entry rejected."
+                f"of tradeable capacity (${equity_baseline:,.2f} x {leverage:.0f}x) = ${max_aggregate:.2f}; new entry rejected."
             )
 
         return True

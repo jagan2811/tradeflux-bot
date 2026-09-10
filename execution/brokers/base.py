@@ -78,3 +78,14 @@ class BrokerClient(ABC):
     async def get_account_balance(self) -> Dict[str, Any]:
         """Returns account equity/available balance."""
         raise NotImplementedError
+
+    async def get_min_notional(self, symbol: str) -> float:
+        """
+        The minimum tradable order notional for this symbol. Not abstract:
+        paper trading has no real exchange to ask, so it just returns a
+        permissive fallback here. LiveBrokerClient overrides this to
+        return Binance's real per-symbol MIN_NOTIONAL filter, which varies
+        by symbol — confirmed live: $50 for BTCUSDT but $5 for SOLUSDT/
+        ADAUSDC, a 10x difference a single hardcoded constant can't capture.
+        """
+        return 5.0

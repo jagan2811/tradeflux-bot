@@ -74,6 +74,9 @@ class LiveBrokerClient(BrokerClient):
         raw = await self.rest.get_positions()
         return [p for p in raw if float(p.get("positionAmt", 0)) != 0]
 
+    async def get_min_notional(self, symbol: str) -> float:
+        return await self.rest.get_min_notional(symbol)
+
     async def get_account_balance(self) -> Dict[str, Any]:
         balances = await self.rest.get_account_balance()
         usdt = next((b for b in balances if b.get("asset") == "USDT"), {})

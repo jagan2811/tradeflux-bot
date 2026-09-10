@@ -67,6 +67,7 @@ class OrderManager:
         self.mark_prices = mark_prices
         self.broker.set_execution_report_handler(self.on_execution_report)
         self._daily_baseline_cache: Optional[Tuple[date, float]] = None
+        self._bot_leverage_cache: Dict[int, Tuple[date, float]] = {}
 
     async def _get_daily_equity_baseline(self) -> float:
         """
@@ -93,6 +94,30 @@ class OrderManager:
         self._daily_baseline_cache = (today, baseline)
         return baseline
 
+    async def _get_bot_leverage(self, bot_id: int) -> float:
+        """
+        This bot's configured leverage (bot_configs.leverage, default 5x)
+        -- used to scale RiskEngine's percentage-based notional caps by
+        the account's actual tradeable capacity (equity * leverage), not
+        just raw equity, which is what makes a small leveraged account
+        tradeable at all (see RiskEngine's docstring). Cached per bot_id,
+        refreshed once per calendar day (same cadence as the equity
+        baseline) so a settings change takes effect within a day without
+        a DB query on every signal.
+        """
+        today = date.today()
+        cached = self._bot_leverage_cache.get(bot_id)
+        if cached is not None and cached[0] == today:
+            return cached[1]
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            config = await repo.get_bot_config(bot_id)
+        leverage = float(config.get("leverage") or 5.0)
+
+        self._bot_leverage_cache[bot_id] = (today, leverage)
+        return leverage
+
     # ------------------------------------------------------------------
     # Entry
     # ------------------------------------------------------------------
@@ -116,8 +141,10 @@ class OrderManager:
 
         try:
             equity_baseline = await self._get_daily_equity_baseline()
+            leverage = await self._get_bot_leverage(bot_id)
+            min_notional = await self.broker.get_min_notional(symbol)
             self.risk_manager.validate_signal(
-                symbol, price, qty, equity_baseline,
+                symbol, price, qty, equity_baseline, leverage, min_notional,
                 open_position_count=self.position_store.open_count(),
                 current_aggregate_notional=self.position_store.aggregate_notional(self.mark_prices),
             )
