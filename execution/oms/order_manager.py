@@ -463,6 +463,7 @@ class OrderManager:
         # self-cancelled next poll, then every poll after that (for hours)
         # failed to re-cancel the now-nonexistent order and gave up before
         # ever re-attempting placement -- close_requested never resolved.
+        outdated_order_id = None
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
             client_order_id = base_client_order_id
@@ -472,15 +473,45 @@ class OrderManager:
                 attempt += 1
                 client_order_id = f"{base_client_order_id}_R{attempt}"
                 existing = await repo.get_order_by_client_id(client_order_id)
+
             if existing is not None:
-                # Still open/in-flight (or filled) under this exact id --
-                # already covers this close request. Nothing to do.
-                return
+                # Still alive under this exact id (PENDING_NEW/NEW/
+                # PARTIALLY_FILLED). A MARKET close, or a LIMIT close at
+                # the SAME price, is already covered -- nothing to do. A
+                # LIMIT close at a DIFFERENT price means the user re-priced
+                # the request after the first order was already placed and
+                # is still resting -- that stale-priced order needs to be
+                # replaced, not silently left alone.
+                #
+                # Confirmed live: changing the limit price in the
+                # dashboard updated positions.close_limit_price, but the
+                # resting Binance order stayed at the old price forever --
+                # this check used to return unconditionally the moment any
+                # order existed for the leg, regardless of price.
+                same_price = limit_price is None or (
+                    existing.price is not None and abs(existing.price - limit_price) < 1e-9
+                )
+                if same_price:
+                    return
+                outdated_order_id = existing.client_order_id
+                while True:
+                    attempt += 1
+                    client_order_id = f"{base_client_order_id}_R{attempt}"
+                    if await repo.get_order_by_client_id(client_order_id) is None:
+                        break
+
+        if outdated_order_id is not None:
+            try:
+                await self.broker.cancel_order(snap.symbol, outdated_order_id)
+            except Exception as e:
+                logger.warning(f"Failed to cancel outdated close order {outdated_order_id} for re-price: {e}")
 
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
             open_orders = await repo.get_open_orders(symbol=snap.symbol)
-            bracket_orders = [o for o in open_orders if o.position_id == snap.id]
+            bracket_orders = [
+                o for o in open_orders if o.position_id == snap.id and o.client_order_id != outdated_order_id
+            ]
 
         for order in bracket_orders:
             try:

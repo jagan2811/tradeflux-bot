@@ -246,6 +246,60 @@ async def test_close_position_with_limit_price_places_resting_limit_order(om, db
     assert om.position_store.get(999, "BTCUSDT") is None
 
 
+async def test_close_position_reprice_cancels_stale_order_and_places_new_one(om, db_session):
+    """
+    Regression: re-requesting a Limit Close at a DIFFERENT price than an
+    already-resting one for the same position used to be silently
+    ignored -- the idempotency check found *an* order already existed for
+    the leg and returned early regardless of price, so the resting order
+    on the exchange never updated even though the dashboard showed the
+    new requested price. Confirmed live: changing a limit close price in
+    the dashboard left the real Binance order resting at the stale price
+    indefinitely. A re-price must cancel the stale order and place a
+    fresh one at the new price.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+
+    await om.close_position(snap.id, limit_price=110.0)
+    await _drain(broker)
+    assert om.position_store.get(999, "BTCUSDT") is not None
+
+    # Re-price to 115.0 -- the 110.0 order must be cancelled, not left resting.
+    await om.close_position(snap.id, limit_price=115.0)
+    await _drain(broker)
+    assert om.position_store.get(999, "BTCUSDT") is not None
+
+    repo = TradingRepository(db_session)
+    orders = await repo.get_recent_orders(limit=50)
+    limit_exit_orders = [o for o in orders if o.position_id == snap.id and o.order_type == OrderType.LIMIT]
+    assert len(limit_exit_orders) == 2
+    by_price = {round(o.price, 4): o.status for o in limit_exit_orders}
+    assert by_price[110.0] == OrderStatus.CANCELED
+    assert by_price[115.0] == OrderStatus.NEW
+
+    # The old 110.0 price no longer triggers a fill; only the new 115.0 does.
+    broker.update_mock_price("BTCUSDT", 110.0)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+    assert om.position_store.get(999, "BTCUSDT") is not None
+
+    broker.update_mock_price("BTCUSDT", 115.0)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+    assert om.position_store.get(999, "BTCUSDT") is None
+
+
 async def test_flatten_retries_under_new_id_after_dead_prior_attempt(om, db_session):
     """
     Regression: _flatten_position's "already handled" check used to run
