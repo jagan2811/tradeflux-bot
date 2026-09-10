@@ -431,12 +431,50 @@ class OrderManager:
             return
         await self._flatten_position(snap, reason, limit_price=limit_price)
 
+    # Statuses meaning "this exit attempt is dead" -- safe to retry under
+    # a fresh id, since the order genuinely no longer exists on the broker.
+    _DEAD_ORDER_STATUSES = {OrderStatus.EXPIRED, OrderStatus.CANCELED, OrderStatus.REJECTED}
+
     async def _flatten_position(
         self,
         snap: PositionSnapshot,
         reason: ExitReason,
         limit_price: Optional[float] = None,
     ) -> None:
+        exit_side = OrderSide.SELL if snap.side == PositionSide.LONG.value else OrderSide.BUY
+        order_type = OrderType.LIMIT if limit_price is not None else OrderType.MARKET
+        # A distinct leg suffix for the limit variant so a market-close and
+        # a later limit-close request for the same position never collide
+        # on the same idempotency key -- each is independently retryable.
+        leg = f"{reason.value[:6]}_LMT" if limit_price is not None else reason.value[:10]
+        base_client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(snap.id, leg)
+
+        # Resolve which id this attempt actually places under *before*
+        # touching brackets or the broker. Previously this check ran only
+        # after cancelling brackets, and matched a bracket order to cancel
+        # purely by position_id -- which included this exit order's own
+        # still-open row on every later re-poll of the same close request,
+        # so it cancelled its own just-placed resting order a few seconds
+        # after creating it, then could never retry (the id stayed
+        # "already exists" forever, even once dead on the exchange).
+        # Confirmed live: position 175's LIMIT close order was placed, then
+        # self-cancelled next poll, then every poll after that (for hours)
+        # failed to re-cancel the now-nonexistent order and gave up before
+        # ever re-attempting placement -- close_requested never resolved.
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            client_order_id = base_client_order_id
+            existing = await repo.get_order_by_client_id(client_order_id)
+            attempt = 1
+            while existing is not None and existing.status in self._DEAD_ORDER_STATUSES:
+                attempt += 1
+                client_order_id = f"{base_client_order_id}_R{attempt}"
+                existing = await repo.get_order_by_client_id(client_order_id)
+            if existing is not None:
+                # Still open/in-flight (or filled) under this exact id --
+                # already covers this close request. Nothing to do.
+                return
+
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
             open_orders = await repo.get_open_orders(symbol=snap.symbol)
@@ -448,18 +486,8 @@ class OrderManager:
             except Exception as e:
                 logger.warning(f"Failed to cancel bracket order {order.client_order_id} during flatten: {e}")
 
-        exit_side = OrderSide.SELL if snap.side == PositionSide.LONG.value else OrderSide.BUY
-        order_type = OrderType.LIMIT if limit_price is not None else OrderType.MARKET
-        # A distinct leg suffix for the limit variant so a market-close and
-        # a later limit-close request for the same position never collide
-        # on the same idempotency key -- each is independently retryable.
-        leg = f"{reason.value[:6]}_LMT" if limit_price is not None else reason.value[:10]
-        client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(snap.id, leg)
-
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
-            if await repo.get_order_by_client_id(client_order_id) is not None:
-                return
             await repo.create_pending_order({
                 "client_order_id": client_order_id,
                 "bot_id": snap.bot_id,

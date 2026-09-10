@@ -10,7 +10,7 @@ import asyncio
 import pytest
 from sqlalchemy import text
 
-from core.models.enums import OrderSide, OrderType, OrderStatus
+from core.models.enums import OrderSide, OrderType, OrderStatus, ExitReason
 from core.models.events import SignalEvent, ExecutionReportEvent
 from database.repository import TradingRepository
 from execution.brokers.paper_broker import PaperBrokerClient
@@ -243,3 +243,56 @@ async def test_close_position_with_limit_price_places_resting_limit_order(om, db
     await _drain(broker)
     await asyncio.sleep(0.1)
     assert om.position_store.get(999, "BTCUSDT") is None
+
+
+async def test_flatten_retries_under_new_id_after_dead_prior_attempt(om, db_session):
+    """
+    Regression: _flatten_position's "already handled" check used to run
+    *after* cancelling brackets, matching a bracket-to-cancel purely by
+    position_id -- so it included this exit order's own not-yet-terminal
+    row and tried to cancel it on every re-poll of the same close request.
+    Combined with the deterministic per-(position, leg) client_order_id,
+    once a prior attempt for a leg ended up dead (EXPIRED/CANCELED/
+    REJECTED), the position could never retry that leg again -- the id
+    stayed "already exists" forever. Confirmed live: a stuck exit order
+    on a real position blocked every future close attempt for it.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+
+    # Simulate a previous MANUAL close attempt that died before ever
+    # reaching the exchange (e.g. a broker call failure, later reconciled
+    # as dead by resolve_stale_orders).
+    repo = TradingRepository(db_session)
+    dead_id = f"NXS_EXIT_{snap.id}_MANUAL"
+    await repo.create_pending_order({
+        "client_order_id": dead_id,
+        "bot_id": 999, "strategy_id": "TEST_STRAT", "symbol": "BTCUSDT",
+        "side": OrderSide.SELL, "order_type": OrderType.MARKET,
+        "status": OrderStatus.EXPIRED, "price": 100.0, "quantity": 1.0,
+        "position_id": snap.id,
+    })
+    await db_session.commit()
+
+    await om.close_position(snap.id, reason=ExitReason.MANUAL)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    # The dead row must not have blocked the retry -- position closes.
+    assert om.position_store.get(999, "BTCUSDT") is None
+
+    db_session.expire_all()
+    orders = await repo.get_recent_orders(limit=50)
+    retried = [o for o in orders if o.client_order_id == f"{dead_id}_R2"]
+    assert len(retried) == 1
+    assert retried[0].status == OrderStatus.FILLED

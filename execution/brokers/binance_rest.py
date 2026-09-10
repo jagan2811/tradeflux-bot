@@ -263,19 +263,32 @@ class BinanceRestClient:
         logger.info(f"Routing order to Binance: {symbol} {side} {quantity} ({order_type})")
         return await self._request("POST", "/fapi/v1/order", params)
 
-    async def cancel_order(self, symbol: str, client_order_id: str, is_algo: bool = True) -> dict:
+    async def cancel_order(self, symbol: str, client_order_id: str) -> dict:
         """
-        Cancels an order. Every use of cancel_order in this codebase
-        targets a bracket (STOP_MARKET/TAKE_PROFIT_MARKET) leg — see
-        OrderManager._handle_exit_fill / _flatten_position — so this
-        defaults to the algo cancel endpoint. Pass is_algo=False for a
-        regular (non-conditional) order.
+        Cancels an order, trying the regular order book first and falling
+        back to the algo (conditional) order book on failure — mirrors
+        get_order()'s identical fallback, since callers (OrderManager's
+        bracket/flatten cancellation) don't track which book a given
+        client_order_id lives in.
+
+        This previously defaulted straight to the algo endpoint
+        unconditionally, on the assumption every cancel_order call targets
+        a STOP_MARKET/TAKE_PROFIT_MARKET bracket leg. That's wrong for a
+        regular LIMIT/MARKET reduce-only order (e.g. a dashboard "Limit
+        Close Position" request) — confirmed live: cancelling a genuinely
+        resting LIMIT close order failed with -2011 "Unknown order sent"
+        on every attempt, since /fapi/v1/algoOrder has never heard of a
+        non-algo order, while /fapi/v1/order (never tried) would have
+        found and cancelled it.
         """
-        if is_algo:
-            params = {"symbol": symbol.upper(), "clientAlgoId": client_order_id}
-            return await self._request("DELETE", "/fapi/v1/algoOrder", params)
         params = {"symbol": symbol.upper(), "origClientOrderId": client_order_id}
-        return await self._request("DELETE", "/fapi/v1/order", params)
+        try:
+            return await self._request("DELETE", "/fapi/v1/order", params)
+        except ExecutionError:
+            pass
+
+        algo_params = {"symbol": symbol.upper(), "clientAlgoId": client_order_id}
+        return await self._request("DELETE", "/fapi/v1/algoOrder", algo_params)
 
     async def cancel_all_orders(self, symbol: str) -> dict:
         params = {"symbol": symbol.upper()}
