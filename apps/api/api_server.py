@@ -81,6 +81,7 @@ class BotSettingsPayload(BaseModel):
     stop_loss_pct: float
     take_profit_pct: float
     auto_compound: bool
+    leverage: float
 
 RECENT_SIGNALS = []
 
@@ -506,6 +507,7 @@ async def get_bot_settings(
         "stop_loss_pct":     5.0,
         "take_profit_pct":   10.0,
         "auto_compound":     True,
+        "leverage":          5.0,
     }
 
     try:
@@ -530,8 +532,8 @@ async def update_bot_settings(
     await session.execute(text("""
         INSERT INTO bot_configs
             (bot_id, investment_amount, grid_lower, grid_upper, grids,
-             stop_loss_pct, take_profit_pct, auto_compound)
-        VALUES (:id, :inv, :gl, :gu, :g, :sl, :tp, :ac)
+             stop_loss_pct, take_profit_pct, auto_compound, leverage)
+        VALUES (:id, :inv, :gl, :gu, :g, :sl, :tp, :ac, :lev)
         ON CONFLICT (bot_id) DO UPDATE SET
             investment_amount = EXCLUDED.investment_amount,
             grid_lower        = EXCLUDED.grid_lower,
@@ -539,12 +541,14 @@ async def update_bot_settings(
             grids             = EXCLUDED.grids,
             stop_loss_pct     = EXCLUDED.stop_loss_pct,
             take_profit_pct   = EXCLUDED.take_profit_pct,
-            auto_compound     = EXCLUDED.auto_compound
+            auto_compound     = EXCLUDED.auto_compound,
+            leverage          = EXCLUDED.leverage
     """), {
         "id": bot_id, "inv": payload.investment_amount,
         "gl": payload.grid_lower,  "gu": payload.grid_upper,
         "g":  payload.grids,       "sl": payload.stop_loss_pct,
         "tp": payload.take_profit_pct, "ac": payload.auto_compound,
+        "lev": payload.leverage,
     })
     await session.commit()
     return {"status": "success"}
@@ -836,11 +840,13 @@ async def get_active_positions(session: AsyncSession = Depends(get_db_session)):
     """
     try:
         result = await session.execute(text("""
-            SELECT id, bot_id, strategy_id, symbol, side, size, avg_entry_price,
-                   take_profit_price, stop_loss_price, opened_at
-            FROM positions
-            WHERE status = 'OPEN'
-            ORDER BY opened_at DESC
+            SELECT p.id, p.bot_id, p.strategy_id, p.symbol, p.side, p.size, p.avg_entry_price,
+                   p.take_profit_price, p.stop_loss_price, p.opened_at,
+                   COALESCE(bc.leverage, 5.0) AS leverage
+            FROM positions p
+            LEFT JOIN bot_configs bc ON bc.bot_id = p.bot_id
+            WHERE p.status = 'OPEN'
+            ORDER BY p.opened_at DESC
         """))
         positions = []
         for row in result.mappings().fetchall():
@@ -874,6 +880,7 @@ async def get_active_positions(session: AsyncSession = Depends(get_db_session)):
                 "take_profit":     row["take_profit_price"],
                 "stop_loss":       row["stop_loss_price"],
                 "opened_at":       row["opened_at"].strftime("%b %d, %H:%M") if row["opened_at"] else None,
+                "leverage":        float(row["leverage"]),
             })
         return positions
     except Exception as e:

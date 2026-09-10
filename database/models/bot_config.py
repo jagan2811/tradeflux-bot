@@ -20,3 +20,4 @@ class BotConfig(Base):
     stop_loss_pct = Column(Float, default=5.0)
     take_profit_pct = Column(Float, default=10.0)
     auto_compound = Column(Boolean, default=True)
+    leverage = Column(Float, default=5.0)
