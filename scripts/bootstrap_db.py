@@ -9,8 +9,9 @@ schema-provisioning path that could drift from the migrations or simply
 not exist if only `alembic upgrade head` was ever run. Alembic is now the
 only thing that creates tables; this script only seeds data into them.
 
-Usage:
-    python scripts/bootstrap_db.py
+Usage (run as a module, not as a file path -- otherwise `database` etc.
+aren't importable, since only scripts/ itself lands on sys.path):
+    python -m scripts.bootstrap_db
 """
 import asyncio
 import subprocess

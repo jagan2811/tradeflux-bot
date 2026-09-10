@@ -24,8 +24,9 @@ Safety, in order:
 Leaves the kill switch ACTIVE when done -- reset it from the dashboard
 once you're ready to resume trading on the freshly-reset account.
 
-Usage:
-    python scripts/reset_local_state_after_exchange_reset.py
+Usage (run as a module, not as a file path -- otherwise `core`/`database`
+etc. aren't importable, since only scripts/ itself lands on sys.path):
+    python -m scripts.reset_local_state_after_exchange_reset
 """
 import asyncio
 import sys
