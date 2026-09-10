@@ -29,8 +29,8 @@ class Settings(BaseSettings):
     # less than MAX_NOTIONAL_PER_ORDER_PCT * MAX_CONCURRENT_POSITIONS so
     # positions can't all simultaneously sit at their individual max with
     # zero margin buffer left.
-    MAX_NOTIONAL_PER_ORDER_PCT: float = 0.10
-    MAX_CONCURRENT_POSITIONS: int = 4
+    MAX_NOTIONAL_PER_ORDER_PCT: float = 0.05
+    MAX_CONCURRENT_POSITIONS: int = 6
     MAX_AGGREGATE_NOTIONAL_PCT: float = 0.50
     MAX_DAILY_DRAWDOWN_PCT: float = 0.05
 
