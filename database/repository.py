@@ -134,6 +134,37 @@ class TradingRepository:
         )
         return list(result.scalars().all())
 
+    async def get_orders_needing_reconciliation(self, older_than_seconds: float) -> List[OrderExecution]:
+        """
+        Every order that's still non-terminal per our own records
+        (PENDING_NEW, NEW, or PARTIALLY_FILLED), regardless of type --
+        unlike get_stale_orders(), this INCLUDES a legitimately-resting
+        LIMIT/STOP_MARKET/TAKE_PROFIT_MARKET bracket, because a resting
+        order can reach a real terminal status on the exchange (filled,
+        canceled) without us ever hearing about it -- e.g. a dropped
+        user-data-stream connection or a process restart between the fill
+        and the moment the stream reconnects and replays it. Confirmed
+        live: a position's take-profit order filled for real on Binance
+        while the WS execution report was missed, leaving the position
+        stuck OPEN in the DB indefinitely (its Market Close button then
+        uselessly retried against a position that no longer existed).
+
+        Used by OrderManager.resolve_stale_orders() for periodic broker
+        re-verification -- NOT by get_stale_orders(), which stays narrow
+        on purpose: it feeds monitor_loop's "reconciliation may be hung"
+        alarm, and a bracket resting for hours is not itself alarming.
+        """
+        cutoff = datetime.utcnow() - timedelta(seconds=older_than_seconds)
+        result = await self.session.execute(
+            select(OrderExecution).where(
+                OrderExecution.created_at < cutoff,
+                OrderExecution.status.in_(
+                    [OrderStatus.PENDING_NEW, OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED]
+                ),
+            )
+        )
+        return list(result.scalars().all())
+
     async def get_recent_orders(self, limit: int = 50) -> Sequence[OrderExecution]:
         result = await self.session.execute(
             select(OrderExecution).order_by(OrderExecution.created_at.desc()).limit(limit)

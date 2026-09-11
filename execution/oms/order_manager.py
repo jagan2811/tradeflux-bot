@@ -217,17 +217,33 @@ class OrderManager:
         exchange_order_id = ack.get("exchange_order_id") or ack.get("orderId")
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
-            await repo.update_order(
-                client_order_id,
-                exchange_order_id=str(exchange_order_id) if exchange_order_id else None,
-                status=OrderStatus.NEW,
-            )
+            current = await repo.get_order_by_client_id(client_order_id)
+            update_fields = {"exchange_order_id": str(exchange_order_id) if exchange_order_id else None}
+            # A concurrent execution report delivered over the broker's own
+            # async fill channel (Binance's user-data-stream can deliver a
+            # market order's fill before this synchronous REST call even
+            # returns) may have already advanced this order past NEW.
+            # Unconditionally overwriting status back to NEW here would
+            # erase that progress, making the ack-derived event below look
+            # like a fresh fill instead of the duplicate on_execution_report
+            # relies on comparing against the CURRENT status to detect.
+            # Confirmed live: this raced a position's own opening fill —
+            # the resulting spurious second FILLED event was misrouted to
+            # _handle_exit_fill (since position_id was already set by the
+            # first, real fill), closing the position at a fabricated zero
+            # PnL seconds after it opened, with its just-placed SL/TP
+            # brackets cancelled as a side effect.
+            if current is None or current.status == OrderStatus.PENDING_NEW:
+                update_fields["status"] = OrderStatus.NEW
+            await repo.update_order(client_order_id, **update_fields)
 
         # Defensive: some acks (e.g. a real market order fill) can already
         # report a terminal status synchronously. Route it through the same
         # funnel as an async fill notification — on_execution_report's
         # "status already applied" guard makes this safe even if the
-        # broker later re-delivers the same status over a WS stream.
+        # broker later re-delivers the same status over a WS stream, as
+        # long as the status write above didn't regress it first (see the
+        # comment there).
         ack_status = _map_status(ack.get("status"))
         if ack_status and ack_status not in (OrderStatus.NEW, OrderStatus.PENDING_NEW):
             event = ExecutionReportEvent(
@@ -615,7 +631,12 @@ class OrderManager:
     async def resolve_stale_orders(self) -> None:
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
-            stale = await repo.get_stale_orders(older_than_seconds=settings.STALE_ORDER_TIMEOUT_SECONDS)
+            # Broader than the name suggests: every still-open order past
+            # the timeout, including legitimately-resting brackets -- see
+            # get_orders_needing_reconciliation's docstring for why this
+            # must NOT reuse get_stale_orders() (which only flags orders
+            # that look abandoned, for monitor_loop's alarm).
+            stale = await repo.get_orders_needing_reconciliation(older_than_seconds=settings.STALE_ORDER_TIMEOUT_SECONDS)
 
         for order in stale:
             try:

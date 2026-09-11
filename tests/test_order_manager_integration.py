@@ -468,6 +468,141 @@ async def test_get_stale_orders_ignores_legitimately_resting_conditional_orders(
     assert "TEST_STALE_PENDING_LIMIT" in stale_ids
 
 
+async def test_racing_execution_report_does_not_close_a_freshly_opened_position(om):
+    """
+    Regression: Binance's user-data-stream can deliver a market order's
+    fill notification before the placing REST call even returns. If that
+    WS-delivered ExecutionReportEvent reaches on_execution_report() FIRST
+    (opening the position and setting the order's position_id), and only
+    THEN does _place_and_track's own post-ack bookkeeping run, that
+    bookkeeping used to unconditionally overwrite the order's status back
+    to NEW -- erasing the FILLED status the race-winning report had just
+    set. Its own synthetic FILLED event (built from the same ack) would
+    then no longer look like a duplicate, and on_execution_report would
+    route it to _handle_exit_fill (since position_id was already set),
+    closing the just-opened position at a fabricated zero PnL. Confirmed
+    live against a real BCHUSDC position.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+
+    # PaperBrokerClient always acks a MARKET order with status NEW and
+    # fills it asynchronously (see its place_order) -- it can never
+    # reproduce the live-only ordering this bug depends on, where
+    # Binance's own REST ack already reports FILLED synchronously. So
+    # this stubs a live-shaped ack directly for the entry order only,
+    # letting real bracket placement afterward go through untouched.
+    real_place_order = broker.place_order
+    race_fired = False
+
+    async def racing_place_order(*args, **kwargs):
+        nonlocal race_fired
+        if race_fired:
+            return await real_place_order(*args, **kwargs)
+        race_fired = True
+
+        exchange_order_id = "race-test-order-1"
+        # Simulate the broker's own async fill channel (Binance's
+        # user-data-stream can deliver a market order's fill before the
+        # placing REST call even returns -- a real, observed live
+        # ordering) delivering this exact fill FIRST.
+        race_event = ExecutionReportEvent(
+            order_id=exchange_order_id,
+            client_order_id=kwargs["client_order_id"],
+            symbol=kwargs["symbol"],
+            side=OrderSide(kwargs["side"]),
+            status=OrderStatus.FILLED,
+            filled_quantity=kwargs["quantity"],
+            average_price=100.0,
+        )
+        await om.on_execution_report(race_event)
+        # Only then does the synchronous REST ack "return", already FILLED.
+        return {
+            "exchange_order_id": exchange_order_id, "orderId": exchange_order_id,
+            "status": "FILLED", "executedQty": str(kwargs["quantity"]), "avgPrice": "100.0",
+        }
+
+    broker.place_order = racing_place_order
+    try:
+        await om.submit_entry(signal)
+        await _drain(broker)
+        await asyncio.sleep(0.1)
+    finally:
+        broker.place_order = real_place_order
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None, "the race-winning WS fill should have opened the position"
+    assert snap.size == 1.0
+    assert snap.avg_entry_price == pytest.approx(100.0)
+
+
+async def test_resolve_stale_orders_catches_a_silently_filled_resting_bracket(om, db_session):
+    """
+    Regression: get_stale_orders() deliberately excludes a resting
+    LIMIT/STOP_MARKET/TAKE_PROFIT_MARKET order in NEW status (it's
+    *supposed* to sit there -- see its docstring), but resolve_stale_orders()
+    used to reuse that exact same narrow query for its own periodic
+    broker re-verification, so a bracket order that silently reached a
+    terminal status on the exchange (e.g. its fill's WS execution report
+    was missed by a dropped user-data-stream connection) was never
+    re-checked -- the position stayed stuck OPEN in the DB forever, with
+    its Market Close button retried uselessly against a position that no
+    longer existed on the exchange. Confirmed live against a real ETHUSDT
+    position whose take-profit order filled for real on Binance.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    tp_client_order_id = f"NXS_EXIT_{snap.id}_TP"
+
+    # Back-date the TP bracket so it's past the reconciliation age cutoff,
+    # and stub the broker to report it as FILLED (as if it triggered on
+    # the exchange while this process wasn't listening).
+    repo = TradingRepository(db_session)
+    old_time = datetime.utcnow() - timedelta(seconds=999)
+    await db_session.execute(text(
+        "UPDATE order_executions SET created_at = :t WHERE client_order_id = :cid"
+    ), {"t": old_time, "cid": tp_client_order_id})
+    await db_session.commit()
+
+    async def stub_get_order(symbol, client_order_id):
+        if client_order_id == tp_client_order_id:
+            return {
+                "orderId": "999999", "clientOrderId": client_order_id, "status": "FILLED",
+                "executedQty": str(snap.size), "avgPrice": str(snap.take_profit_price),
+            }
+        return await broker.get_order(symbol, client_order_id)
+
+    broker.get_order = stub_get_order
+
+    await om.resolve_stale_orders()
+
+    db_session.expire_all()
+    order = await repo.get_order_by_client_id(tp_client_order_id)
+    assert order.status == OrderStatus.FILLED
+
+    assert om.position_store.get(999, "BTCUSDT") is None, "the position should now be closed"
+    # Confirm via the DB directly that the position row was closed with a
+    # real realized PnL (not left dangling OPEN).
+    result = await db_session.execute(text("SELECT status, realized_pnl FROM positions WHERE id = :id"), {"id": snap.id})
+    row = result.fetchone()
+    assert row.status == PositionStatus.CLOSED.value
+    assert row.realized_pnl == pytest.approx((snap.take_profit_price - snap.avg_entry_price) * snap.size, abs=0.01)
+
+
 async def test_get_current_equity_prefers_live_price_over_candle_close(db_session):
     """
     The drawdown kill switch needs prices fresh enough to react within a
