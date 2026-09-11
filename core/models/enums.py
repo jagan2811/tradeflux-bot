@@ -40,6 +40,7 @@ class ExitReason(str, Enum):
     STRATEGY_REVERSAL = "STRATEGY_REVERSAL"
     KILL_SWITCH = "KILL_SWITCH"
     MANUAL = "MANUAL"
+    TIMEOUT = "TIMEOUT"
 
 class PositionSide(str, Enum):
     """Used for Hedged mode in Futures."""

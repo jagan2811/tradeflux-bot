@@ -79,7 +79,7 @@ class TradingEngine:
         self.active_strategies: List[BaseStrategy] = [
             EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="BTCUSDT", bot_id=1),
             GridStrategy(strategy_id="GRID_V1",            symbol="ETHUSDT", bot_id=2),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="SOLUSDT", bot_id=3),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="SOLUSDT", bot_id=3),
             ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="BTCUSDT", bot_id=4),
             # Top-20-by-market-cap expansion (bots 5-16).
             EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="BNBUSDC",  bot_id=5),
@@ -319,6 +319,46 @@ class TradingEngine:
                 logger.error(f"Manual close poll failed: {e}")
             await asyncio.sleep(5)
 
+    async def _poll_position_timeouts(self):
+        """
+        Force-closes a position at market once it's been open longer than
+        its bot's configured max_hold_minutes, regardless of whether its
+        SL/TP has triggered yet. Nothing enforced a time limit before this
+        -- a position sat open indefinitely as long as price never reached
+        either bracket, which doesn't fit a bot tuned for quick, frequent
+        trades with tight profit targets (a slow chop can sit inside a
+        1-2% band for hours). bot_configs.max_hold_minutes is NULL by
+        default (no deadline, the old unbounded behavior) -- only bots
+        that opt in are affected.
+        """
+        while self.is_running:
+            await asyncio.sleep(60)
+            try:
+                async with AsyncSessionLocal() as session:
+                    repo = TradingRepository(session)
+                    open_positions = await repo.list_open_positions()
+
+                now = datetime.utcnow()
+                for position in open_positions:
+                    async with AsyncSessionLocal() as session:
+                        repo = TradingRepository(session)
+                        config = await repo.get_bot_config(position.bot_id)
+                    max_hold = config.get("max_hold_minutes")
+                    if not max_hold:
+                        continue
+
+                    age_minutes = (now - position.opened_at).total_seconds() / 60.0
+                    if age_minutes < max_hold:
+                        continue
+
+                    logger.critical(
+                        f"[TIMEOUT CLOSE] pos={position.id} {position.symbol} bot={position.bot_id} "
+                        f"open {age_minutes:.1f}min >= {max_hold}min limit — closing at market."
+                    )
+                    await self.order_manager.close_position(position.id, reason=ExitReason.TIMEOUT)
+            except Exception as e:
+                logger.error(f"Position timeout poll failed: {e}")
+
     # ------------------------------------------------------------------
     # RECONCILIATION  (resolves orders left ambiguous by a timeout/crash)
     # ------------------------------------------------------------------
@@ -533,6 +573,7 @@ class TradingEngine:
         asyncio.create_task(self._poll_min_signal_confidence())  # ← bridges the Risk tab's confidence slider
         asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
         asyncio.create_task(self._poll_manual_close_requests())  # ← bridges the "Market Close Position" button
+        asyncio.create_task(self._poll_position_timeouts())      # ← force-closes past a bot's max_hold_minutes
         asyncio.create_task(self._periodic_reconciliation())
         asyncio.create_task(self._poll_custom_watchlist())   # ← bridges dashboard-added watchlist coins
 

@@ -24,6 +24,7 @@ _DEFAULT_BOT_CONFIG = {
     "take_profit_pct": 10.0,
     "auto_compound": True,
     "leverage": 5.0,
+    "max_hold_minutes": None,
 }
 
 logger = setup_logger("DatabaseRepository")

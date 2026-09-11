@@ -21,3 +21,10 @@ class BotConfig(Base):
     take_profit_pct = Column(Float, default=10.0)
     auto_compound = Column(Boolean, default=True)
     leverage = Column(Float, default=5.0)
+
+    # Force-close a position at market if neither its stop-loss nor its
+    # take-profit has triggered within this many minutes of opening. NULL
+    # (the default) means no deadline -- a position can sit open
+    # indefinitely, same as before this column existed. Checked by
+    # TradingEngine._poll_position_timeouts.
+    max_hold_minutes = Column(Integer, nullable=True, default=None)
