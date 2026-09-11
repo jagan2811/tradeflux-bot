@@ -82,6 +82,42 @@ async def test_entry_fill_opens_position_and_places_brackets(om):
     assert snap.stop_loss_price == pytest.approx(95.0)
 
 
+async def test_submit_entry_syncs_leverage_to_broker_before_first_trade_of_the_day(om):
+    """
+    Regression: Binance never reports a symbol's real leverage via
+    positionRisk/account until set_leverage() has been called for it at
+    least once -- previously the only thing that ever called it was the
+    dashboard's Bot Settings save, so any bot that opened its first
+    position before someone happened to open and save its settings
+    screen traded at whatever leverage Binance defaulted to, silently
+    mismatched from bot_configs. Confirmed live: two bots (DOGEUSDC,
+    HYPEUSDT) traded for hours at the wrong leverage this way.
+    submit_entry must push leverage itself, once per bot per day
+    (matching _get_bot_leverage's cache cadence), before ever placing an
+    entry order -- not rely on someone visiting Bot Settings first.
+    """
+    broker = om.broker
+    calls = []
+    real_set_leverage = broker.set_leverage
+
+    async def recording_set_leverage(symbol, leverage):
+        calls.append((symbol, leverage))
+        return await real_set_leverage(symbol, leverage)
+
+    broker.set_leverage = recording_set_leverage
+
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    assert calls == [("BTCUSDT", 5)]
+
+
 async def test_signal_supplied_exit_prices_override_config_percentages(om):
     """
     A strategy (e.g. the grid strategy) can dictate its own exact TP/SL

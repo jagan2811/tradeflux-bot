@@ -94,7 +94,7 @@ class OrderManager:
         self._daily_baseline_cache = (today, baseline)
         return baseline
 
-    async def _get_bot_leverage(self, bot_id: int) -> float:
+    async def _get_bot_leverage(self, bot_id: int, symbol: str) -> float:
         """
         This bot's configured leverage (bot_configs.leverage, default 5x)
         -- used to scale RiskEngine's percentage-based notional caps by
@@ -104,6 +104,20 @@ class OrderManager:
         refreshed once per calendar day (same cadence as the equity
         baseline) so a settings change takes effect within a day without
         a DB query on every signal.
+
+        On a cache miss, also PUSHES this leverage to the broker
+        (set_leverage) before returning -- Binance never reports a
+        symbol's real leverage via positionRisk/account until set_leverage
+        has been called for it at least once, and previously the only
+        thing that ever called it was the dashboard's Bot Settings save.
+        Any bot that opened its first position before someone happened to
+        open and save its settings screen traded at whatever leverage
+        Binance defaulted to, silently mismatched from bot_configs.
+        Confirmed live: two bots (DOGEUSDC, HYPEUSDT) traded for hours at
+        Binance's fallback leverage while the DB said 20x. Calling this
+        once per bot per day (matching the cache cadence, not every
+        signal) closes that gap for every bot automatically instead of
+        needing a one-off fix each time a new one hits it.
         """
         today = date.today()
         cached = self._bot_leverage_cache.get(bot_id)
@@ -114,6 +128,11 @@ class OrderManager:
             repo = TradingRepository(session)
             config = await repo.get_bot_config(bot_id)
         leverage = float(config.get("leverage") or 5.0)
+
+        try:
+            await self.broker.set_leverage(symbol, int(leverage))
+        except Exception as e:
+            logger.warning(f"Failed to sync leverage for bot {bot_id} ({symbol}) to {leverage}x: {e}")
 
         self._bot_leverage_cache[bot_id] = (today, leverage)
         return leverage
@@ -141,7 +160,7 @@ class OrderManager:
 
         try:
             equity_baseline = await self._get_daily_equity_baseline()
-            leverage = await self._get_bot_leverage(bot_id)
+            leverage = await self._get_bot_leverage(bot_id, symbol)
             min_notional = await self.broker.get_min_notional(symbol)
             self.risk_manager.validate_signal(
                 symbol, price, qty, equity_baseline, leverage, min_notional,
