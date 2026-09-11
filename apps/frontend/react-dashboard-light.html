@@ -678,7 +678,12 @@
                         }),
                     });
                     if (res.ok) {
-                        onSave();
+                        const data = await res.json().catch(() => ({}));
+                        if (data.leverage_applied_live === false) {
+                            showToast(`Settings saved, but Binance rejected the ${form.leverage}x leverage change`);
+                        } else {
+                            onSave();
+                        }
                         onClose();
                     } else {
                         showToast('Failed to save settings');

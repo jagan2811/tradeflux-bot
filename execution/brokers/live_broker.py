@@ -81,6 +81,9 @@ class LiveBrokerClient(BrokerClient):
     async def get_min_notional(self, symbol: str) -> float:
         return await self.rest.get_min_notional(symbol)
 
+    async def set_leverage(self, symbol: str, leverage: int) -> None:
+        await self.rest.set_leverage(symbol, leverage)
+
     async def get_account_balance(self) -> Dict[str, Any]:
         balances = await self.rest.get_account_balance()
         usdt = next((b for b in balances if b.get("asset") == "USDT"), {})

@@ -528,6 +528,7 @@ async def update_bot_settings(
     bot_id:  int,
     payload: BotSettingsPayload,
     session: AsyncSession = Depends(get_db_session),
+    cfg:     Settings     = Depends(get_current_settings),
 ):
     await session.execute(text("""
         INSERT INTO bot_configs
@@ -551,7 +552,34 @@ async def update_bot_settings(
         "lev": payload.leverage,
     })
     await session.commit()
-    return {"status": "success"}
+
+    # Previously this saved leverage was purely local -- nothing ever told
+    # Binance about it, so the exchange kept using whatever leverage it
+    # already had configured (or its own default) for that symbol,
+    # completely disconnected from what the dashboard showed or let you
+    # set. Actually apply it now, in live mode. Best-effort: a rejected
+    # leverage change (e.g. Binance restricts changes in some states)
+    # shouldn't fail the settings save itself, since the local config is
+    # still valid -- surfaced back to the caller instead of raised.
+    leverage_applied_live = None
+    leverage_error = None
+    if cfg.TRADING_MODE == "live":
+        bot_symbol = next((b["pair"] for b in BOT_METADATA if b["id"] == bot_id), None)
+        if bot_symbol:
+            try:
+                await _rest_client.set_leverage(bot_symbol, int(payload.leverage))
+                leverage_applied_live = True
+                logger.info(f"Set live leverage for bot {bot_id} ({bot_symbol}) to {payload.leverage}x")
+            except Exception as e:
+                leverage_applied_live = False
+                leverage_error = str(e)
+                logger.warning(f"Failed to set live leverage for bot {bot_id} ({bot_symbol}) to {payload.leverage}x: {e}")
+
+    return {
+        "status": "success",
+        "leverage_applied_live": leverage_applied_live,
+        "leverage_error": leverage_error,
+    }
 
 @app.get("/api/portfolio/performance")
 async def get_portfolio_performance(

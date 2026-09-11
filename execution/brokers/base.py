@@ -104,3 +104,14 @@ class BrokerClient(ABC):
         ADAUSDC, a 10x difference a single hardcoded constant can't capture.
         """
         return 5.0
+
+    async def set_leverage(self, symbol: str, leverage: int) -> None:
+        """
+        Applies this symbol's configured leverage on the real exchange.
+        Not abstract: paper trading has no real exchange to tell, so this
+        is a no-op here. LiveBrokerClient overrides this to actually call
+        Binance's leverage-set endpoint — previously nothing did, so the
+        dashboard's per-bot leverage setting was purely local and never
+        matched what Binance actually used for margin/liquidation.
+        """
+        return None

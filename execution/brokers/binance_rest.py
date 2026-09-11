@@ -354,6 +354,23 @@ class BinanceRestClient:
     async def get_account_balance(self) -> list:
         return await self._request("GET", "/fapi/v2/balance", {}, retryable=True)
 
+    async def set_leverage(self, symbol: str, leverage: int) -> dict:
+        """
+        Actually sets this symbol's leverage on Binance -- retryable
+        because it's idempotent (setting the same value twice is a no-op
+        on Binance's side, unlike place_order/cancel_order where a
+        retried call could double-submit or double-cancel).
+
+        Confirmed live: nothing in this codebase called this before --
+        the dashboard's per-bot "leverage" setting (bot_configs.leverage)
+        was purely local, never pushed to the exchange. The leverage
+        actually governing margin/liquidation on Binance was whatever was
+        already configured there (or Binance's own default), completely
+        disconnected from what the dashboard showed or let you set.
+        """
+        params = {"symbol": symbol.upper(), "leverage": int(leverage)}
+        return await self._request("POST", "/fapi/v1/leverage", params, retryable=True)
+
     # Stablecoins Binance Futures accepts as margin, valued 1:1 with USD —
     # no ticker lookup needed for these.
     _USD_STABLES = {"USDT", "USDC", "BUSD", "FDUSD", "DAI"}
