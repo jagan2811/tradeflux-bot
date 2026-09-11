@@ -117,6 +117,7 @@ class BinanceRestClient:
         params: Dict[str, Any] = None,
         signed: bool = True,
         retryable: bool = False,
+        quiet: bool = False,
     ) -> Any:
         """
         Centralized request handler.
@@ -125,6 +126,18 @@ class BinanceRestClient:
         get_open_orders, get_positions, get_account_balance) — never for
         place_order/cancel_order, where a silent retry could duplicate or
         mask a real outcome. See module docstring.
+
+        `quiet` logs a failure at DEBUG instead of ERROR — for the one
+        known, 100%-expected-to-sometimes-fail case: get_order()/
+        cancel_order()'s own first attempt against the regular order book
+        for what's actually an algo-type (STOP_MARKET/TAKE_PROFIT_MARKET)
+        order, always answered "Order does not exist" before the algo-book
+        fallback finds it. That's not a signal of anything wrong, just
+        this account's OMS not tracking which book a given order lives in
+        — but at ERROR it was indistinguishable from a real failure and,
+        with several bracket orders reconciling in the same cycle, drowned
+        out logs that do matter. The algo-book attempt itself (and every
+        other caller) is unaffected and still logs at ERROR.
         """
         if signed:
             self._assert_credentials()
@@ -143,7 +156,8 @@ class BinanceRestClient:
                 response.raise_for_status()
                 return response.json()
             except httpx.HTTPStatusError as e:
-                logger.error(f"Binance API Error [{e.response.status_code}]: {e.response.text}")
+                log = logger.debug if quiet else logger.error
+                log(f"Binance API Error [{e.response.status_code}]: {e.response.text}")
                 # 4xx are not transient — don't retry regardless of `retryable`.
                 if e.response.status_code < 500:
                     raise ExecutionError(f"API HTTP Error: {e.response.text}")
@@ -298,7 +312,7 @@ class BinanceRestClient:
         """
         params = {"symbol": symbol.upper(), "origClientOrderId": client_order_id}
         try:
-            return await self._request("DELETE", "/fapi/v1/order", params)
+            return await self._request("DELETE", "/fapi/v1/order", params, quiet=True)
         except ExecutionError:
             pass
 
@@ -323,7 +337,7 @@ class BinanceRestClient:
         """
         params = {"symbol": symbol.upper(), "origClientOrderId": client_order_id}
         try:
-            return await self._request("GET", "/fapi/v1/order", params, retryable=True)
+            return await self._request("GET", "/fapi/v1/order", params, retryable=True, quiet=True)
         except ExecutionError:
             pass
 
