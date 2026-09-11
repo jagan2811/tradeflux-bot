@@ -180,13 +180,13 @@ async def receive_internal_signal(payload: SignalPayload):
         "assetType": "Crypto",
         "time":      datetime.utcnow().strftime("%H:%M:%S"),
         "side":      payload.side.upper(),
-        "entry":     f"${payload.price:,.2f}",
+        "entry":     f"${payload.price:,.4f}",
         # Display-only approximation for the "recent signals" feed — the
         # REAL TP/SL levels actually placed as bracket orders are computed
         # per-position from bot_configs by execution/oms/order_manager.py
         # and are what appears in /api/positions.
-        "tp":        f"${payload.price * tp_mult:,.2f}",
-        "sl":        f"${payload.price * sl_mult:,.2f}",
+        "tp":        f"${payload.price * tp_mult:,.4f}",
+        "sl":        f"${payload.price * sl_mult:,.4f}",
         "conf":      int(payload.confidence * 100),
         "strategy":  payload.strategy,
         "traded":    payload.traded,
