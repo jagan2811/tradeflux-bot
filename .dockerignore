@@ -1,0 +1,26 @@
+# Real secrets -- never bake these into an image layer. The compose stack
+# injects them at container runtime via env_file: .env instead (see
+# docker-compose.yml); the image itself must stay secret-free so it's safe
+# to push to a registry or leave on a compromised host.
+.env
+.env.*
+!.env.example
+
+# Local venv -- huge, platform-specific, irrelevant inside the container
+# (the image installs its own deps from requirements.txt).
+myenv/
+venv/
+.venv/
+
+# VCS/history -- not needed at runtime, and .git alone can be sizeable.
+.git/
+.gitignore
+
+# Editor/tooling state.
+.claude/
+.pytest_cache/
+__pycache__/
+*.pyc
+
+# Test suite -- not needed in the running image.
+tests/

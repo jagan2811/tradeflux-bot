@@ -7,10 +7,36 @@ services:
       POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
       POSTGRES_DB: ${DB_NAME:-trading_db}
     ports:
-      - "5432:5432"
+      - "${DB_HOST_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
+
+  # One-shot: runs Alembic migrations + seeds default rows, then exits.
+  # api/worker/monitor all wait on this completing successfully first --
+  # previously nothing ran this automatically, so a fresh `docker compose
+  # up` left trading_engine.py and monitor_loop.py crash-looping forever
+  # on `relation "process_heartbeats" does not exist` (api_server.py
+  # survives because its own startup DB-seeding is wrapped in a
+  # try/except; the workers' singleton-lock claim isn't). Confirmed via
+  # a real docker compose up against a fresh volume.
+  migrate:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    env_file: .env
+    environment:
+      TRADING_MODE: ${TRADING_MODE:-paper}
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    command: ["python", "-m", "scripts.bootstrap_db"]
+    restart: "no"
 
   api:
     build:
@@ -22,7 +48,10 @@ services:
     environment:
       TRADING_MODE: ${TRADING_MODE:-paper}
     depends_on:
-      - timescaledb
+      timescaledb:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   worker:
@@ -37,8 +66,12 @@ services:
       # signals) need the compose service name to actually reach the API.
       INTERNAL_API_BASE_URL: http://api:8000
     depends_on:
-      - timescaledb
-      - api
+      timescaledb:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      api:
+        condition: service_started
     restart: unless-stopped
 
   monitor:
@@ -50,7 +83,10 @@ services:
     environment:
       TRADING_MODE: ${TRADING_MODE:-paper}
     depends_on:
-      - timescaledb
+      timescaledb:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
 volumes:
