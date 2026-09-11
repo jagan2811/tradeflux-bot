@@ -1,7 +1,7 @@
 import uvicorn
 from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta
@@ -95,6 +95,11 @@ class SignalPayload(BaseModel):
 
 class BotActionRequest(BaseModel):
     action: str
+
+class SignalConfidencePayload(BaseModel):
+    # Fraction 0-1 (e.g. 0.80 = 80%). Strategies never emit below 0.5, so
+    # anything under that would trade every signal anyway; capped at 1.0.
+    value: float = Field(ge=0.5, le=1.0)
 
 class LogMessage(BaseModel):
     level: str
@@ -258,6 +263,11 @@ async def startup_event():
                 VALUES ('kill_switch_active', FALSE)
                 ON CONFLICT (key) DO NOTHING
             """))
+            await session.execute(text("""
+                INSERT INTO system_settings (key, value)
+                VALUES ('min_signal_confidence', :val)
+                ON CONFLICT (key) DO NOTHING
+            """), {"val": cfg.MIN_SIGNAL_CONFIDENCE})
             for bot in BOT_METADATA:
                 await session.execute(text("""
                     INSERT INTO bot_status (bot_id, status, updated_at)
@@ -266,7 +276,7 @@ async def startup_event():
                 """), {"bot_id": bot["id"]})
             await session.commit()
         except Exception as e:
-            logger.warning(f"Could not initialise system_flags/bot_status rows: {e}")
+            logger.warning(f"Could not initialise system_flags/system_settings/bot_status rows: {e}")
 
 # --- EXTERNAL API ROUTES (used by the React dashboard) ---
 @app.get("/api/health")
@@ -582,6 +592,33 @@ async def update_bot_settings(
         "leverage_applied_live": leverage_applied_live,
         "leverage_error": leverage_error,
     }
+
+@app.get("/api/settings/signal-confidence")
+async def get_signal_confidence(
+    session: AsyncSession = Depends(get_db_session),
+    cfg:     Settings     = Depends(get_current_settings),
+):
+    result = await session.execute(
+        text("SELECT value FROM system_settings WHERE key = 'min_signal_confidence'")
+    )
+    row = result.fetchone()
+    return {"value": float(row[0]) if row is not None else cfg.MIN_SIGNAL_CONFIDENCE}
+
+@app.post("/api/settings/signal-confidence", dependencies=[Depends(verify_api_key)])
+async def set_signal_confidence(
+    payload: SignalConfidencePayload,
+    session: AsyncSession = Depends(get_db_session),
+):
+    # trading_engine.py polls this table every 5s (same bridge pattern as
+    # the kill switch) so the change takes effect live, no restart needed.
+    await session.execute(text("""
+        INSERT INTO system_settings (key, value)
+        VALUES ('min_signal_confidence', :val)
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    """), {"val": payload.value})
+    await session.commit()
+    logger.info(f"Min signal confidence threshold set to {payload.value:.0%}")
+    return {"status": "success", "value": payload.value}
 
 @app.get("/api/portfolio/performance")
 async def get_portfolio_performance(

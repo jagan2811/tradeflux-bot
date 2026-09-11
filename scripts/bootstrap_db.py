@@ -48,6 +48,11 @@ async def seed_defaults() -> None:
             VALUES ('kill_switch_active', FALSE)
             ON CONFLICT (key) DO NOTHING
         """))
+        await session.execute(text("""
+            INSERT INTO system_settings (key, value)
+            VALUES ('min_signal_confidence', 0.80)
+            ON CONFLICT (key) DO NOTHING
+        """))
         for bot_id in _KNOWN_BOT_IDS:
             await session.execute(text("""
                 INSERT INTO bot_status (bot_id, status, updated_at)
@@ -60,7 +65,7 @@ async def seed_defaults() -> None:
 async def main() -> None:
     logger.info("Running Alembic migrations (alembic upgrade head)...")
     run_migrations()
-    logger.info("Seeding default rows (system_flags, bot_status)...")
+    logger.info("Seeding default rows (system_flags, system_settings, bot_status)...")
     await seed_defaults()
     logger.info("Database bootstrap complete.")
 

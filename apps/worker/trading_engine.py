@@ -131,6 +131,12 @@ class TradingEngine:
         self._last_tick_broadcast: Dict[str, float] = {}
         self._last_live_price_write: Dict[str, float] = {}
 
+        # Dashboard-adjustable, polled from system_settings (see
+        # _poll_min_signal_confidence) so moving the Risk tab's slider
+        # takes effect without restarting this process -- falls back to
+        # the .env default until the first successful poll.
+        self.min_signal_confidence = settings.MIN_SIGNAL_CONFIDENCE
+
     # ------------------------------------------------------------------
     # Internal dashboard notifications (best-effort, never blocks trading)
     # ------------------------------------------------------------------
@@ -214,6 +220,28 @@ class TradingEngine:
                             self.kill_switch.reset()
             except Exception as e:
                 logger.error(f"Kill switch poll failed: {e}")
+            await asyncio.sleep(5)
+
+    # ------------------------------------------------------------------
+    # MIN SIGNAL CONFIDENCE POLLING  (bridges dashboard Risk-tab slider ↔ engine)
+    # ------------------------------------------------------------------
+    async def _poll_min_signal_confidence(self):
+        """Reads system_settings every 5 s so the Risk tab's slider takes effect live."""
+        while self.is_running:
+            try:
+                async with AsyncSessionLocal() as session:
+                    result = await session.execute(
+                        text("SELECT value FROM system_settings WHERE key = 'min_signal_confidence'")
+                    )
+                    row = result.fetchone()
+                    if row is not None and float(row[0]) != self.min_signal_confidence:
+                        logger.info(
+                            f"[SIGNAL CONFIDENCE] Threshold changed via dashboard: "
+                            f"{self.min_signal_confidence:.0%} -> {float(row[0]):.0%}"
+                        )
+                        self.min_signal_confidence = float(row[0])
+            except Exception as e:
+                logger.error(f"Min signal confidence poll failed: {e}")
             await asyncio.sleep(5)
 
     # ------------------------------------------------------------------
@@ -452,15 +480,17 @@ class TradingEngine:
                         # show up in the dashboard's signal feed (for
                         # judging strategy hit-rate) but are not traded.
                         # Raised after most concurrently-open positions
-                        # were sitting at a loss at once.
-                        traded = signal.confidence >= settings.MIN_SIGNAL_CONFIDENCE
+                        # were sitting at a loss at once. Threshold is
+                        # live-adjustable from the dashboard's Risk tab --
+                        # see _poll_min_signal_confidence.
+                        traded = signal.confidence >= self.min_signal_confidence
                         if traded:
                             await self.order_manager.submit_entry(signal)
                         else:
                             logger.info(
                                 f"[SIGNAL SKIPPED] {signal.symbol} {signal.side.value} "
                                 f"confidence {signal.confidence:.0%} < "
-                                f"{settings.MIN_SIGNAL_CONFIDENCE:.0%} threshold"
+                                f"{self.min_signal_confidence:.0%} threshold"
                             )
                         await self._notify_signal(signal, traded)
 
@@ -500,6 +530,7 @@ class TradingEngine:
         asyncio.create_task(self.aggregator.run_periodic_flush())
         asyncio.create_task(self._sync_strategy_configs())
         asyncio.create_task(self._poll_kill_switch_flag())
+        asyncio.create_task(self._poll_min_signal_confidence())  # ← bridges the Risk tab's confidence slider
         asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
         asyncio.create_task(self._poll_manual_close_requests())  # ← bridges the "Market Close Position" button
         asyncio.create_task(self._periodic_reconciliation())
