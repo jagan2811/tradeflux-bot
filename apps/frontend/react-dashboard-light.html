@@ -2125,8 +2125,15 @@
                                             <div className="text-sm font-bold text-slate-900 dark:text-white number">${notionalValue.toFixed(4)}</div>
                                         </div>
                                         <div>
-                                            <div className="text-[10px] text-slate-500 dark:text-zinc-500 mb-1">Margin ({pos.leverage ?? 5}x)</div>
-                                            <div className="text-sm font-bold text-slate-900 dark:text-white number">${(notionalValue / (pos.leverage ?? 5)).toFixed(4)}</div>
+                                            {/* `|| 5` (not `?? 5`) deliberately: leverage can never
+                                                legitimately be 0 or negative, so any falsy/invalid
+                                                value falls back to 5x here too, not just null/undefined
+                                                -- defense in depth against a bad value slipping through
+                                                (confirmed live: Binance's testnet briefly reported "0"
+                                                leverage for real open positions, which divided-by-zero
+                                                into "$Infinity" margin before the API-side fix). */}
+                                            <div className="text-[10px] text-slate-500 dark:text-zinc-500 mb-1">Margin ({pos.leverage || 5}x)</div>
+                                            <div className="text-sm font-bold text-slate-900 dark:text-white number">${(notionalValue / (pos.leverage || 5)).toFixed(4)}</div>
                                         </div>
                                     </div>
                                     

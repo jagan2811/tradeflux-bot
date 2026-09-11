@@ -868,8 +868,18 @@ async def get_active_positions(
     if cfg.TRADING_MODE == "live":
         try:
             risk_rows = await _rest_client.get_positions()
+            # > 0 guard: real leverage can never be 0 for an actual position
+            # (minimum is 1x) -- confirmed live, Binance's testnet started
+            # reporting "0" for every currently-open position's leverage
+            # (likely an artifact of the earlier account reset), which
+            # otherwise overrode the correct DB-configured value and made
+            # the dashboard show "Margin (0x)" / a divide-by-zero $Infinity.
+            # Treat a non-positive value the same as missing: fall back to
+            # bot_configs.leverage instead of trusting it.
             live_leverage_by_symbol = {
-                row["symbol"]: float(row["leverage"]) for row in risk_rows if row.get("leverage") is not None
+                row["symbol"]: float(row["leverage"])
+                for row in risk_rows
+                if row.get("leverage") is not None and float(row["leverage"]) > 0
             }
         except Exception as e:
             logger.warning(f"Could not fetch live leverage from Binance, falling back to configured values: {e}")
