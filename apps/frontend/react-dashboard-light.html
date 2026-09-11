@@ -2317,20 +2317,46 @@
                                     <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300">Min Signal Confidence to Trade</h3>
                                     <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5">Signals below this are logged but never opened as a position.</p>
                                 </div>
-                                <span className="text-sm font-bold text-emerald-600 dark:text-emerald-400">{isLoading ? '...' : `${confidence}%`}</span>
+                                <span className="text-lg font-black text-emerald-600 dark:text-emerald-400 number">{isLoading ? '...' : `${confidence}%`}</span>
                             </div>
-                            <input
-                                type="range" min="60" max="100" step="10"
-                                value={confidence}
-                                disabled={isLoading || isSaving}
-                                onChange={(e) => setConfidence(parseInt(e.target.value, 10))}
-                                onMouseUp={(e) => saveConfidence(parseInt(e.target.value, 10))}
-                                onTouchEnd={(e) => saveConfidence(parseInt(e.target.value, 10))}
-                                onKeyUp={(e) => saveConfidence(parseInt(e.target.value, 10))}
-                                className="w-full h-2 bg-slate-200 dark:bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed"
-                            />
-                            <div className="flex justify-between text-[10px] text-slate-400 dark:text-zinc-500 mt-1.5">
-                                <span>60%</span><span>70%</span><span>80%</span><span>90%</span><span>100%</span>
+
+                            <div className="relative h-8 flex items-center mt-4">
+                                {/* Dimmed full-width gradient -- shows the whole risky→strict spectrum */}
+                                <div
+                                    className="absolute inset-x-0 h-2.5 rounded-full opacity-25"
+                                    style={{ background: 'linear-gradient(90deg, #ef4444 0%, #f59e0b 45%, #10b981 100%)' }}
+                                ></div>
+                                {/* Bright fill -- its own gradient stretched to the current width, so the
+                                    filled bar's leading edge trends toward emerald as confidence rises */}
+                                <div
+                                    className="absolute h-2.5 rounded-full transition-[width]"
+                                    style={{
+                                        width: `${((confidence - 60) / 40) * 100}%`,
+                                        background: 'linear-gradient(90deg, #ef4444 0%, #f59e0b 45%, #10b981 100%)',
+                                    }}
+                                ></div>
+                                {/* Thumb -- dark center, thick white ring, colored glow matching position */}
+                                <div
+                                    className="absolute w-7 h-7 rounded-full bg-zinc-900 border-[3px] border-white -translate-x-1/2 pointer-events-none transition-[left]"
+                                    style={{
+                                        left: `${((confidence - 60) / 40) * 100}%`,
+                                        boxShadow: `0 0 0 3px rgba(0,0,0,.35), 0 2px 10px 1px ${confidence >= 90 ? 'rgba(16,185,129,.55)' : confidence >= 70 ? 'rgba(245,158,11,.55)' : 'rgba(239,68,68,.55)'}`,
+                                    }}
+                                ></div>
+                                <input
+                                    type="range" min="60" max="100" step="10"
+                                    value={confidence}
+                                    disabled={isLoading || isSaving}
+                                    onChange={(e) => setConfidence(parseInt(e.target.value, 10))}
+                                    onMouseUp={(e) => saveConfidence(parseInt(e.target.value, 10))}
+                                    onTouchEnd={(e) => saveConfidence(parseInt(e.target.value, 10))}
+                                    onKeyUp={(e) => saveConfidence(parseInt(e.target.value, 10))}
+                                    className="absolute inset-0 w-full h-full opacity-0 cursor-pointer disabled:cursor-not-allowed"
+                                />
+                            </div>
+
+                            <div className="flex justify-between text-[10px] text-slate-400 dark:text-zinc-500 mt-2">
+                                <span>60% · risky</span><span>70%</span><span>80%</span><span>90%</span><span>100% · strict</span>
                             </div>
                         </div>
                     </div>
