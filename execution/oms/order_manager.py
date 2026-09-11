@@ -527,6 +527,13 @@ class OrderManager:
     # a fresh id, since the order genuinely no longer exists on the broker.
     _DEAD_ORDER_STATUSES = {OrderStatus.EXPIRED, OrderStatus.CANCELED, OrderStatus.REJECTED}
 
+    # Consecutive "not found" results required before an algo-type order
+    # (STOP_MARKET/TAKE_PROFIT_MARKET) is trusted as truly dead -- see
+    # resolve_stale_orders(). At RECONCILE_INTERVAL_SECONDS=15s, 3 misses
+    # spans ~30-45s of sustained "not found" before giving up, well past
+    # any single transient blip.
+    _DEAD_CHECK_THRESHOLD = 3
+
     async def _flatten_position(
         self,
         snap: PositionSnapshot,
@@ -665,6 +672,30 @@ class OrderManager:
                 continue
 
             if broker_state is None:
+                # Binance's algo order book (where STOP_MARKET/TAKE_PROFIT_MARKET
+                # brackets actually live) has occasionally returned a false
+                # "not found" for a genuinely still-resting order -- confirmed
+                # live three separate times (ETHUSDT, BCHUSDC twice, BTCUSDT),
+                # each one permanently orphaning a real position because a
+                # single miss used to be trusted as proof the order was dead.
+                # A plain MARKET/LIMIT order looked up on the regular book has
+                # never shown this flakiness, so only algo-type orders get the
+                # extra grace -- a genuinely-abandoned PENDING_NEW order (the
+                # original reason this branch exists) still expires on the
+                # very first miss, same as before.
+                is_algo_type = order.order_type in (OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET)
+                new_count = order.dead_check_count + 1
+                if is_algo_type and new_count < self._DEAD_CHECK_THRESHOLD:
+                    logger.warning(
+                        f"[RECONCILE] {order.client_order_id} not found by broker "
+                        f"({new_count}/{self._DEAD_CHECK_THRESHOLD} consecutive misses) "
+                        f"— not yet trusted as dead, will re-check next cycle."
+                    )
+                    async with AsyncSessionLocal() as session:
+                        repo = TradingRepository(session)
+                        await repo.update_order(order.client_order_id, dead_check_count=new_count)
+                    continue
+
                 logger.critical(
                     f"[RECONCILE] {order.client_order_id} is stale and unknown to the broker "
                     f"— likely never reached the exchange. Marking EXPIRED."
@@ -680,9 +711,20 @@ class OrderManager:
                     await repo.update_order(
                         order.client_order_id,
                         status=OrderStatus.EXPIRED,
+                        dead_check_count=new_count,
                         review_reason="stale: broker has no record of this order",
                     )
                 continue
+
+            if order.dead_check_count:
+                # The broker found it this time -- a prior miss (or misses)
+                # was transient, not the start of a real disappearance.
+                # Reset so a later, unrelated blip doesn't inherit this
+                # order's old miss count and expire it after fewer than
+                # _DEAD_CHECK_THRESHOLD genuinely consecutive misses.
+                async with AsyncSessionLocal() as session:
+                    repo = TradingRepository(session)
+                    await repo.update_order(order.client_order_id, dead_check_count=0)
 
             mapped_status = _map_status(broker_state.get("status"))
             if mapped_status and mapped_status != order.status:

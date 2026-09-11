@@ -639,6 +639,60 @@ async def test_resolve_stale_orders_catches_a_silently_filled_resting_bracket(om
     assert row.realized_pnl == pytest.approx((snap.take_profit_price - snap.avg_entry_price) * snap.size, abs=0.01)
 
 
+async def test_resolve_stale_orders_requires_repeated_misses_before_expiring_an_algo_order(om, db_session):
+    """
+    Regression: a single "broker has no record of this order" result used
+    to be trusted as proof an order was dead. Binance's algo order book
+    (where STOP_MARKET/TAKE_PROFIT_MARKET brackets actually live) has
+    returned a false "not found" for a genuinely still-resting order
+    three separate times in production (ETHUSDT, BCHUSDC twice, BTCUSDT)
+    -- each one permanently orphaned a real, still-open position, since
+    once EXPIRED an order is never reconciled again. A STOP_MARKET/
+    TAKE_PROFIT_MARKET order now needs _DEAD_CHECK_THRESHOLD consecutive
+    misses before being retired; a plain MARKET/LIMIT order (which has
+    never shown this flakiness) still expires on the very first miss.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    sl_client_order_id = f"NXS_EXIT_{snap.id}_SL"
+
+    repo = TradingRepository(db_session)
+    old_time = datetime.utcnow() - timedelta(seconds=999)
+    await db_session.execute(text(
+        "UPDATE order_executions SET created_at = :t WHERE client_order_id = :cid"
+    ), {"t": old_time, "cid": sl_client_order_id})
+    await db_session.commit()
+
+    async def not_found(symbol, client_order_id):
+        return None
+
+    broker.get_order = not_found
+
+    for expected_miss_count in (1, 2):
+        await om.resolve_stale_orders()
+        db_session.expire_all()
+        order = await repo.get_order_by_client_id(sl_client_order_id)
+        assert order.status == OrderStatus.NEW, f"should not expire before {om._DEAD_CHECK_THRESHOLD} misses"
+        assert order.dead_check_count == expected_miss_count
+
+    # The broker's threshold-th consecutive "not found" now retires it.
+    await om.resolve_stale_orders()
+    db_session.expire_all()
+    order = await repo.get_order_by_client_id(sl_client_order_id)
+    assert order.status == OrderStatus.EXPIRED
+    assert order.dead_check_count == om._DEAD_CHECK_THRESHOLD
+
+
 async def test_get_current_equity_prefers_live_price_over_candle_close(db_session):
     """
     The drawdown kill switch needs prices fresh enough to react within a

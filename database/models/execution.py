@@ -52,5 +52,16 @@ class OrderExecution(Base):
     # Populated on REJECTED/EXPIRED so the reason survives for debugging.
     rejection_reason = Column(String(255), nullable=True)
 
+    # Consecutive "broker has no record of this order" results from
+    # resolve_stale_orders() -- see OrderManager._DEAD_CHECK_THRESHOLD.
+    # Binance's algo order book (where STOP_MARKET/TAKE_PROFIT_MARKET
+    # brackets actually live) has occasionally returned a false "not
+    # found" for a genuinely still-resting order -- confirmed live three
+    # separate times, each one permanently orphaning a real position
+    # because a single miss used to be treated as proof the order was
+    # dead. This counter requires several consecutive misses before an
+    # algo order is actually retired.
+    dead_check_count = Column(Integer, nullable=False, default=0)
+
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
