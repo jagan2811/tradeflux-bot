@@ -91,6 +91,7 @@ class SignalPayload(BaseModel):
     strategy: str
     price: float
     confidence: float
+    traded: bool = True
 
 class BotActionRequest(BaseModel):
     action: str
@@ -183,6 +184,7 @@ async def receive_internal_signal(payload: SignalPayload):
         "sl":        f"${payload.price * sl_mult:,.2f}",
         "conf":      int(payload.confidence * 100),
         "strategy":  payload.strategy,
+        "traded":    payload.traded,
     }
     RECENT_SIGNALS.insert(0, signal_data)
     if len(RECENT_SIGNALS) > 30:

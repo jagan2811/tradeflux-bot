@@ -34,6 +34,13 @@ class Settings(BaseSettings):
     MAX_AGGREGATE_NOTIONAL_PCT: float = 0.50
     MAX_DAILY_DRAWDOWN_PCT: float = 0.05
 
+    # Strategies emit a signal for every crossover/pattern they detect, but
+    # only the ones they're most sure about should actually risk capital --
+    # low-confidence signals still show up in the dashboard's signal feed
+    # (so their hit rate can be judged) but are not traded. 0.80 was chosen
+    # after most open positions were sitting at a loss simultaneously.
+    MIN_SIGNAL_CONFIDENCE: float = 0.80
+
     # --- Database Configuration (TimescaleDB / PostgreSQL) ------------------
     DB_HOST: str = "localhost"
     DB_PORT: int = 5432

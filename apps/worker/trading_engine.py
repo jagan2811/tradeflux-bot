@@ -174,10 +174,14 @@ class TradingEngine:
         except Exception as e:
             logger.debug(f"Failed to persist live price for {symbol}: {e}")
 
-    async def _notify_signal(self, signal: SignalEvent) -> None:
+    async def _notify_signal(self, signal: SignalEvent, traded: bool) -> None:
         await self._post_internal("/api/internal/log", {
             "level": "SIGNAL",
-            "message": f"{signal.symbol} {signal.side.value} {signal.suggested_quantity} @ ${signal.suggested_price}",
+            "message": (
+                f"{signal.symbol} {signal.side.value} {signal.suggested_quantity} "
+                f"@ ${signal.suggested_price} (confidence {signal.confidence:.0%})"
+                + ("" if traded else " -- SKIPPED, below confidence threshold")
+            ),
         })
         await self._post_internal("/api/internal/signal", {
             "symbol":     signal.symbol,
@@ -185,6 +189,7 @@ class TradingEngine:
             "strategy":   signal.strategy_id,
             "price":      signal.suggested_price or 0.0,
             "confidence": signal.confidence,
+            "traded":     traded,
         })
 
     # ------------------------------------------------------------------
@@ -442,8 +447,22 @@ class TradingEngine:
                     await self.aggregator.add_candle(candle_event)
                     signals = await self.feature_engine.process_candle(candle_event)
                     for signal in signals:
-                        await self.order_manager.submit_entry(signal)
-                        await self._notify_signal(signal)
+                        # Only risk capital on the signals the strategy is
+                        # most sure about -- low-confidence signals still
+                        # show up in the dashboard's signal feed (for
+                        # judging strategy hit-rate) but are not traded.
+                        # Raised after most concurrently-open positions
+                        # were sitting at a loss at once.
+                        traded = signal.confidence >= settings.MIN_SIGNAL_CONFIDENCE
+                        if traded:
+                            await self.order_manager.submit_entry(signal)
+                        else:
+                            logger.info(
+                                f"[SIGNAL SKIPPED] {signal.symbol} {signal.side.value} "
+                                f"confidence {signal.confidence:.0%} < "
+                                f"{settings.MIN_SIGNAL_CONFIDENCE:.0%} threshold"
+                            )
+                        await self._notify_signal(signal, traded)
 
         except DataQualityError as e:
             logger.warning(f"Data quality check failed, message dropped: {e}")
