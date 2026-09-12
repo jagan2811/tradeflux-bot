@@ -1208,6 +1208,62 @@ async def get_active_positions(
                 "opened_at":       row["opened_at"].strftime("%b %d, %H:%M") if row["opened_at"] else None,
                 "opened_at_iso":   row["opened_at"].isoformat() + "Z" if row["opened_at"] else None,
                 "leverage":        live_leverage_by_symbol.get(row["symbol"], float(row["leverage"])),
+                "status":          "OPEN",
+            })
+
+        # Entry orders submitted but not yet confirmed filled -- a real,
+        # visible window in live mode (network round-trip to Binance),
+        # near-instant in paper mode. No positions row exists for these
+        # yet (that only gets created from a FILLED execution report --
+        # see OrderManager.on_execution_report), so without this they were
+        # invisible on the dashboard between "bot decided to trade" and
+        # "fill confirmed", indistinguishable from the bot doing nothing.
+        # position_id IS NULL rules out a bracket exit order (which is
+        # always tied to the position it would close, and also always has
+        # a NXS_EXIT_ client_order_id -- see is_exit_order in
+        # get_recent_orders above); PENDING_NEW/NEW/PARTIALLY_FILLED are
+        # the only statuses that precede either FILLED or a terminal
+        # cancel/reject.
+        pending_rows = await session.execute(text("""
+            SELECT o.id, o.bot_id, o.strategy_id, o.symbol, o.side, o.quantity, o.price,
+                   o.status, o.created_at, o.override_take_profit_price, o.override_stop_loss_price,
+                   COALESCE(bc.leverage, 5.0) AS leverage
+            FROM order_executions o
+            LEFT JOIN bot_configs bc ON bc.bot_id = o.bot_id
+            WHERE o.position_id IS NULL
+              AND o.status IN ('PENDING_NEW', 'NEW', 'PARTIALLY_FILLED')
+              AND o.client_order_id NOT LIKE 'NXS_EXIT_%'
+            ORDER BY o.created_at DESC
+        """))
+        for row in pending_rows.mappings().fetchall():
+            price_row = await session.execute(text("""
+                SELECT close FROM candlesticks WHERE symbol = :symbol ORDER BY timestamp DESC LIMIT 1
+            """), {"symbol": row["symbol"]})
+            mark = price_row.scalar()
+            requested_price = float(row["price"]) if row["price"] is not None else None
+            mark_price = float(mark) if mark is not None else requested_price
+            qty = float(row["quantity"])
+            is_long = row["side"] == "BUY"
+
+            positions.append({
+                "symbol":          row["symbol"],
+                "net_qty":         qty if is_long else -qty,
+                "avg_entry":       requested_price,
+                "id":              f"pending-{row['id']}",
+                "bot_id":          row["bot_id"],
+                "strategy_id":     row["strategy_id"],
+                "side":            "LONG" if is_long else "SHORT",
+                "size":            qty,
+                "avg_entry_price": requested_price,
+                "mark_price":      mark_price,
+                "unrealized_pnl":  None,
+                "take_profit":     row["override_take_profit_price"],
+                "stop_loss":       row["override_stop_loss_price"],
+                "opened_at":       row["created_at"].strftime("%b %d, %H:%M") if row["created_at"] else None,
+                "opened_at_iso":   row["created_at"].isoformat() + "Z" if row["created_at"] else None,
+                "leverage":        live_leverage_by_symbol.get(row["symbol"], float(row["leverage"])),
+                "status":          "PENDING",
+                "order_status":    row["status"],
             })
         return positions
     except Exception as e:
