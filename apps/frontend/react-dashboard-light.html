@@ -3061,11 +3061,22 @@
                                         <div className="mt-auto py-2.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/20 text-center text-[11px] font-bold text-amber-700 dark:text-amber-400">
                                             Waiting for fill confirmation — no position exists yet to close.
                                         </div>
-                                    ) : isClosing ? (
-                                        <div className="mt-auto py-2.5 rounded-xl bg-orange-50 dark:bg-orange-500/10 border border-orange-200 dark:border-orange-500/20 text-center text-[11px] font-bold text-orange-700 dark:text-orange-400">
-                                            {pos.close_limit_price != null
-                                                ? `Limit close resting @ $${pos.close_limit_price.toFixed(4)} — closing when filled.`
-                                                : 'Closing at market — should reflect within a few seconds.'}
+                                    ) : isClosing && limitCloseFor !== pos.id ? (
+                                        <div className="mt-auto py-2.5 px-3 rounded-xl bg-orange-50 dark:bg-orange-500/10 border border-orange-200 dark:border-orange-500/20 text-center text-[11px] font-bold text-orange-700 dark:text-orange-400 flex items-center justify-center gap-2 flex-wrap">
+                                            <span>
+                                                {pos.close_limit_price != null
+                                                    ? `Limit close resting @ $${pos.close_limit_price.toFixed(4)} — closing when filled.`
+                                                    : 'Closing at market — should reflect within a few seconds.'}
+                                            </span>
+                                            {pos.close_limit_price != null && (
+                                                <button
+                                                    onClick={() => { setLimitCloseFor(pos.id); setLimitPriceInput(pos.close_limit_price.toFixed(4)); }}
+                                                    className="underline decoration-dotted hover:text-orange-900 dark:hover:text-orange-200 transition-colors shrink-0"
+                                                    title="Edit the resting limit close price"
+                                                >
+                                                    Edit price
+                                                </button>
+                                            )}
                                         </div>
                                     ) : limitCloseFor === pos.id ? (
                                         <div className="mt-auto space-y-2">
@@ -3074,7 +3085,7 @@
                                                 <input
                                                     type="number" autoFocus value={limitPriceInput}
                                                     onChange={e => setLimitPriceInput(e.target.value)}
-                                                    onKeyDown={e => { if (e.key === 'Enter') handleLimitCloseSubmit(pos); }}
+                                                    onKeyDown={e => { if (e.key === 'Enter') handleLimitCloseSubmit(pos); if (e.key === 'Escape') setLimitCloseFor(null); }}
                                                     placeholder="Limit price"
                                                     className="w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-700 rounded-xl pl-6 pr-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-indigo-500 transition-colors"
                                                 />
@@ -3086,7 +3097,7 @@
                                                 </button>
                                                 <button onClick={() => handleLimitCloseSubmit(pos)}
                                                     className="flex-1 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-bold text-xs transition-colors">
-                                                    Confirm Limit Close
+                                                    {isClosing ? 'Update Limit Price' : 'Confirm Limit Close'}
                                                 </button>
                                             </div>
                                         </div>
