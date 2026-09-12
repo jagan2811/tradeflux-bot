@@ -1106,6 +1106,7 @@ async def get_active_positions(
                 "take_profit":     row["take_profit_price"],
                 "stop_loss":       row["stop_loss_price"],
                 "opened_at":       row["opened_at"].strftime("%b %d, %H:%M") if row["opened_at"] else None,
+                "opened_at_iso":   row["opened_at"].isoformat() + "Z" if row["opened_at"] else None,
                 "leverage":        live_leverage_by_symbol.get(row["symbol"], float(row["leverage"])),
             })
         return positions
