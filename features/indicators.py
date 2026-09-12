@@ -65,3 +65,17 @@ class TechnicalIndicators:
     def calculate_sma(series: pd.Series, period: int) -> pd.Series:
         """Simple Moving Average — kept separate so EMA is never confused with SMA."""
         return series.rolling(window=period).mean()
+
+    @staticmethod
+    def calculate_bollinger_bands(series: pd.Series, period: int = 20, num_std: float = 2.0):
+        """
+        Bollinger Bands: an SMA envelope widened/narrowed by rolling
+        standard deviation, so the bands themselves adapt to how volatile
+        the symbol currently is (unlike a fixed-percentage band). Returns
+        (middle, upper, lower) as three pd.Series aligned to the input.
+        """
+        middle = series.rolling(window=period).mean()
+        std = series.rolling(window=period).std()
+        upper = middle + num_std * std
+        lower = middle - num_std * std
+        return middle, upper, lower

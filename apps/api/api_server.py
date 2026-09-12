@@ -72,6 +72,11 @@ BOT_METADATA = [
     {"id": 14, "name": "Scalper ZEC",     "pair": "ZECUSDC",  "strategy": "SCALPER_PRO_V1", "iconStr": "Z", "badgeColor": "bg-yellow-600"},
     {"id": 15, "name": "Scalper HYPE",    "pair": "HYPEUSDT", "strategy": "SCALPER_PRO_V1", "iconStr": "H", "badgeColor": "bg-teal-500"},
     {"id": 16, "name": "Scalper XMR",     "pair": "XMRUSDT",  "strategy": "SCALPER_PRO_V1", "iconStr": "M", "badgeColor": "bg-orange-700"},
+    # Bollinger Bands mean-reversion -- given equal footing on the same
+    # three symbols this bot started with (bots 1-3).
+    {"id": 17, "name": "Bollinger BTC",   "pair": "BTCUSDT",  "strategy": "BOLLINGER_V1",   "iconStr": "β", "badgeColor": "bg-cyan-600"},
+    {"id": 18, "name": "Bollinger ETH",   "pair": "ETHUSDT",  "strategy": "BOLLINGER_V1",   "iconStr": "β", "badgeColor": "bg-cyan-700"},
+    {"id": 19, "name": "Bollinger SOL",   "pair": "SOLUSDT",  "strategy": "BOLLINGER_V1",   "iconStr": "β", "badgeColor": "bg-cyan-800"},
 ]
 
 # --- PYDANTIC MODELS ---
@@ -363,6 +368,7 @@ _STRATEGY_DESCRIPTIONS = {
     "EMA_CROSS_V1":   "Trend Following (EMA Crossover)",
     "GRID_V1":        "Grid-Bounded Mean Reversion",
     "SCALPER_PRO_V1": "Micro Scalping (RSI + ATR)",
+    "BOLLINGER_V1":   "Band Mean Reversion (Bollinger)",
 }
 
 @app.get("/api/strategies/summary")

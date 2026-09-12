@@ -3,6 +3,7 @@ from strategies.base_strategy import BaseStrategy
 from strategies.trend_strategy import EMACrossStrategy
 from strategies.scalping_strategy import ScalpingStrategy
 from strategies.grid_strategy import GridStrategy
+from strategies.bollinger_strategy import BollingerBandsStrategy
 from core.exceptions import ConfigurationError
 
 
@@ -13,6 +14,7 @@ class StrategyRegistry:
         "EMA_CROSS_V1":   EMACrossStrategy,
         "SCALPER_PRO_V1": ScalpingStrategy,
         "GRID_V1":        GridStrategy,
+        "BOLLINGER_V1":   BollingerBandsStrategy,
     }
 
     @classmethod

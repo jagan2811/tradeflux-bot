@@ -28,6 +28,7 @@ from strategies.base_strategy import BaseStrategy
 from strategies.trend_strategy import EMACrossStrategy
 from strategies.scalping_strategy import ScalpingStrategy
 from strategies.grid_strategy import GridStrategy
+from strategies.bollinger_strategy import BollingerBandsStrategy
 
 from risk.risk_manager import RiskManager
 from risk.limits import RiskEngine
@@ -94,6 +95,11 @@ class TradingEngine:
             ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="ZECUSDC",  bot_id=14),
             ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="HYPEUSDT", bot_id=15),
             ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="XMRUSDT",  bot_id=16),
+            # Bollinger Bands mean-reversion (bots 17-19) -- given equal
+            # footing on the same three symbols this bot started with.
+            BollingerBandsStrategy(strategy_id="BOLLINGER_V1", symbol="BTCUSDT", bot_id=17),
+            BollingerBandsStrategy(strategy_id="BOLLINGER_V1", symbol="ETHUSDT", bot_id=18),
+            BollingerBandsStrategy(strategy_id="BOLLINGER_V1", symbol="SOLUSDT", bot_id=19),
         ]
         # Fast lookup: bot_id → strategy instance
         self._bot_map: Dict[int, BaseStrategy] = {
