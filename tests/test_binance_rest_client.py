@@ -11,7 +11,7 @@ bracket order as gone. These tests pin down the fix at its source.
 import httpx
 import pytest
 
-from core.exceptions import ExecutionError, OrderNotFoundError
+from core.exceptions import ExecutionError, OrderNotFoundError, ReduceOnlyRejectedError
 from execution.brokers.binance_rest import BinanceRestClient
 
 
@@ -94,6 +94,19 @@ async def test_genuine_order_not_found_raises_order_not_found_error(monkeypatch)
     client = _client_with_transport(handler)
     with pytest.raises(OrderNotFoundError):
         await client._request("GET", "/fapi/v1/order", {}, retryable=True, quiet=True)
+
+
+async def test_reduce_only_rejection_raises_reduce_only_rejected_error(monkeypatch):
+    """Binance's real -2022 must be distinguishable from every other
+    failure -- this is what OrderManager._reconcile_reduce_only_rejection
+    relies on to safely auto-close a stale position only when the broker
+    has positively confirmed there's nothing left to reduce."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"code": -2022, "msg": "ReduceOnly Order is rejected."})
+
+    client = _client_with_transport(handler)
+    with pytest.raises(ReduceOnlyRejectedError):
+        await client._request("POST", "/fapi/v1/order", {}, retryable=True)
 
 
 async def test_unrelated_4xx_raises_plain_execution_error_not_order_not_found(monkeypatch):

@@ -2,8 +2,9 @@ from datetime import date, datetime
 from typing import Dict, Optional, Tuple
 
 from core.config.settings import settings
-from core.exceptions import RiskViolationError, ExecutionError, OrderNotFoundError
+from core.exceptions import RiskViolationError, ExecutionError, OrderNotFoundError, ReduceOnlyRejectedError
 from core.logging import setup_logger, notify
+from core.alerting import send_alert
 from core.models.enums import OrderSide, OrderType, OrderStatus, PositionSide, PositionStatus, ExitReason
 from core.models.events import SignalEvent, ExecutionReportEvent
 
@@ -220,6 +221,15 @@ class OrderManager:
                 client_order_id=client_order_id, price=price, stop_price=stop_price,
                 reduce_only=reduce_only, **extra,
             )
+        except ReduceOnlyRejectedError as e:
+            # Binance has positively confirmed there is nothing of the
+            # expected side/size to reduce -- for an exit order sized to
+            # exactly match what we believe is open (every reduce-only
+            # order this OMS places is), that is strong evidence our local
+            # position record is stale, not a transient failure worth
+            # blindly retrying. See _reconcile_reduce_only_rejection.
+            await self._reconcile_reduce_only_rejection(client_order_id, symbol, e)
+            return
         except Exception as e:
             # Ambiguous outcome (timeout / network error / unexpected
             # exchange error): the order intent stays PENDING_NEW rather
@@ -275,6 +285,92 @@ class OrderManager:
                 average_price=float(ack.get("avgPrice", 0) or 0),
             )
             await self.on_execution_report(event)
+
+    async def _reconcile_reduce_only_rejection(self, client_order_id: str, symbol: str, error: Exception) -> None:
+        """
+        Handles a ReduceOnlyRejectedError from _place_and_track. Confirmed
+        live: without this, a stale position (its real fill/closure missed
+        by this process — a dropped WS event, a manual action on the
+        exchange, or a testnet account reset) retried the identical
+        rejected close order roughly every 75 seconds for 26+ minutes (20
+        attempts), because nothing distinguished "broker positively says
+        there's nothing to reduce" from an ordinary transient failure
+        worth retrying.
+
+        Still verifies the broker's real position directly before acting
+        — the rejection alone is suggestive but not proof (e.g. a
+        same-tick race right after a fill) — and only auto-closes the
+        local position when that check confirms it's genuinely flat.
+        Otherwise this is left exactly as before: PENDING_NEW for the
+        existing reconciliation/manual-review path.
+        """
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            order = await repo.get_order_by_client_id(client_order_id)
+
+        if order is None or order.position_id is None:
+            logger.error(
+                f"ReduceOnly rejection for {client_order_id} but no matching order/position on file "
+                f"-- leaving for manual review: {error}"
+            )
+            return
+
+        try:
+            broker_positions = await self.broker.get_positions()
+        except Exception as fetch_err:
+            logger.error(
+                f"ReduceOnly rejection for {client_order_id} (pos={order.position_id}) but could not "
+                f"confirm the broker's real position to decide how to react: {fetch_err}. "
+                f"Leaving PENDING_NEW for reconciliation."
+            )
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                await repo.update_order(client_order_id, review_reason=f"ReduceOnly rejected, broker position check failed: {error}")
+            return
+
+        real_qty = next(
+            (float(p.get("positionAmt", p.get("size", 0)) or 0) for p in broker_positions if p.get("symbol") == symbol),
+            0.0,
+        )
+        if abs(real_qty) > 1e-9:
+            # Genuinely unexpected -- the broker DOES report a position,
+            # just apparently not one this specific order could reduce
+            # (e.g. a same-tick race). Don't guess; this needs a human.
+            logger.error(
+                f"ReduceOnly rejection for {client_order_id} (pos={order.position_id}) but broker still "
+                f"reports a {symbol} position ({real_qty}) -- not auto-closing. Needs manual review: {error}"
+            )
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                await repo.update_order(
+                    client_order_id, status=OrderStatus.REJECTED,
+                    review_reason=f"ReduceOnly rejected; broker still reports a position ({real_qty}) -- needs manual review: {error}",
+                )
+            return
+
+        # Confirmed: the broker has no position at all for this symbol.
+        # Whatever our ledger thinks is open, isn't -- close it here
+        # instead of retrying the same doomed reduce-only order forever.
+        message = (
+            f"pos={order.position_id} {symbol} bot={order.bot_id}: ReduceOnly order rejected ({error}) "
+            f"and broker confirms 0 position. Auto-closing the stale local position (no real fill/PnL "
+            f"data available for however it actually closed)."
+        )
+        logger.critical(f"[AUTO-RECONCILE] {message}")
+        await send_alert("Stale Position Auto-Closed", message)
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            await repo.update_order(
+                client_order_id, status=OrderStatus.REJECTED,
+                review_reason=f"ReduceOnly rejected; broker confirms 0 position -- position auto-closed: {error}",
+            )
+            await repo.update_position(
+                order.position_id, status=PositionStatus.CLOSED, closed_at=datetime.utcnow(),
+                close_requested=False, close_limit_price=None,
+            )
+
+        self.position_store.remove(order.bot_id, symbol)
 
     async def _cancel_and_mark(self, symbol: str, client_order_id: str, context: str) -> None:
         """

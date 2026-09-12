@@ -23,6 +23,25 @@ class OrderNotFoundError(ExecutionError):
     """
     pass
 
+class ReduceOnlyRejectedError(ExecutionError):
+    """
+    Raised only when Binance has positively confirmed a reduce-only order
+    was rejected because there is nothing of the expected side/size to
+    reduce (error code -2022 "ReduceOnly Order is rejected"). For an exit
+    order sized to exactly match what we believe is open, this is strong
+    evidence our local position record is stale — the real position
+    already closed by some means outside our own tracking (a missed fill,
+    a manual action on the exchange, or a testnet account reset).
+    Confirmed live: without distinguishing this from a generic
+    ExecutionError, a stale position retried the identical rejected close
+    order roughly every 75 seconds for 26+ minutes (20 attempts) against a
+    position Binance had reported as flat the entire time. See
+    OrderManager._reconcile_reduce_only_rejection, which still confirms
+    the broker's real position before trusting this rather than closing
+    on the error code alone.
+    """
+    pass
+
 class DataQualityError(TradingBotException):
     """Raised when incoming market data is malformed, missing, or exhibits severe timestamp drift."""
     pass

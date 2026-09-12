@@ -9,7 +9,7 @@ from typing import Dict, Any, List, Optional
 import httpx
 from core.config.settings import settings
 from core.logging import setup_logger
-from core.exceptions import ExecutionError, ConfigurationError, OrderNotFoundError
+from core.exceptions import ExecutionError, ConfigurationError, OrderNotFoundError, ReduceOnlyRejectedError
 
 logger = setup_logger("BinanceREST")
 
@@ -58,6 +58,13 @@ _RATE_LIMIT_BACKOFF_SECONDS = 1.0
 # means "the request itself was rejected" or "couldn't get an answer",
 # which is not evidence the order is gone.
 _ORDER_NOT_FOUND_CODES = {-2013, -2011}
+
+# Binance's "nothing of the expected side/size to reduce" business code --
+# distinct from every other 4xx. Raised as its own exception (see
+# ReduceOnlyRejectedError) since, for a reduce-only order sized to exactly
+# match what we believe is open, it is a positive signal the position is
+# already flat on the exchange, not just a generic failure.
+_REDUCE_ONLY_REJECTED_CODES = {-2022}
 
 
 def _rate_limit_wait_seconds(response: httpx.Response, attempt: int) -> float:
@@ -198,10 +205,13 @@ class BinanceRestClient:
         Raises OrderNotFoundError (a subclass of ExecutionError) instead
         of plain ExecutionError specifically when Binance's response body
         carries one of _ORDER_NOT_FOUND_CODES — a positive confirmation
-        the order doesn't exist. Every other 4xx (bad params, unexpected
-        error, or a 429/418 that exhausted its own retry budget above)
-        raises plain ExecutionError, which callers must NOT treat as
-        evidence of nonexistence — see OrderNotFoundError's docstring.
+        the order doesn't exist. Similarly raises ReduceOnlyRejectedError
+        for _REDUCE_ONLY_REJECTED_CODES — a positive confirmation there is
+        nothing to reduce. Every other 4xx (bad params, unexpected error,
+        or a 429/418 that exhausted its own retry budget above) raises
+        plain ExecutionError, which callers must NOT treat as evidence of
+        nonexistence — see OrderNotFoundError's/ReduceOnlyRejectedError's
+        own docstrings.
         """
         if signed:
             self._assert_credentials()
@@ -244,8 +254,11 @@ class BinanceRestClient:
                 # 4xx are not transient — don't retry regardless of `retryable`
                 # (rate-limit codes never reach here; handled above).
                 if e.response.status_code < 500:
-                    if _error_code(e.response) in _ORDER_NOT_FOUND_CODES:
+                    code = _error_code(e.response)
+                    if code in _ORDER_NOT_FOUND_CODES:
                         raise OrderNotFoundError(f"API HTTP Error: {e.response.text}")
+                    if code in _REDUCE_ONLY_REJECTED_CODES:
+                        raise ReduceOnlyRejectedError(f"API HTTP Error: {e.response.text}")
                     raise ExecutionError(f"API HTTP Error: {e.response.text}")
                 last_error = e
             except httpx.RequestError as e:

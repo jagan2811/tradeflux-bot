@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import text
 
-from core.exceptions import ExecutionError
+from core.exceptions import ExecutionError, ReduceOnlyRejectedError
 from core.models.enums import OrderSide, OrderType, OrderStatus, ExitReason, PositionSide, PositionStatus
 from core.models.events import SignalEvent, ExecutionReportEvent
 from database.repository import TradingRepository
@@ -505,6 +505,90 @@ async def test_close_position_reprice_does_not_churn_when_cancel_fails(om, db_se
     # one per repeated poll.
     assert len(limit_115_orders) == 1
     assert limit_115_orders[0].status == OrderStatus.NEW
+
+
+async def test_reduce_only_rejection_auto_closes_a_position_the_broker_confirms_flat(om, db_session):
+    """
+    Regression: a stale position (its real close missed by this process --
+    a dropped WS fill event, a manual action on the exchange, or a testnet
+    account reset) used to retry the identical close order forever once
+    Binance started rejecting it with -2022 "ReduceOnly Order is
+    rejected" -- confirmed live, 20 attempts over 26+ minutes against a
+    position Binance reported as flat (0) the entire time. A ReduceOnly
+    rejection, confirmed against the broker's real (flat) position, must
+    auto-close the stale local position instead.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+
+    # Simulate Binance: no position at all for this symbol (already
+    # closed/reset outside our tracking), and every close attempt gets
+    # rejected as ReduceOnly since there's nothing to reduce.
+    async def _no_positions():
+        return []
+    broker.get_positions = _no_positions
+
+    async def _reject_reduce_only(*args, **kwargs):
+        raise ReduceOnlyRejectedError('API HTTP Error: {"code":-2022,"msg":"ReduceOnly Order is rejected."}')
+    broker.place_order = _reject_reduce_only
+
+    await om.close_position(snap.id, reason=ExitReason.MANUAL)
+    await _drain(broker)
+
+    # The position is gone from the live cache immediately -- not left
+    # stuck for a future poll to retry.
+    assert om.position_store.get(999, "BTCUSDT") is None
+
+    result = await db_session.execute(text("SELECT status, close_requested FROM positions WHERE id = :id"), {"id": snap.id})
+    row = result.mappings().fetchone()
+    assert row["status"] == "CLOSED"
+    assert row["close_requested"] is False
+
+
+async def test_reduce_only_rejection_does_not_close_when_broker_still_shows_a_position(om, db_session):
+    """The rejection alone is suggestive, not proof -- if the broker still
+    reports a real position for the symbol, this must NOT guess and close
+    it; it should leave the order rejected for manual review instead."""
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+
+    async def _still_has_position():
+        return [{"symbol": "BTCUSDT", "positionAmt": 1.0}]
+    broker.get_positions = _still_has_position
+
+    async def _reject_reduce_only(*args, **kwargs):
+        raise ReduceOnlyRejectedError('API HTTP Error: {"code":-2022,"msg":"ReduceOnly Order is rejected."}')
+    broker.place_order = _reject_reduce_only
+
+    await om.close_position(snap.id, reason=ExitReason.MANUAL)
+    await _drain(broker)
+
+    # Left open -- not auto-closed on an unconfirmed guess.
+    assert om.position_store.get(999, "BTCUSDT") is not None
+
+    result = await db_session.execute(text("SELECT status FROM positions WHERE id = :id"), {"id": snap.id})
+    row = result.mappings().fetchone()
+    assert row["status"] == "OPEN"
 
 
 async def test_flatten_retries_under_new_id_after_dead_prior_attempt(om, db_session):
