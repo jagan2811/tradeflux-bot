@@ -79,3 +79,69 @@ class TechnicalIndicators:
         upper = middle + num_std * std
         lower = middle - num_std * std
         return middle, upper, lower
+
+    @staticmethod
+    def calculate_macd(
+        series: pd.Series, fast_period: int = 12, slow_period: int = 26, signal_period: int = 9
+    ):
+        """
+        MACD (Moving Average Convergence/Divergence): the fast EMA minus
+        the slow EMA, plus a signal line (an EMA of the MACD line itself)
+        and the histogram (MACD minus signal). Returns (macd_line,
+        signal_line, histogram) as three pd.Series aligned to the input.
+        """
+        fast_ema = series.ewm(span=fast_period, adjust=False).mean()
+        slow_ema = series.ewm(span=slow_period, adjust=False).mean()
+        macd_line = fast_ema - slow_ema
+        signal_line = macd_line.ewm(span=signal_period, adjust=False).mean()
+        histogram = macd_line - signal_line
+        return macd_line, signal_line, histogram
+
+    @staticmethod
+    def calculate_adx(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14):
+        """
+        ADX (Average Directional Index) plus its directional components,
+        via Wilder's smoothing (the standard definition). Returns
+        (adx, plus_di, minus_di) as three pd.Series aligned to the input.
+        ADX itself measures trend *strength* regardless of direction;
+        +DI/-DI carry the direction.
+        """
+        up_move = high.diff()
+        down_move = -low.diff()
+
+        plus_dm = pd.Series(
+            np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=high.index
+        )
+        minus_dm = pd.Series(
+            np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=high.index
+        )
+
+        prev_close = close.shift()
+        tr = pd.concat(
+            [high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1
+        ).max(axis=1)
+        atr = tr.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+
+        plus_di = 100 * plus_dm.ewm(alpha=1 / period, adjust=False, min_periods=period).mean() / atr.replace(0, np.nan)
+        minus_di = 100 * minus_dm.ewm(alpha=1 / period, adjust=False, min_periods=period).mean() / atr.replace(0, np.nan)
+
+        dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+        adx = dx.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+
+        return adx.fillna(0.0), plus_di.fillna(0.0), minus_di.fillna(0.0)
+
+    @staticmethod
+    def calculate_vwap(high: pd.Series, low: pd.Series, close: pd.Series, volume: pd.Series) -> pd.Series:
+        """
+        Volume-Weighted Average Price, cumulative over the entire input
+        series. VWAP is a session-anchored indicator (it resets at a
+        boundary, typically the start of the trading day) rather than a
+        rolling one -- callers that want a real session VWAP must feed in
+        only the current session's candles and re-seed on rollover (see
+        VWAPReversionStrategy, which maintains its own running sums for
+        exactly that reason rather than calling this on unbounded history).
+        """
+        typical_price = (high + low + close) / 3
+        cum_pv = (typical_price * volume).cumsum()
+        cum_vol = volume.cumsum().replace(0, np.nan)
+        return (cum_pv / cum_vol).ffill().fillna(typical_price)

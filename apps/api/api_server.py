@@ -77,10 +77,19 @@ async def _load_bot_metadata(session: AsyncSession) -> list[dict]:
 # STRATEGY_CLASSES map -- kept here too since the API validates a create
 # request without importing the worker's runtime dependencies.
 _STRATEGY_PARAM_FIELDS = {
-    "EMA_CROSS_V1":   {"fast_period", "slow_period"},
-    "GRID_V1":        set(),  # grid_lower/upper/grids already live in bot_configs
-    "SCALPER_PRO_V1": {"rsi_period", "atr_period", "rsi_oversold", "rsi_overbought"},
-    "BOLLINGER_V1":   {"period", "num_std"},
+    "EMA_CROSS_V1":       {"fast_period", "slow_period"},
+    "GRID_V1":            set(),  # grid_lower/upper/grids already live in bot_configs
+    "SCALPER_PRO_V1":     {"rsi_period", "atr_period", "rsi_oversold", "rsi_overbought"},
+    "BOLLINGER_V1":       {"period", "num_std"},
+    "MACD_CROSS_V1":      {"fast_period", "slow_period", "signal_period"},
+    "VWAP_REVERSION_V1":  {"deviation_pct"},
+    "ADX_TREND_V1":       {"adx_period", "adx_threshold"},
+    "VOLUME_BREAKOUT_V1": {"lookback_period", "volume_sma_period", "volume_multiplier"},
+    "ATR_BREAKOUT_V1":    {"channel_period", "atr_period", "atr_multiplier"},
+    "CONFLUENCE_V1":      {
+        "ema_period", "rsi_period", "adx_period", "adx_threshold",
+        "macd_fast", "macd_slow", "macd_signal", "rsi_overbought", "rsi_oversold",
+    },
 }
 
 # --- PYDANTIC MODELS ---
@@ -455,10 +464,16 @@ async def get_active_bots(session: AsyncSession = Depends(get_db_session)):
 # badge color cycles through a fixed palette so no two consecutive
 # creations look identical.
 _STRATEGY_NAME_PREFIX = {
-    "EMA_CROSS_V1":   "EMA Trend",
-    "GRID_V1":        "Grid Trader",
-    "SCALPER_PRO_V1": "Scalper",
-    "BOLLINGER_V1":   "Bollinger",
+    "EMA_CROSS_V1":       "EMA Trend",
+    "GRID_V1":            "Grid Trader",
+    "SCALPER_PRO_V1":     "Scalper",
+    "BOLLINGER_V1":       "Bollinger",
+    "MACD_CROSS_V1":      "MACD Cross",
+    "VWAP_REVERSION_V1":  "VWAP Reversion",
+    "ADX_TREND_V1":       "ADX Trend",
+    "VOLUME_BREAKOUT_V1": "Volume Breakout",
+    "ATR_BREAKOUT_V1":    "ATR Breakout",
+    "CONFLUENCE_V1":      "Confluence",
 }
 _BADGE_PALETTE = [
     "bg-fuchsia-500", "bg-lime-600", "bg-rose-500", "bg-violet-600",
@@ -486,12 +501,13 @@ async def create_bot(
         raise HTTPException(status_code=400, detail=f"'{symbol}' isn't a recognized Binance Futures symbol.")
 
     # GRID_V1 uses grid_lower/upper as its actual trading range -- honor
-    # a user-supplied value there. SCALPER_PRO_V1/BOLLINGER_V1 only use it
-    # as a wide "halt if price breaks out of this zone" safety rail (not
-    # exposed on the Create Bot form), so always auto-size theirs from the
-    # live price. EMA_CROSS_V1 never reads either field.
+    # a user-supplied value there. SCALPER_PRO_V1/BOLLINGER_V1/
+    # VWAP_REVERSION_V1 only use it as a wide "halt if price breaks out of
+    # this zone" safety rail (not exposed on the Create Bot form), so
+    # always auto-size theirs from the live price. Every other strategy
+    # never reads either field.
     grid_lower, grid_upper = payload.grid_lower, payload.grid_upper
-    if strategy_id in ("GRID_V1", "SCALPER_PRO_V1", "BOLLINGER_V1") and (grid_lower is None or grid_upper is None):
+    if strategy_id in ("GRID_V1", "SCALPER_PRO_V1", "BOLLINGER_V1", "VWAP_REVERSION_V1") and (grid_lower is None or grid_upper is None):
         band = 0.20 if strategy_id == "GRID_V1" else 0.30
         grid_lower, grid_upper = live_price * (1 - band), live_price * (1 + band)
 
@@ -562,10 +578,16 @@ async def delete_bot(
 # shown under its name on the Strategies tab. Not marketing copy: matches
 # the docstring of the corresponding class in strategies/.
 _STRATEGY_DESCRIPTIONS = {
-    "EMA_CROSS_V1":   "Trend Following (EMA Crossover)",
-    "GRID_V1":        "Grid-Bounded Mean Reversion",
-    "SCALPER_PRO_V1": "Micro Scalping (RSI + ATR)",
-    "BOLLINGER_V1":   "Band Mean Reversion (Bollinger)",
+    "EMA_CROSS_V1":       "Trend Following (EMA Crossover)",
+    "GRID_V1":            "Grid-Bounded Mean Reversion",
+    "SCALPER_PRO_V1":     "Micro Scalping (RSI + ATR)",
+    "BOLLINGER_V1":       "Band Mean Reversion (Bollinger)",
+    "MACD_CROSS_V1":      "Trend Following (MACD Crossover)",
+    "VWAP_REVERSION_V1":  "Intraday Mean Reversion (VWAP)",
+    "ADX_TREND_V1":       "Trend Strength Filter (ADX + DI Cross)",
+    "VOLUME_BREAKOUT_V1": "Volume-Confirmed Breakout",
+    "ATR_BREAKOUT_V1":    "Volatility Breakout (Donchian + ATR)",
+    "CONFLUENCE_V1":      "Multi-Indicator Confluence (EMA + MACD + ADX + RSI)",
 }
 
 @app.get("/api/strategies/summary")

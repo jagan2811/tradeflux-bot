@@ -1049,6 +1049,21 @@
             fast_period: 9, slow_period: 21,
             rsi_period: 14, atr_period: 14, rsi_oversold: 40, rsi_overbought: 60,
             period: 20, num_std: 2.0,
+            // MACD_CROSS_V1 (and reused by CONFLUENCE_V1's own MACD gate)
+            macd_fast_period: 12, macd_slow_period: 26, macd_signal_period: 9,
+            // VWAP_REVERSION_V1
+            deviation_pct: 0.5,
+            // ADX_TREND_V1 (adx_period reused by CONFLUENCE_V1)
+            adx_period: 14, adx_threshold: 25,
+            // VOLUME_BREAKOUT_V1
+            lookback_period: 20, volume_sma_period: 20, volume_multiplier: 1.5,
+            // ATR_BREAKOUT_V1 (reuses atr_period above)
+            channel_period: 20, atr_multiplier: 2.0,
+            // CONFLUENCE_V1 (reuses rsi_period/adx_period/macd_* above; its
+            // own ADX/RSI thresholds are kept separate since its ideal
+            // defaults differ from ADX_TREND_V1's/SCALPER_PRO_V1's)
+            ema_period: 50, confluence_adx_threshold: 20,
+            confluence_rsi_overbought: 70, confluence_rsi_oversold: 30,
         };
 
         const CreateBotDrawer = ({ open, onClose, onCreated, showToast }) => {
@@ -1072,6 +1087,29 @@
                         rsi_oversold: parseFloat(form.rsi_oversold), rsi_overbought: parseFloat(form.rsi_overbought),
                     };
                     case 'BOLLINGER_V1':   return { period: parseInt(form.period, 10), num_std: parseFloat(form.num_std) };
+                    case 'MACD_CROSS_V1':  return {
+                        fast_period: parseInt(form.macd_fast_period, 10), slow_period: parseInt(form.macd_slow_period, 10),
+                        signal_period: parseInt(form.macd_signal_period, 10),
+                    };
+                    case 'VWAP_REVERSION_V1': return { deviation_pct: parseFloat(form.deviation_pct) };
+                    case 'ADX_TREND_V1': return {
+                        adx_period: parseInt(form.adx_period, 10), adx_threshold: parseFloat(form.adx_threshold),
+                    };
+                    case 'VOLUME_BREAKOUT_V1': return {
+                        lookback_period: parseInt(form.lookback_period, 10), volume_sma_period: parseInt(form.volume_sma_period, 10),
+                        volume_multiplier: parseFloat(form.volume_multiplier),
+                    };
+                    case 'ATR_BREAKOUT_V1': return {
+                        channel_period: parseInt(form.channel_period, 10), atr_period: parseInt(form.atr_period, 10),
+                        atr_multiplier: parseFloat(form.atr_multiplier),
+                    };
+                    case 'CONFLUENCE_V1': return {
+                        ema_period: parseInt(form.ema_period, 10), rsi_period: parseInt(form.rsi_period, 10),
+                        adx_period: parseInt(form.adx_period, 10), adx_threshold: parseFloat(form.confluence_adx_threshold),
+                        macd_fast: parseInt(form.macd_fast_period, 10), macd_slow: parseInt(form.macd_slow_period, 10),
+                        macd_signal: parseInt(form.macd_signal_period, 10),
+                        rsi_overbought: parseFloat(form.confluence_rsi_overbought), rsi_oversold: parseFloat(form.confluence_rsi_oversold),
+                    };
                     default:               return {};
                 }
             };
@@ -1165,10 +1203,16 @@
                                     onChange={v => setField('strategy', v)}
                                     className="w-full justify-between"
                                     options={[
-                                        { value: 'EMA_CROSS_V1',   label: 'EMA Trend (Crossover)' },
-                                        { value: 'GRID_V1',        label: 'Grid Trader (Mean Reversion)' },
-                                        { value: 'SCALPER_PRO_V1', label: 'Scalper Pro (RSI + ATR)' },
-                                        { value: 'BOLLINGER_V1',   label: 'Bollinger Bands (Mean Reversion)' },
+                                        { value: 'EMA_CROSS_V1',       label: 'EMA Trend (Crossover)' },
+                                        { value: 'GRID_V1',            label: 'Grid Trader (Mean Reversion)' },
+                                        { value: 'SCALPER_PRO_V1',     label: 'Scalper Pro (RSI + ATR)' },
+                                        { value: 'BOLLINGER_V1',       label: 'Bollinger Bands (Mean Reversion)' },
+                                        { value: 'MACD_CROSS_V1',      label: 'MACD Crossover (Trend Following)' },
+                                        { value: 'VWAP_REVERSION_V1',  label: 'VWAP Reversion (Intraday)' },
+                                        { value: 'ADX_TREND_V1',       label: 'ADX Trend Strength (+DI/-DI)' },
+                                        { value: 'VOLUME_BREAKOUT_V1', label: 'Volume Breakout' },
+                                        { value: 'ATR_BREAKOUT_V1',    label: 'ATR Breakout (Donchian)' },
+                                        { value: 'CONFLUENCE_V1',      label: 'Multi-Indicator Confluence' },
                                     ]}
                                 />
                             </div>
@@ -1274,6 +1318,139 @@
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Std Dev Multiplier</label>
                                         <input type="number" step="0.1" value={form.num_std}
                                             onChange={e => setField('num_std', e.target.value)} className={inputCls} />
+                                    </div>
+                                </div>
+                            )}
+
+                            {form.strategy === 'MACD_CROSS_V1' && (
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">MACD Fast Period</label>
+                                        <input type="number" value={form.macd_fast_period}
+                                            onChange={e => setField('macd_fast_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">MACD Slow Period</label>
+                                        <input type="number" value={form.macd_slow_period}
+                                            onChange={e => setField('macd_slow_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Signal Period</label>
+                                        <input type="number" value={form.macd_signal_period}
+                                            onChange={e => setField('macd_signal_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                </div>
+                            )}
+
+                            {form.strategy === 'VWAP_REVERSION_V1' && (
+                                <div>
+                                    <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Deviation From VWAP (%)</label>
+                                    <input type="number" step="0.1" value={form.deviation_pct}
+                                        onChange={e => setField('deviation_pct', e.target.value)} className={inputCls} />
+                                </div>
+                            )}
+
+                            {form.strategy === 'ADX_TREND_V1' && (
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">ADX Period</label>
+                                        <input type="number" value={form.adx_period}
+                                            onChange={e => setField('adx_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">ADX Threshold</label>
+                                        <input type="number" value={form.adx_threshold}
+                                            onChange={e => setField('adx_threshold', e.target.value)} className={inputCls} />
+                                    </div>
+                                </div>
+                            )}
+
+                            {form.strategy === 'VOLUME_BREAKOUT_V1' && (
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Lookback Period</label>
+                                        <input type="number" value={form.lookback_period}
+                                            onChange={e => setField('lookback_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Volume SMA Period</label>
+                                        <input type="number" value={form.volume_sma_period}
+                                            onChange={e => setField('volume_sma_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Volume Multiplier</label>
+                                        <input type="number" step="0.1" value={form.volume_multiplier}
+                                            onChange={e => setField('volume_multiplier', e.target.value)} className={inputCls} />
+                                    </div>
+                                </div>
+                            )}
+
+                            {form.strategy === 'ATR_BREAKOUT_V1' && (
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Channel Period</label>
+                                        <input type="number" value={form.channel_period}
+                                            onChange={e => setField('channel_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">ATR Period</label>
+                                        <input type="number" value={form.atr_period}
+                                            onChange={e => setField('atr_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">ATR Multiplier</label>
+                                        <input type="number" step="0.1" value={form.atr_multiplier}
+                                            onChange={e => setField('atr_multiplier', e.target.value)} className={inputCls} />
+                                    </div>
+                                </div>
+                            )}
+
+                            {form.strategy === 'CONFLUENCE_V1' && (
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Trend EMA Period</label>
+                                        <input type="number" value={form.ema_period}
+                                            onChange={e => setField('ema_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Period</label>
+                                        <input type="number" value={form.rsi_period}
+                                            onChange={e => setField('rsi_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">ADX Period</label>
+                                        <input type="number" value={form.adx_period}
+                                            onChange={e => setField('adx_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">ADX Threshold</label>
+                                        <input type="number" value={form.confluence_adx_threshold}
+                                            onChange={e => setField('confluence_adx_threshold', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">MACD Fast Period</label>
+                                        <input type="number" value={form.macd_fast_period}
+                                            onChange={e => setField('macd_fast_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">MACD Slow Period</label>
+                                        <input type="number" value={form.macd_slow_period}
+                                            onChange={e => setField('macd_slow_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">MACD Signal Period</label>
+                                        <input type="number" value={form.macd_signal_period}
+                                            onChange={e => setField('macd_signal_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Overbought Veto</label>
+                                        <input type="number" value={form.confluence_rsi_overbought}
+                                            onChange={e => setField('confluence_rsi_overbought', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Oversold Veto</label>
+                                        <input type="number" value={form.confluence_rsi_oversold}
+                                            onChange={e => setField('confluence_rsi_oversold', e.target.value)} className={inputCls} />
                                     </div>
                                 </div>
                             )}

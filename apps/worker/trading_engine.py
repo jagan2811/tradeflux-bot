@@ -30,6 +30,12 @@ from strategies.trend_strategy import EMACrossStrategy
 from strategies.scalping_strategy import ScalpingStrategy
 from strategies.grid_strategy import GridStrategy
 from strategies.bollinger_strategy import BollingerBandsStrategy
+from strategies.macd_strategy import MACDCrossStrategy
+from strategies.vwap_strategy import VWAPReversionStrategy
+from strategies.adx_strategy import ADXTrendStrategy
+from strategies.volume_breakout_strategy import VolumeBreakoutStrategy
+from strategies.atr_breakout_strategy import ATRBreakoutStrategy
+from strategies.confluence_strategy import TrendConfluenceStrategy
 
 from risk.risk_manager import RiskManager
 from risk.limits import RiskEngine
@@ -59,10 +65,16 @@ _LIVE_PRICE_DB_WRITE_INTERVAL_SECONDS = 2.0
 # instance -- mirrors apps/api/api_server.py's _STRATEGY_PARAM_FIELDS,
 # which validates a Create Bot request against the same set of classes.
 STRATEGY_CLASSES = {
-    "EMA_CROSS_V1":   EMACrossStrategy,
-    "GRID_V1":        GridStrategy,
-    "SCALPER_PRO_V1": ScalpingStrategy,
-    "BOLLINGER_V1":   BollingerBandsStrategy,
+    "EMA_CROSS_V1":        EMACrossStrategy,
+    "GRID_V1":             GridStrategy,
+    "SCALPER_PRO_V1":      ScalpingStrategy,
+    "BOLLINGER_V1":        BollingerBandsStrategy,
+    "MACD_CROSS_V1":       MACDCrossStrategy,
+    "VWAP_REVERSION_V1":   VWAPReversionStrategy,
+    "ADX_TREND_V1":        ADXTrendStrategy,
+    "VOLUME_BREAKOUT_V1":  VolumeBreakoutStrategy,
+    "ATR_BREAKOUT_V1":     ATRBreakoutStrategy,
+    "CONFLUENCE_V1":       TrendConfluenceStrategy,
 }
 
 

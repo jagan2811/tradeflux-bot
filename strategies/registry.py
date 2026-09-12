@@ -4,6 +4,12 @@ from strategies.trend_strategy import EMACrossStrategy
 from strategies.scalping_strategy import ScalpingStrategy
 from strategies.grid_strategy import GridStrategy
 from strategies.bollinger_strategy import BollingerBandsStrategy
+from strategies.macd_strategy import MACDCrossStrategy
+from strategies.vwap_strategy import VWAPReversionStrategy
+from strategies.adx_strategy import ADXTrendStrategy
+from strategies.volume_breakout_strategy import VolumeBreakoutStrategy
+from strategies.atr_breakout_strategy import ATRBreakoutStrategy
+from strategies.confluence_strategy import TrendConfluenceStrategy
 from core.exceptions import ConfigurationError
 
 
@@ -11,10 +17,16 @@ class StrategyRegistry:
     """Registry pattern to dynamically load and instantiate strategies by name."""
 
     _strategies: Dict[str, Type[BaseStrategy]] = {
-        "EMA_CROSS_V1":   EMACrossStrategy,
-        "SCALPER_PRO_V1": ScalpingStrategy,
-        "GRID_V1":        GridStrategy,
-        "BOLLINGER_V1":   BollingerBandsStrategy,
+        "EMA_CROSS_V1":        EMACrossStrategy,
+        "SCALPER_PRO_V1":      ScalpingStrategy,
+        "GRID_V1":             GridStrategy,
+        "BOLLINGER_V1":        BollingerBandsStrategy,
+        "MACD_CROSS_V1":       MACDCrossStrategy,
+        "VWAP_REVERSION_V1":   VWAPReversionStrategy,
+        "ADX_TREND_V1":        ADXTrendStrategy,
+        "VOLUME_BREAKOUT_V1":  VolumeBreakoutStrategy,
+        "ATR_BREAKOUT_V1":     ATRBreakoutStrategy,
+        "CONFLUENCE_V1":       TrendConfluenceStrategy,
     }
 
     @classmethod
