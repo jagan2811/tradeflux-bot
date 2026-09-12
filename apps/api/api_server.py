@@ -1190,6 +1190,7 @@ async def get_active_positions(
         result = await session.execute(text("""
             SELECT p.id, p.bot_id, p.strategy_id, p.symbol, p.side, p.size, p.avg_entry_price,
                    p.take_profit_price, p.stop_loss_price, p.opened_at,
+                   p.close_requested, p.close_limit_price,
                    COALESCE(bc.leverage, 5.0) AS leverage
             FROM positions p
             LEFT JOIN bot_configs bc ON bc.bot_id = p.bot_id
@@ -1231,6 +1232,14 @@ async def get_active_positions(
                 "opened_at_iso":   row["opened_at"].isoformat() + "Z" if row["opened_at"] else None,
                 "leverage":        live_leverage_by_symbol.get(row["symbol"], float(row["leverage"])),
                 "status":          "OPEN",
+                # True from the moment "Market Close"/"Limit Close" is
+                # clicked until the position actually closes -- see
+                # _poll_manual_close_requests's own docstring in
+                # apps/worker/trading_engine.py. A market close usually
+                # clears this within seconds; a limit close can leave it
+                # true for as long as the resting order takes to fill.
+                "close_requested": bool(row["close_requested"]),
+                "close_limit_price": float(row["close_limit_price"]) if row["close_limit_price"] is not None else None,
             })
 
         # Entry orders submitted but not yet confirmed filled -- a real,
@@ -1286,6 +1295,10 @@ async def get_active_positions(
                 "leverage":        live_leverage_by_symbol.get(row["symbol"], float(row["leverage"])),
                 "status":          "PENDING",
                 "order_status":    row["status"],
+                # An entry order still awaiting fill confirmation isn't a
+                # position yet, so "closing" doesn't apply -- always False.
+                "close_requested": False,
+                "close_limit_price": None,
             })
         return positions
     except Exception as e:
