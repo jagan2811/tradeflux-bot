@@ -37,7 +37,14 @@ class Settings(BaseSettings):
     # above the 80% confidence threshold, and every single one was blocked
     # here since exactly 6 positions were already open each time). Raised
     # again to 15 to let even more of the 19 bots hold a position at once.
-    MAX_CONCURRENT_POSITIONS: int = 15
+    # Raised again to 40 for the top-20 -> top-50 roster expansion (19 -> 55
+    # bots), keeping roughly the same per-bot slot ratio as before rather
+    # than leaving 36 new bots to starve for the same 15 slots.
+    # MAX_AGGREGATE_NOTIONAL_PCT stays the binding exposure cap either way
+    # (0.05 * 40 = 2.0 >> 0.50), so this doesn't loosen total risk exposure —
+    # it just lets more small positions share it instead of a few bots
+    # hoarding all the slots.
+    MAX_CONCURRENT_POSITIONS: int = 40
     MAX_AGGREGATE_NOTIONAL_PCT: float = 0.50
     MAX_DAILY_DRAWDOWN_PCT: float = 0.05
 

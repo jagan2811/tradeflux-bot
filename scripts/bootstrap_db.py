@@ -25,7 +25,7 @@ from core.logging import setup_logger
 logger = setup_logger("Bootstrap")
 
 # Must match apps/api/api_server.py's BOT_METADATA ids.
-_KNOWN_BOT_IDS = list(range(1, 20))
+_KNOWN_BOT_IDS = list(range(1, 56))
 
 
 def run_migrations() -> None:

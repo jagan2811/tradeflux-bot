@@ -100,6 +100,44 @@ class TradingEngine:
             BollingerBandsStrategy(strategy_id="BOLLINGER_V1", symbol="BTCUSDT", bot_id=17),
             BollingerBandsStrategy(strategy_id="BOLLINGER_V1", symbol="ETHUSDT", bot_id=18),
             BollingerBandsStrategy(strategy_id="BOLLINGER_V1", symbol="SOLUSDT", bot_id=19),
+            # Top-50-by-market-cap expansion (bots 20-55). Must mirror
+            # BOT_METADATA in api_server.py exactly (id, symbol, strategy).
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="UNIUSDC",      bot_id=20),
+            GridStrategy(strategy_id="GRID_V1",            symbol="AVAXUSDC",     bot_id=21),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="HBARUSDC",     bot_id=22),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="NEARUSDC",     bot_id=23),
+            GridStrategy(strategy_id="GRID_V1",            symbol="1000SHIBUSDC", bot_id=24),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="SUIUSDC",      bot_id=25),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="TAOUSDT",      bot_id=26),
+            GridStrategy(strategy_id="GRID_V1",            symbol="AAVEUSDC",     bot_id=27),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="ASTERUSDT",    bot_id=28),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="DOTUSDT",      bot_id=29),
+            GridStrategy(strategy_id="GRID_V1",            symbol="ONDOUSDT",     bot_id=30),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="MORPHOUSDT",   bot_id=31),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="ICPUSDT",      bot_id=32),
+            GridStrategy(strategy_id="GRID_V1",            symbol="WLDUSDC",      bot_id=33),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="ENAUSDC",      bot_id=34),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="1000PEPEUSDC", bot_id=35),
+            GridStrategy(strategy_id="GRID_V1",            symbol="SKYUSDT",      bot_id=36),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="ETCUSDT",      bot_id=37),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="POLUSDT",      bot_id=38),
+            GridStrategy(strategy_id="GRID_V1",            symbol="KASUSDT",      bot_id=39),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="ARBUSDC",      bot_id=40),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="QNTUSDT",      bot_id=41),
+            GridStrategy(strategy_id="GRID_V1",            symbol="ATOMUSDT",     bot_id=42),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="ALGOUSDT",     bot_id=43),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="JUPUSDT",      bot_id=44),
+            GridStrategy(strategy_id="GRID_V1",            symbol="DASHUSDT",     bot_id=45),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="RENDERUSDT",   bot_id=46),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="CAKEUSDT",     bot_id=47),
+            GridStrategy(strategy_id="GRID_V1",            symbol="FILUSDC",      bot_id=48),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="VETUSDT",      bot_id=49),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="INJUSDT",      bot_id=50),
+            GridStrategy(strategy_id="GRID_V1",            symbol="APTUSDT",      bot_id=51),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="CRVUSDC",      bot_id=52),
+            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="STXUSDT",      bot_id=53),
+            GridStrategy(strategy_id="GRID_V1",            symbol="PYTHUSDT",     bot_id=54),
+            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="FETUSDT",      bot_id=55),
         ]
         # Fast lookup: bot_id → strategy instance
         self._bot_map: Dict[int, BaseStrategy] = {
@@ -611,7 +649,7 @@ class TradingEngine:
 
 async def main():
     enable_dashboard_notifications()
-    # What the active strategies trade (top-20-by-market-cap expansion —
+    # What the active strategies trade (top-50-by-market-cap expansion —
     # USDC-margined pairs where Binance lists one, else USDT); the rest are
     # watchlist-only symbols subscribed purely so the dashboard's ticker
     # bar can show real prices for coins beyond what the bots trade — no
@@ -622,8 +660,15 @@ async def main():
         "BNBUSDC", "LINKUSDC", "ADAUSDC", "LTCUSDC",
         "XRPUSDC", "XLMUSDT", "BCHUSDC", "TRXUSDT",
         "DOGEUSDC", "ZECUSDC", "HYPEUSDT", "XMRUSDT",
+        "UNIUSDC", "AVAXUSDC", "HBARUSDC", "NEARUSDC", "1000SHIBUSDC",
+        "SUIUSDC", "TAOUSDT", "AAVEUSDC", "ASTERUSDT", "DOTUSDT",
+        "ONDOUSDT", "MORPHOUSDT", "ICPUSDT", "WLDUSDC", "ENAUSDC",
+        "1000PEPEUSDC", "SKYUSDT", "ETCUSDT", "POLUSDT", "KASUSDT",
+        "ARBUSDC", "QNTUSDT", "ATOMUSDT", "ALGOUSDT", "JUPUSDT",
+        "DASHUSDT", "RENDERUSDT", "CAKEUSDT", "FILUSDC", "VETUSDT",
+        "INJUSDT", "APTUSDT", "CRVUSDC", "STXUSDT", "PYTHUSDT", "FETUSDT",
     ]
-    watchlist_only_symbols = ["BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT"]
+    watchlist_only_symbols = ["BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "LINKUSDT"]
     engine = TradingEngine(symbols=trading_symbols + watchlist_only_symbols)
     try:
         await engine.start()
