@@ -3889,6 +3889,18 @@
             const target = Math.round(_GOAL_BOARD_START_CAPITAL * Math.pow(1 + _GOAL_BOARD_DAILY_RATE, day - 1));
             return { day, target };
         });
+        // Red (day 1) -> green (day 150) -- interpolated in HSL (not RGB)
+        // so the sweep passes through orange/yellow rather than a muddy
+        // brown, and lands exactly on Tailwind's red-500/emerald-500 at
+        // the two ends. `alpha` lets callers get either the solid color
+        // (text/checkbox) or a translucent tint (row background) from
+        // the same day-to-color mapping.
+        const _goalDayColor = (day, alpha = 1) => {
+            const t = (day - 1) / (_GOAL_BOARD_DAYS - 1);
+            const h = 0 + (160 - 0) * t;      // red-500 hue 0 -> emerald-500 hue 160
+            const l = 60 + (39 - 60) * t;     // red-500 60% -> emerald-500 39%
+            return `hsla(${h.toFixed(1)}, 84%, ${l.toFixed(1)}%, ${alpha})`;
+        };
 
         const TabGoalBoard = ({ showToast }) => {
             const [achievedDays, setAchievedDays] = useState(new Set());
@@ -3995,17 +4007,23 @@
                                     <tbody>
                                         {_GOAL_BOARD_ROWS.map(({ day, target }) => {
                                             const achieved = achievedDays.has(day);
+                                            const color = _goalDayColor(day);
                                             return (
                                                 <tr key={day}
                                                     onClick={() => toggleDay(day)}
-                                                    className={`cursor-pointer transition-colors border-b border-slate-100 dark:border-zinc-800/60 ${achieved ? 'bg-emerald-50 dark:bg-emerald-500/10' : 'hover:bg-slate-50 dark:hover:bg-zinc-900/50'} ${pendingDay === day ? 'opacity-50' : ''}`}
+                                                    className={`cursor-pointer transition-colors border-b border-slate-100 dark:border-zinc-800/60 ${!achieved ? 'hover:bg-slate-50 dark:hover:bg-zinc-900/50' : ''} ${pendingDay === day ? 'opacity-50' : ''}`}
+                                                    style={achieved ? { backgroundColor: _goalDayColor(day, 0.16) } : undefined}
                                                 >
                                                     <td className="py-2 px-4 text-center font-bold text-slate-700 dark:text-zinc-300 number">{day}</td>
-                                                    <td className={`py-2 px-4 text-right font-bold number ${achieved ? 'text-emerald-600 dark:text-emerald-400 line-through decoration-2' : 'text-slate-900 dark:text-white'}`}>
+                                                    <td className={`py-2 px-4 text-right font-bold number ${achieved ? 'line-through decoration-2' : 'text-slate-900 dark:text-white'}`}
+                                                        style={achieved ? { color } : undefined}
+                                                    >
                                                         ${target.toLocaleString('en-US')}
                                                     </td>
                                                     <td className="py-2 px-4 text-center">
-                                                        <span className={`inline-flex w-5 h-5 rounded-md border items-center justify-center ${achieved ? 'bg-emerald-500 border-emerald-500' : 'border-slate-300 dark:border-zinc-600'}`}>
+                                                        <span className={`inline-flex w-5 h-5 rounded-md border items-center justify-center transition-colors ${!achieved ? 'border-slate-300 dark:border-zinc-600' : ''}`}
+                                                            style={achieved ? { backgroundColor: color, borderColor: color } : undefined}
+                                                        >
                                                             {achieved && <svg className="w-3.5 h-3.5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth="3"><path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" /></svg>}
                                                         </span>
                                                     </td>
