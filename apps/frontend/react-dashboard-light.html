@@ -116,15 +116,20 @@
         // so every pixel of it — closed and open — follows the app's theme.
         const ThemedSelect = ({ value, onChange, options, className = '', menuClassName = '' }) => {
             const [isOpen, setIsOpen] = useState(false);
-            const [dropUp, setDropUp] = useState(false);
+            const [menuPos, setMenuPos] = useState(null); // {left, minWidth, top?, bottom?}
             const containerRef = useRef(null);
+            const menuRef = useRef(null);
             const selected = options.find(o => o.value === value) || options[0];
 
             useEffect(() => {
                 const handleClickOutside = (e) => {
-                    if (containerRef.current && !containerRef.current.contains(e.target)) {
-                        setIsOpen(false);
-                    }
+                    const inTrigger = containerRef.current && containerRef.current.contains(e.target);
+                    // The menu itself is portaled to document.body (see below), so it's
+                    // no longer a DOM descendant of containerRef -- without also
+                    // checking menuRef here, every option click would be seen as an
+                    // "outside" click and close the menu before onChange ever fires.
+                    const inMenu = menuRef.current && menuRef.current.contains(e.target);
+                    if (!inTrigger && !inMenu) setIsOpen(false);
                 };
                 document.addEventListener('mousedown', handleClickOutside);
                 return () => document.removeEventListener('mousedown', handleClickOutside);
@@ -132,14 +137,33 @@
 
             const toggleOpen = () => {
                 if (!isOpen && containerRef.current) {
-                    // Flip the menu upward when there isn't enough room below in
-                    // the viewport (e.g. a "per page" selector in a table's
-                    // bottom pagination row) -- otherwise it opens off-screen /
-                    // under the OS taskbar with no way to reach the options.
+                    // Positioned via a portal to document.body with `fixed` viewport
+                    // coordinates computed here, not `absolute` inside the trigger's
+                    // own DOM position -- a plain `absolute` menu is clipped by any
+                    // scrollable ancestor (e.g. the Bot Settings drawer's own
+                    // overflow-y-auto content area) once it would render outside
+                    // that ancestor's bounds, no z-index can escape that. Confirmed
+                    // live: a 13-option menu (Max Hold Time) opened near the bottom
+                    // of that drawer rendered mostly invisible and unclickable.
                     const rect = containerRef.current.getBoundingClientRect();
-                    const estimatedMenuHeight = options.length * 36 + 16;
-                    const spaceBelow = window.innerHeight - rect.bottom;
-                    setDropUp(spaceBelow < estimatedMenuHeight && rect.top > estimatedMenuHeight);
+                    const desiredHeight = Math.min(options.length * 36, 240) + 16;
+                    const spaceBelow = window.innerHeight - rect.bottom - 8;
+                    const spaceAbove = rect.top - 8;
+                    // Open toward whichever side actually has more room, then cap
+                    // the menu's own height to what that side can offer -- on a
+                    // short viewport neither side may fit the full desired height,
+                    // and picking "down" unconditionally (the old behavior) could
+                    // still render part of the menu past the bottom of the screen
+                    // with no way to reach it, even after portaling fixed the
+                    // ancestor-clipping problem this was originally meant to solve.
+                    const dropUp = spaceBelow < desiredHeight && spaceAbove > spaceBelow;
+                    const available = dropUp ? spaceAbove : spaceBelow;
+                    setMenuPos({
+                        left: rect.left,
+                        minWidth: rect.width,
+                        maxHeight: Math.max(80, Math.min(desiredHeight, available)),
+                        ...(dropUp ? { bottom: window.innerHeight - rect.top + 8 } : { top: rect.bottom + 8 }),
+                    });
                 }
                 setIsOpen(o => !o);
             };
@@ -154,19 +178,29 @@
                         <span>{selected ? selected.label : ''}</span>
                         <svg className={`w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 transition-transform shrink-0 ${isOpen ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" /></svg>
                     </button>
-                    {isOpen && (
-                        <div className={`absolute right-0 ${dropUp ? 'bottom-full mb-2' : 'mt-2'} min-w-full w-max bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl shadow-lg dark:shadow-black/40 z-50 overflow-hidden py-1 ${menuClassName}`}>
-                            {options.map(opt => (
-                                <button
-                                    key={opt.value}
-                                    type="button"
-                                    onClick={() => { onChange(opt.value); setIsOpen(false); }}
-                                    className={`w-full text-left px-4 py-2 text-sm font-bold whitespace-nowrap transition-colors ${opt.value === value ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800'}`}
-                                >
-                                    {opt.label}
-                                </button>
-                            ))}
-                        </div>
+                    {isOpen && menuPos && ReactDOM.createPortal(
+                        <div
+                            ref={menuRef}
+                            style={{ position: 'fixed', ...menuPos }}
+                            className={`w-max max-w-xs bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl shadow-lg dark:shadow-black/40 z-[130] overflow-hidden ${menuClassName}`}
+                        >
+                            {/* Capped + internally scrollable, not just overflow-hidden --
+                                a long option list (e.g. 13 preset durations) could otherwise
+                                render taller than the viewport has room for. */}
+                            <div className="max-h-60 overflow-y-auto py-1">
+                                {options.map(opt => (
+                                    <button
+                                        key={opt.value}
+                                        type="button"
+                                        onClick={() => { onChange(opt.value); setIsOpen(false); }}
+                                        className={`w-full text-left px-4 py-2 text-sm font-bold whitespace-nowrap transition-colors ${opt.value === value ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800'}`}
+                                    >
+                                        {opt.label}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>,
+                        document.body
                     )}
                 </div>
             );
@@ -634,6 +668,7 @@
                                     take_profit_pct:   cfg.take_profit_pct   ?? 10,
                                     auto_compound:     cfg.auto_compound     ?? true,
                                     leverage:          cfg.leverage          ?? 5,
+                                    max_hold_minutes:  cfg.max_hold_minutes  ?? null,
                                 });
                             }
                         }
@@ -645,7 +680,7 @@
                                 name: bot.name, investment_amount: 10000,
                                 grid_lower: 25000, grid_upper: 45000, grids: 20,
                                 stop_loss_pct: 5, take_profit_pct: 10, auto_compound: true,
-                                leverage: 5,
+                                leverage: 5, max_hold_minutes: null,
                             });
                         }
                     } finally {
@@ -675,6 +710,7 @@
                             take_profit_pct:   parseFloat(form.take_profit_pct),
                             auto_compound:     !!form.auto_compound,
                             leverage:          parseFloat(form.leverage),
+                            max_hold_minutes:  form.max_hold_minutes === null ? null : parseInt(form.max_hold_minutes, 10),
                         }),
                     });
                     if (res.ok) {
@@ -761,6 +797,30 @@
                                             <input type="number" value={form.take_profit_pct}
                                                 onChange={e => setField('take_profit_pct', e.target.value)} className={inputCls} />
                                         </div>
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Max Hold Time</label>
+                                        <p className="text-[11px] text-slate-500 dark:text-zinc-500 mb-1.5">Force-close at market if neither Stop Loss nor Take Profit has hit by then.</p>
+                                        <ThemedSelect
+                                            value={form.max_hold_minutes}
+                                            onChange={v => setField('max_hold_minutes', v)}
+                                            className="w-full justify-between"
+                                            options={[
+                                                { value: null, label: 'None (no limit)' },
+                                                { value: 5,  label: '5 min' },
+                                                { value: 10, label: '10 min' },
+                                                { value: 15, label: '15 min' },
+                                                { value: 20, label: '20 min' },
+                                                { value: 25, label: '25 min' },
+                                                { value: 30, label: '30 min' },
+                                                { value: 35, label: '35 min' },
+                                                { value: 40, label: '40 min' },
+                                                { value: 45, label: '45 min' },
+                                                { value: 50, label: '50 min' },
+                                                { value: 55, label: '55 min' },
+                                                { value: 60, label: '60 min' },
+                                            ]}
+                                        />
                                     </div>
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Leverage</label>

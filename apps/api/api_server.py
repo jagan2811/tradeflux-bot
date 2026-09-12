@@ -1,3 +1,5 @@
+from typing import Optional
+
 import uvicorn
 from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect, Depends
 from fastapi.middleware.cors import CORSMiddleware
@@ -82,6 +84,10 @@ class BotSettingsPayload(BaseModel):
     take_profit_pct: float
     auto_compound: bool
     leverage: float
+    # None = no deadline (the default) -- a position can sit open until its
+    # own SL/TP closes it. A value force-closes it at market once it's been
+    # open this many minutes, regardless of whether either has triggered.
+    max_hold_minutes: Optional[int] = None
 
 RECENT_SIGNALS = []
 
@@ -520,6 +526,7 @@ async def get_bot_settings(
         "take_profit_pct":   10.0,
         "auto_compound":     True,
         "leverage":          5.0,
+        "max_hold_minutes":  None,
     }
 
     try:
@@ -545,8 +552,8 @@ async def update_bot_settings(
     await session.execute(text("""
         INSERT INTO bot_configs
             (bot_id, investment_amount, grid_lower, grid_upper, grids,
-             stop_loss_pct, take_profit_pct, auto_compound, leverage)
-        VALUES (:id, :inv, :gl, :gu, :g, :sl, :tp, :ac, :lev)
+             stop_loss_pct, take_profit_pct, auto_compound, leverage, max_hold_minutes)
+        VALUES (:id, :inv, :gl, :gu, :g, :sl, :tp, :ac, :lev, :mhm)
         ON CONFLICT (bot_id) DO UPDATE SET
             investment_amount = EXCLUDED.investment_amount,
             grid_lower        = EXCLUDED.grid_lower,
@@ -555,13 +562,14 @@ async def update_bot_settings(
             stop_loss_pct     = EXCLUDED.stop_loss_pct,
             take_profit_pct   = EXCLUDED.take_profit_pct,
             auto_compound     = EXCLUDED.auto_compound,
-            leverage          = EXCLUDED.leverage
+            leverage          = EXCLUDED.leverage,
+            max_hold_minutes  = EXCLUDED.max_hold_minutes
     """), {
         "id": bot_id, "inv": payload.investment_amount,
         "gl": payload.grid_lower,  "gu": payload.grid_upper,
         "g":  payload.grids,       "sl": payload.stop_loss_pct,
         "tp": payload.take_profit_pct, "ac": payload.auto_compound,
-        "lev": payload.leverage,
+        "lev": payload.leverage, "mhm": payload.max_hold_minutes,
     })
     await session.commit()
 
