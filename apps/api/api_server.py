@@ -116,6 +116,9 @@ class LogMessage(BaseModel):
     level: str
     message: str
 
+class NotePayload(BaseModel):
+    content: str = Field(min_length=1)
+
 class WatchlistAddPayload(BaseModel):
     symbol: str
 
@@ -251,6 +254,50 @@ async def remove_watchlist_symbol(
     repo = TradingRepository(session)
     await repo.remove_watchlist_symbol(symbol.strip().upper())
     logger.info(f"Watchlist symbol removed: {symbol.upper()}")
+    return {"status": "success"}
+
+# --- NOTES (free-form ideas/plans, global -- not tied to any bot/position) ---
+def _serialize_note(note) -> dict:
+    # Raw UTC ISO timestamps -- the Notes tab is the one place in this
+    # dashboard that deliberately shows both UTC and IST side by side
+    # (everywhere else just shows UTC), so both are computed client-side
+    # from this single raw value rather than baking one zone in here.
+    return {
+        "id":         note.id,
+        "content":    note.content,
+        "created_at": note.created_at.isoformat() + "Z",
+        "updated_at": note.updated_at.isoformat() + "Z",
+    }
+
+@app.get("/api/notes")
+async def list_notes(session: AsyncSession = Depends(get_db_session)):
+    repo = TradingRepository(session)
+    notes = await repo.list_notes()
+    return [_serialize_note(n) for n in notes]
+
+@app.post("/api/notes", dependencies=[Depends(verify_api_key)])
+async def create_note(payload: NotePayload, session: AsyncSession = Depends(get_db_session)):
+    repo = TradingRepository(session)
+    note = await repo.create_note(payload.content.strip())
+    logger.info(f"Note created (id={note.id})")
+    return _serialize_note(note)
+
+@app.put("/api/notes/{note_id}", dependencies=[Depends(verify_api_key)])
+async def update_note(note_id: int, payload: NotePayload, session: AsyncSession = Depends(get_db_session)):
+    repo = TradingRepository(session)
+    note = await repo.update_note(note_id, payload.content.strip())
+    if note is None:
+        raise HTTPException(status_code=404, detail="Note not found")
+    logger.info(f"Note updated (id={note_id})")
+    return _serialize_note(note)
+
+@app.delete("/api/notes/{note_id}", dependencies=[Depends(verify_api_key)])
+async def delete_note(note_id: int, session: AsyncSession = Depends(get_db_session)):
+    repo = TradingRepository(session)
+    deleted = await repo.delete_note(note_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Note not found")
+    logger.info(f"Note deleted (id={note_id})")
     return {"status": "success"}
 
 # --- LIFECYCLE ---

@@ -9,6 +9,7 @@ from database.models.market import Candlestick
 from database.models.execution import OrderExecution
 from database.models.position import Position
 from database.models.watchlist import WatchlistSymbol
+from database.models.note import Note
 from database.models.live_price import LivePrice
 from database.models.daily_equity import DailyEquitySnapshot
 from core.models.events import CandleEvent
@@ -382,3 +383,35 @@ class TradingRepository:
         if existing is not None:
             await self.session.delete(existing)
             await self.session.commit()
+
+    # ------------------------------------------------------------------
+    # Notes (free-form ideas/plans, global -- not tied to any bot/position)
+    # ------------------------------------------------------------------
+    async def list_notes(self) -> List[Note]:
+        result = await self.session.execute(select(Note).order_by(Note.updated_at.desc()))
+        return list(result.scalars().all())
+
+    async def create_note(self, content: str) -> Note:
+        note = Note(content=content)
+        self.session.add(note)
+        await self.session.commit()
+        await self.session.refresh(note)
+        return note
+
+    async def update_note(self, note_id: int, content: str) -> Optional[Note]:
+        note = await self.session.get(Note, note_id)
+        if note is None:
+            return None
+        note.content = content
+        note.updated_at = datetime.utcnow()
+        await self.session.commit()
+        await self.session.refresh(note)
+        return note
+
+    async def delete_note(self, note_id: int) -> bool:
+        note = await self.session.get(Note, note_id)
+        if note is None:
+            return False
+        await self.session.delete(note)
+        await self.session.commit()
+        return True

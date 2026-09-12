@@ -121,7 +121,8 @@
             Orders: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>,
             Strategies: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z"/>,
             Risk: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>,
-            Logs: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/>
+            Logs: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/>,
+            Notes: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>
         };
 
         // --- THEMED SELECT ---
@@ -227,7 +228,7 @@
         const Sidebar = ({ activeTab, setActiveTab, liveSignalsCount = 0 }) => {
             const [isCollapsed, setIsCollapsed] = useState(false);
             const navGroups = [
-                { title: 'MAIN', items: ['Dashboard', 'Live Signals', 'Market Overview'] },
+                { title: 'MAIN', items: ['Dashboard', 'Live Signals', 'Market Overview', 'Notes'] },
                 { title: 'AUTOMATION', items: ['Bot Center'] },
                 { title: 'TRADING', items: ['Positions', 'Orders', 'Strategies'] },
                 { title: 'SYSTEM', items: ['Risk', 'Logs'] }
@@ -2765,6 +2766,205 @@
             );
         };
 
+        // Notes is the one place in this dashboard that deliberately shows
+        // both UTC and IST for a timestamp (everywhere else shows UTC
+        // only) -- same date-format convention already used elsewhere
+        // (e.g. Recent Trades), just rendered for two timeZones instead
+        // of one.
+        const fmtUtcAndIst = (isoString) => {
+            const d = new Date(isoString);
+            const fmt = (tz) =>
+                `${d.toLocaleDateString(undefined, { month: 'short', day: '2-digit', timeZone: tz })}, ` +
+                `${d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZone: tz })}`;
+            return { utc: fmt('UTC'), ist: fmt('Asia/Kolkata') };
+        };
+
+        const TabNotes = ({ showToast }) => {
+            const [notes, setNotes] = useState([]);
+            const [isLoading, setIsLoading] = useState(true);
+            const [newContent, setNewContent] = useState('');
+            const [isAdding, setIsAdding] = useState(false);
+            const [editingId, setEditingId] = useState(null);
+            const [editingContent, setEditingContent] = useState('');
+            const [isSaving, setIsSaving] = useState(false);
+
+            const fetchNotes = async () => {
+                try {
+                    const res = await fetch('http://localhost:8000/api/notes');
+                    if (res.ok) setNotes(await res.json());
+                } catch (err) {
+                    console.error('Notes fetch error:', err);
+                } finally {
+                    setIsLoading(false);
+                }
+            };
+
+            useEffect(() => {
+                fetchNotes();
+                const interval = setInterval(fetchNotes, 15000);
+                return () => clearInterval(interval);
+            }, []);
+
+            const handleAdd = async () => {
+                const content = newContent.trim();
+                if (!content) return;
+                setIsAdding(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/notes', {
+                        method: 'POST',
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ content }),
+                    });
+                    if (res.ok) {
+                        const note = await res.json();
+                        setNotes(prev => [note, ...prev]);
+                        setNewContent('');
+                    } else if (res.status === 401 || res.status === 403) {
+                        showToast('Failed to add note: set the Internal API Key first (top-right key icon).');
+                    } else {
+                        showToast('Failed to add note');
+                    }
+                } catch (err) {
+                    showToast('Error connecting to API');
+                } finally {
+                    setIsAdding(false);
+                }
+            };
+
+            const startEdit = (note) => { setEditingId(note.id); setEditingContent(note.content); };
+            const cancelEdit = () => { setEditingId(null); setEditingContent(''); };
+
+            const saveEdit = async (id) => {
+                const content = editingContent.trim();
+                if (!content) return;
+                setIsSaving(true);
+                try {
+                    const res = await fetch(`http://localhost:8000/api/notes/${id}`, {
+                        method: 'PUT',
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ content }),
+                    });
+                    if (res.ok) {
+                        const updated = await res.json();
+                        setNotes(prev => prev.map(n => n.id === id ? updated : n));
+                        cancelEdit();
+                    } else if (res.status === 401 || res.status === 403) {
+                        showToast('Failed to save: set the Internal API Key first (top-right key icon).');
+                    } else {
+                        showToast('Failed to save note');
+                    }
+                } catch (err) {
+                    showToast('Error connecting to API');
+                } finally {
+                    setIsSaving(false);
+                }
+            };
+
+            const handleDelete = async (id) => {
+                try {
+                    const res = await fetch(`http://localhost:8000/api/notes/${id}`, {
+                        method: 'DELETE',
+                        headers: authHeaders(),
+                    });
+                    if (res.ok) {
+                        setNotes(prev => prev.filter(n => n.id !== id));
+                        showToast('Note deleted');
+                    } else if (res.status === 401 || res.status === 403) {
+                        showToast('Failed to delete: set the Internal API Key first (top-right key icon).');
+                    } else {
+                        showToast('Failed to delete note');
+                    }
+                } catch (err) {
+                    showToast('Error connecting to API');
+                }
+            };
+
+            return (
+                <div className="space-y-5 pb-5">
+                    <div className="panel rounded-2xl p-5">
+                        <h2 className="text-sm font-bold text-slate-900 dark:text-white mb-3">New Note</h2>
+                        <textarea
+                            value={newContent}
+                            onChange={e => setNewContent(e.target.value)}
+                            placeholder="Jot down an idea or plan..."
+                            rows={3}
+                            className="w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-800 rounded-xl px-4 py-3 text-sm text-slate-900 dark:text-white outline-none focus:border-brand-purple transition-colors resize-y"
+                        />
+                        <div className="flex justify-end mt-3">
+                            <button
+                                onClick={handleAdd}
+                                disabled={isAdding || !newContent.trim()}
+                                className="px-5 py-2 rounded-xl bg-brand-purple hover:bg-indigo-500 text-white text-sm font-bold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                                {isAdding ? 'Adding...' : 'Add Note'}
+                            </button>
+                        </div>
+                    </div>
+
+                    {isLoading && <div className="text-center text-slate-500 dark:text-zinc-500 py-10">Loading notes...</div>}
+                    {!isLoading && notes.length === 0 && (
+                        <div className="text-center text-slate-500 dark:text-zinc-500 py-10">No notes yet — add your first idea above.</div>
+                    )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {notes.map(note => {
+                            const isEditing = editingId === note.id;
+                            const created = fmtUtcAndIst(note.created_at);
+                            const wasEdited = note.updated_at !== note.created_at;
+                            const updated = wasEdited ? fmtUtcAndIst(note.updated_at) : null;
+
+                            return (
+                                <div key={note.id} className="panel rounded-xl p-4 flex flex-col">
+                                    {isEditing ? (
+                                        <textarea
+                                            value={editingContent}
+                                            onChange={e => setEditingContent(e.target.value)}
+                                            rows={4}
+                                            autoFocus
+                                            className="w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-800 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white outline-none focus:border-brand-purple transition-colors resize-y"
+                                        />
+                                    ) : (
+                                        <p className="text-sm text-slate-800 dark:text-zinc-200 whitespace-pre-wrap flex-1">{note.content}</p>
+                                    )}
+
+                                    <div className="mt-3 pt-3 border-t border-slate-100 dark:border-zinc-800/80 text-[11px] text-slate-500 dark:text-zinc-500 space-y-0.5">
+                                        <div>Created: {created.utc} UTC · {created.ist} IST</div>
+                                        {updated && <div>Edited: {updated.utc} UTC · {updated.ist} IST</div>}
+                                    </div>
+
+                                    <div className="flex items-center gap-2 mt-3">
+                                        {isEditing ? (
+                                            <>
+                                                <button
+                                                    onClick={() => saveEdit(note.id)}
+                                                    disabled={isSaving || !editingContent.trim()}
+                                                    className="flex-1 py-1.5 rounded-lg bg-brand-purple hover:bg-indigo-500 text-white text-xs font-bold transition-colors disabled:opacity-50"
+                                                >
+                                                    {isSaving ? 'Saving...' : 'Save'}
+                                                </button>
+                                                <button onClick={cancelEdit} className="flex-1 py-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white text-xs font-bold hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors">
+                                                    Cancel
+                                                </button>
+                                            </>
+                                        ) : (
+                                            <>
+                                                <button onClick={() => startEdit(note)} className="flex-1 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 text-xs font-bold hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">
+                                                    Edit
+                                                </button>
+                                                <button onClick={() => handleDelete(note.id)} className="flex-1 py-1.5 rounded-lg border border-red-200 dark:border-red-500/25 text-red-600 dark:text-red-400 text-xs font-bold hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors">
+                                                    Delete
+                                                </button>
+                                            </>
+                                        )}
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+                </div>
+            );
+        };
+
         // --- MAIN APP ROUTER ---
         const App = () => {
             const [activeTab, setActiveTab] = useState('Dashboard');
@@ -2927,6 +3127,7 @@
                     case 'Risk':      return <TabRisk showToast={showToast} />;
                     case 'Live Signals': return <TabLiveSignals />;
                     case 'Logs':      return <TabLogs logs={logs} />;
+                    case 'Notes':     return <TabNotes showToast={showToast} />;
                     default:          return <TabDashboard />;
                 }
             };

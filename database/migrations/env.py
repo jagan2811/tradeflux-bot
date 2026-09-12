@@ -18,6 +18,7 @@ import database.models.watchlist
 import database.models.process_heartbeat
 import database.models.live_price
 import database.models.system_setting
+import database.models.note
 
 config = context.config
 
