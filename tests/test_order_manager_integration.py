@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import text
 
+from core.exceptions import ExecutionError
 from core.models.enums import OrderSide, OrderType, OrderStatus, ExitReason, PositionSide, PositionStatus
 from core.models.events import SignalEvent, ExecutionReportEvent
 from database.repository import TradingRepository
@@ -647,10 +648,13 @@ async def test_resolve_stale_orders_requires_repeated_misses_before_expiring_an_
     returned a false "not found" for a genuinely still-resting order
     three separate times in production (ETHUSDT, BCHUSDC twice, BTCUSDT)
     -- each one permanently orphaned a real, still-open position, since
-    once EXPIRED an order is never reconciled again. A STOP_MARKET/
-    TAKE_PROFIT_MARKET order now needs _DEAD_CHECK_THRESHOLD consecutive
-    misses before being retired; a plain MARKET/LIMIT order (which has
-    never shown this flakiness) still expires on the very first miss.
+    once EXPIRED an order is never reconciled again. Every order type now
+    needs _DEAD_CHECK_THRESHOLD consecutive misses before being retired
+    (this grace period used to apply only to STOP_MARKET/TAKE_PROFIT_MARKET,
+    on the theory that a plain order's regular-book lookup never showed
+    this flakiness -- but the real root cause turned out to be rate
+    limiting, see test_binance_rest_client.py, which affects every
+    endpoint identically, so the grace now applies uniformly).
     """
     broker = om.broker
     signal = SignalEvent(
@@ -691,6 +695,150 @@ async def test_resolve_stale_orders_requires_repeated_misses_before_expiring_an_
     order = await repo.get_order_by_client_id(sl_client_order_id)
     assert order.status == OrderStatus.EXPIRED
     assert order.dead_check_count == om._DEAD_CHECK_THRESHOLD
+
+
+async def test_resolve_stale_orders_never_treats_a_failed_check_as_a_miss(om, db_session):
+    """
+    The actual root cause this whole investigation was about: a
+    rate-limited (or otherwise failed) broker lookup must NOT be treated
+    as evidence the order is gone. get_order() only returns None on a
+    positively-confirmed OrderNotFoundError (see
+    test_binance_rest_client.py) -- anything else must propagate, and
+    resolve_stale_orders() must leave dead_check_count and status
+    completely untouched when that happens, so a transient failure never
+    contributes to expiring a real, still-resting order.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    sl_client_order_id = f"NXS_EXIT_{snap.id}_SL"
+
+    repo = TradingRepository(db_session)
+    old_time = datetime.utcnow() - timedelta(seconds=999)
+    await db_session.execute(text(
+        "UPDATE order_executions SET created_at = :t WHERE client_order_id = :cid"
+    ), {"t": old_time, "cid": sl_client_order_id})
+    await db_session.commit()
+
+    async def rate_limited(symbol, client_order_id):
+        raise ExecutionError("Rate limited by Binance on /fapi/v1/algoOrder after 5 retries")
+
+    broker.get_order = rate_limited
+
+    for _ in range(om._DEAD_CHECK_THRESHOLD + 2):
+        await om.resolve_stale_orders()
+        db_session.expire_all()
+        order = await repo.get_order_by_client_id(sl_client_order_id)
+        assert order.status == OrderStatus.NEW, "a failed check is not evidence of anything -- must never expire"
+        assert order.dead_check_count == 0, "a failed check must not be counted as a miss"
+
+
+async def test_resolve_stale_orders_backs_off_once_an_order_is_confirmed_resting(om, db_session):
+    """
+    An order already positively confirmed resting shouldn't be
+    re-verified against the broker again on the very next cycle -- that
+    unbounded, ever-repeating polling of orders nothing was wrong with
+    was itself the main source of the API load that triggered rate
+    limiting in the first place. Once confirmed, it should back off to
+    RECONCILE_RECHECK_INTERVAL_SECONDS.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    sl_client_order_id = f"NXS_EXIT_{snap.id}_SL"
+
+    repo = TradingRepository(db_session)
+    old_time = datetime.utcnow() - timedelta(seconds=999)
+    await db_session.execute(text(
+        "UPDATE order_executions SET created_at = :t WHERE client_order_id = :cid"
+    ), {"t": old_time, "cid": sl_client_order_id})
+    await db_session.commit()
+
+    calls = {"n": 0}
+
+    async def still_resting(symbol, client_order_id):
+        calls["n"] += 1
+        return {"orderId": "1", "clientOrderId": client_order_id, "status": "NEW", "executedQty": "0", "avgPrice": "0"}
+
+    broker.get_order = still_resting
+
+    await om.resolve_stale_orders()
+    assert calls["n"] == 1
+    db_session.expire_all()
+    order = await repo.get_order_by_client_id(sl_client_order_id)
+    assert order.last_checked_at is not None
+
+    # Immediately reconciling again must skip this order entirely -- it
+    # was just confirmed healthy, so it's not due for a recheck yet.
+    await om.resolve_stale_orders()
+    assert calls["n"] == 1, "a just-confirmed order must not be re-checked again immediately"
+
+
+async def test_cancel_sibling_bracket_immediately_marks_it_canceled_in_the_db(om, db_session):
+    """
+    Previously a successful cancel_order() call against the broker was
+    fire-and-forget: the DB row stayed NEW until some later
+    reconciliation pass happened to notice it was gone. That's an
+    unnecessary window where our own record was already stale the moment
+    we caused it -- and every extra reconciliation check is exactly the
+    kind of avoidable API call that contributed to rate limiting.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    tp_client_order_id = f"NXS_EXIT_{snap.id}_TP"
+    sl_client_order_id = f"NXS_EXIT_{snap.id}_SL"
+
+    cancelled = []
+    real_cancel_order = broker.cancel_order
+
+    async def spy_cancel_order(symbol, client_order_id):
+        cancelled.append(client_order_id)
+        return await real_cancel_order(symbol, client_order_id)
+
+    broker.cancel_order = spy_cancel_order
+
+    # Trigger the take-profit fill -- this should close the position and
+    # cancel its sibling stop-loss bracket.
+    tp_order = await TradingRepository(db_session).get_order_by_client_id(tp_client_order_id)
+    event = ExecutionReportEvent(
+        order_id="tp-fill", client_order_id=tp_client_order_id, symbol="BTCUSDT",
+        side=OrderSide.SELL, status=OrderStatus.FILLED,
+        filled_quantity=snap.size, average_price=snap.take_profit_price,
+    )
+    await om.on_execution_report(event)
+
+    assert sl_client_order_id in cancelled
+    db_session.expire_all()
+    sl_order = await TradingRepository(db_session).get_order_by_client_id(sl_client_order_id)
+    assert sl_order.status == OrderStatus.CANCELED, "should be reflected in the DB immediately, not left NEW"
 
 
 async def test_get_current_equity_prefers_live_price_over_candle_close(db_session):

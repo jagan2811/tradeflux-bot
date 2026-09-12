@@ -84,6 +84,18 @@ class Settings(BaseSettings):
     HTTP_TIMEOUT_SECONDS: float = 10.0
     RECONCILE_INTERVAL_SECONDS: float = 15.0
     STALE_ORDER_TIMEOUT_SECONDS: float = 30.0
+    # Once an order has been *positively confirmed* still resting on the
+    # broker (order_executions.last_checked_at set), reconciliation backs
+    # off to this much slower cadence instead of re-verifying it every
+    # RECONCILE_INTERVAL_SECONDS for its entire lifetime (a bracket order
+    # can rest for hours). An order that hasn't yet been confirmed (fresh,
+    # or mid-miss-streak) stays on the tight RECONCILE_INTERVAL_SECONDS
+    # cadence regardless -- this only relaxes checking on orders nothing
+    # is wrong with, which is what caused the unbounded, ever-growing API
+    # load that occasionally tripped Binance's rate limit and got
+    # misread as "order doesn't exist" (see binance_rest.py's
+    # _RATE_LIMIT_STATUS_CODES handling).
+    RECONCILE_RECHECK_INTERVAL_SECONDS: float = 300.0
 
     # How often monitor_loop.py re-checks drawdown/stale orders. Lowered
     # from a hardcoded 30s -- crypto can move enough in 30s that a slower

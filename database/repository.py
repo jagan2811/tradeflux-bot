@@ -137,7 +137,9 @@ class TradingRepository:
         )
         return list(result.scalars().all())
 
-    async def get_orders_needing_reconciliation(self, older_than_seconds: float) -> List[OrderExecution]:
+    async def get_orders_needing_reconciliation(
+        self, older_than_seconds: float, recheck_interval_seconds: Optional[float] = None,
+    ) -> List[OrderExecution]:
         """
         Every order that's still non-terminal per our own records
         (PENDING_NEW, NEW, or PARTIALLY_FILLED), regardless of type --
@@ -156,16 +158,33 @@ class TradingRepository:
         re-verification -- NOT by get_stale_orders(), which stays narrow
         on purpose: it feeds monitor_loop's "reconciliation may be hung"
         alarm, and a bracket resting for hours is not itself alarming.
+
+        When `recheck_interval_seconds` is given, an order already
+        positively confirmed resting (last_checked_at set -- see
+        OrderManager.resolve_stale_orders) is excluded until that long
+        has passed since its last confirmation. An order that's never
+        been confirmed (last_checked_at is NULL -- fresh, or mid a
+        miss-streak that hasn't yet resolved) is always included,
+        regardless of this interval, so genuine ambiguity still gets
+        resolved promptly. Omitting this parameter (None) reconciles
+        every eligible order unconditionally, as before.
         """
         cutoff = datetime.utcnow() - timedelta(seconds=older_than_seconds)
-        result = await self.session.execute(
-            select(OrderExecution).where(
-                OrderExecution.created_at < cutoff,
-                OrderExecution.status.in_(
-                    [OrderStatus.PENDING_NEW, OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED]
-                ),
+        conditions = [
+            OrderExecution.created_at < cutoff,
+            OrderExecution.status.in_(
+                [OrderStatus.PENDING_NEW, OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED]
+            ),
+        ]
+        if recheck_interval_seconds is not None:
+            recheck_cutoff = datetime.utcnow() - timedelta(seconds=recheck_interval_seconds)
+            conditions.append(
+                or_(
+                    OrderExecution.last_checked_at.is_(None),
+                    OrderExecution.last_checked_at < recheck_cutoff,
+                )
             )
-        )
+        result = await self.session.execute(select(OrderExecution).where(*conditions))
         return list(result.scalars().all())
 
     async def get_recent_orders(self, limit: int = 50) -> Sequence[OrderExecution]:

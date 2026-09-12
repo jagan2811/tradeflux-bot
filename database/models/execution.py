@@ -52,16 +52,28 @@ class OrderExecution(Base):
     # Populated on REJECTED/EXPIRED so the reason survives for debugging.
     rejection_reason = Column(String(255), nullable=True)
 
-    # Consecutive "broker has no record of this order" results from
-    # resolve_stale_orders() -- see OrderManager._DEAD_CHECK_THRESHOLD.
-    # Binance's algo order book (where STOP_MARKET/TAKE_PROFIT_MARKET
-    # brackets actually live) has occasionally returned a false "not
-    # found" for a genuinely still-resting order -- confirmed live three
-    # separate times, each one permanently orphaning a real position
-    # because a single miss used to be treated as proof the order was
-    # dead. This counter requires several consecutive misses before an
-    # algo order is actually retired.
+    # Consecutive genuine "confirmed not found" (OrderNotFoundError)
+    # results from resolve_stale_orders() -- see
+    # OrderManager._DEAD_CHECK_THRESHOLD. This is a small grace period
+    # against a rare eventual-consistency lag, not the primary defense
+    # against misreading a transient failure as "gone" -- that distinction
+    # is enforced upstream, in binance_rest.py's error classification
+    # (a rate-limited or otherwise-failed lookup raises rather than
+    # returning "not found", so it never reaches this counter at all).
     dead_check_count = Column(Integer, nullable=False, default=0)
+
+    # Set only when resolve_stale_orders() *positively confirms* this
+    # order is still resting on the broker (not on a miss, and not just
+    # because it was checked -- see get_orders_needing_reconciliation).
+    # NULL means "never yet confirmed" (fresh, or mid-miss-streak), which
+    # keeps it eligible for the tight RECONCILE_INTERVAL_SECONDS cadence
+    # until resolved one way or the other. Once confirmed, reconciliation
+    # backs off to RECONCILE_RECHECK_INTERVAL_SECONDS instead of
+    # re-verifying an already-known-healthy resting bracket every single
+    # cycle for its entire lifetime (hours) -- that unbounded polling of
+    # orders nothing was wrong with was itself the main source of the API
+    # load that occasionally triggered rate-limiting in the first place.
+    last_checked_at = Column(DateTime, nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

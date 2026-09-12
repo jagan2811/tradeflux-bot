@@ -9,7 +9,7 @@ from typing import Dict, Any, List, Optional
 import httpx
 from core.config.settings import settings
 from core.logging import setup_logger
-from core.exceptions import ExecutionError, ConfigurationError
+from core.exceptions import ExecutionError, ConfigurationError, OrderNotFoundError
 
 logger = setup_logger("BinanceREST")
 
@@ -20,6 +20,62 @@ logger = setup_logger("BinanceREST")
 # get_order(), not this client silently retrying a write.
 _READ_RETRY_ATTEMPTS = 3
 _READ_RETRY_BACKOFF_SECONDS = 0.5
+
+# 429 (Too Many Requests) and 418 (IP auto-banned for repeated 429s) mean
+# the request was rejected by Binance's gateway *before* it ever reached
+# the matching engine -- nothing was submitted, so retrying is always
+# safe, even for place_order/cancel_order, unlike a genuine 5xx/network
+# failure whose server-side outcome is ambiguous. This retry is
+# unconditional (not gated by the `retryable` param, which only governs
+# the *separate* 5xx/network-error retry budget below) and bounded by its
+# own counter so it can never loop forever.
+#
+# This exists because of a real, previously-undiagnosed incident: a
+# throttled GET /fapi/v1/algoOrder used to raise a plain ExecutionError
+# indistinguishable from Binance's genuine "-2013 Order does not exist",
+# which get_order() then reported as None -- "this order doesn't exist"
+# -- to OrderManager.resolve_stale_orders(). That function polls *every*
+# still-resting bracket order every RECONCILE_INTERVAL_SECONDS for its
+# entire lifetime (hours), which is exactly the kind of sustained,
+# ever-growing request volume (proportional to open positions) that
+# trips a rate limit. When it did, every order being checked in that
+# window picked up a "miss" in the same cycle, and after
+# _DEAD_CHECK_THRESHOLD consecutive misses got marked EXPIRED in our DB
+# even though the order was still live on Binance the whole time --
+# confirmed directly against the exchange after the fact. Absorbing the
+# 429 here, before it can ever be mistaken for "not found", is what
+# actually closes that gap; raising the miss-threshold (already done
+# three times before, per resolve_stale_orders()'s own history) only
+# delays the same failure, since it never addressed why a rate limit was
+# being misread as a business answer in the first place.
+_RATE_LIMIT_STATUS_CODES = {429, 418}
+_RATE_LIMIT_MAX_RETRIES = 5
+_RATE_LIMIT_BACKOFF_SECONDS = 1.0
+
+# Binance's own "no such order" business codes -- distinct from any other
+# 4xx (bad params, invalid symbol, etc.), and from the rate-limit codes
+# above. Only these mean "confirmed does not exist"; every other error
+# means "the request itself was rejected" or "couldn't get an answer",
+# which is not evidence the order is gone.
+_ORDER_NOT_FOUND_CODES = {-2013, -2011}
+
+
+def _rate_limit_wait_seconds(response: httpx.Response, attempt: int) -> float:
+    """Honors Binance's Retry-After header when present, else exponential backoff."""
+    retry_after = response.headers.get("Retry-After")
+    if retry_after:
+        try:
+            return max(0.1, float(retry_after))
+        except ValueError:
+            pass
+    return _RATE_LIMIT_BACKOFF_SECONDS * (2 ** (attempt - 1))
+
+
+def _error_code(response: httpx.Response) -> Optional[int]:
+    try:
+        return response.json().get("code")
+    except Exception:
+        return None
 
 # Effective 2025-12-09, Binance migrated conditional order types off the
 # regular order endpoint entirely — /fapi/v1/order now rejects them with
@@ -138,6 +194,14 @@ class BinanceRestClient:
         with several bracket orders reconciling in the same cycle, drowned
         out logs that do matter. The algo-book attempt itself (and every
         other caller) is unaffected and still logs at ERROR.
+
+        Raises OrderNotFoundError (a subclass of ExecutionError) instead
+        of plain ExecutionError specifically when Binance's response body
+        carries one of _ORDER_NOT_FOUND_CODES — a positive confirmation
+        the order doesn't exist. Every other 4xx (bad params, unexpected
+        error, or a 429/418 that exhausted its own retry budget above)
+        raises plain ExecutionError, which callers must NOT treat as
+        evidence of nonexistence — see OrderNotFoundError's docstring.
         """
         if signed:
             self._assert_credentials()
@@ -150,16 +214,38 @@ class BinanceRestClient:
         attempts = _READ_RETRY_ATTEMPTS if retryable else 1
 
         last_error: Optional[Exception] = None
-        for attempt in range(1, attempts + 1):
+        rate_limit_attempt = 0
+        attempt = 1
+        while attempt <= attempts:
             try:
                 response = await client.request(method, url, params=request_params, headers=headers)
+
+                if response.status_code in _RATE_LIMIT_STATUS_CODES:
+                    rate_limit_attempt += 1
+                    if rate_limit_attempt > _RATE_LIMIT_MAX_RETRIES:
+                        raise ExecutionError(
+                            f"Rate limited by Binance on {endpoint} after "
+                            f"{_RATE_LIMIT_MAX_RETRIES} retries: {response.text}"
+                        )
+                    wait = _rate_limit_wait_seconds(response, rate_limit_attempt)
+                    logger.warning(
+                        f"Binance rate-limited {method} {endpoint} (HTTP {response.status_code}) — "
+                        f"retrying in {wait:.1f}s ({rate_limit_attempt}/{_RATE_LIMIT_MAX_RETRIES}). "
+                        f"Never treated as 'not found' — see _RATE_LIMIT_STATUS_CODES."
+                    )
+                    await asyncio.sleep(wait)
+                    continue  # retries in place; doesn't consume the `attempts` budget
+
                 response.raise_for_status()
                 return response.json()
             except httpx.HTTPStatusError as e:
                 log = logger.debug if quiet else logger.error
                 log(f"Binance API Error [{e.response.status_code}]: {e.response.text}")
-                # 4xx are not transient — don't retry regardless of `retryable`.
+                # 4xx are not transient — don't retry regardless of `retryable`
+                # (rate-limit codes never reach here; handled above).
                 if e.response.status_code < 500:
+                    if _error_code(e.response) in _ORDER_NOT_FOUND_CODES:
+                        raise OrderNotFoundError(f"API HTTP Error: {e.response.text}")
                     raise ExecutionError(f"API HTTP Error: {e.response.text}")
                 last_error = e
             except httpx.RequestError as e:
@@ -168,6 +254,7 @@ class BinanceRestClient:
 
             if attempt < attempts:
                 await asyncio.sleep(_READ_RETRY_BACKOFF_SECONDS * attempt)
+            attempt += 1
 
         raise ExecutionError(f"Request to {endpoint} failed after {attempts} attempt(s): {last_error}")
 
@@ -313,8 +400,8 @@ class BinanceRestClient:
         params = {"symbol": symbol.upper(), "origClientOrderId": client_order_id}
         try:
             return await self._request("DELETE", "/fapi/v1/order", params, quiet=True)
-        except ExecutionError:
-            pass
+        except OrderNotFoundError:
+            pass  # expected for an algo-type order looked up on the wrong book — fall through
 
         algo_params = {"symbol": symbol.upper(), "clientAlgoId": client_order_id}
         return await self._request("DELETE", "/fapi/v1/algoOrder", algo_params)
@@ -334,17 +421,30 @@ class BinanceRestClient:
         spaces are queried the same way (by clientOrderId), so trying
         both here is simpler and safer than requiring every caller to
         know in advance.
+
+        Returns None ONLY when both books positively confirm (a real
+        OrderNotFoundError, i.e. Binance's -2013/-2011) that the order
+        doesn't exist. Any other failure (rate-limit retries exhausted,
+        network error, unexpected 4xx/5xx) propagates instead of
+        returning None — the caller must not treat "we couldn't get an
+        answer" the same as "confirmed gone". Conflating those two was
+        the actual root cause of orders getting wrongly marked EXPIRED
+        while still genuinely resting on Binance (see
+        OrderManager.resolve_stale_orders and _RATE_LIMIT_STATUS_CODES
+        above): a throttled algo-book lookup used to raise the same
+        plain ExecutionError as a genuine "doesn't exist", so a rate
+        limit was silently read as a business answer.
         """
         params = {"symbol": symbol.upper(), "origClientOrderId": client_order_id}
         try:
             return await self._request("GET", "/fapi/v1/order", params, retryable=True, quiet=True)
-        except ExecutionError:
-            pass
+        except OrderNotFoundError:
+            pass  # expected for an algo-type order looked up on the wrong book — fall through
 
         algo_params = {"symbol": symbol.upper(), "clientAlgoId": client_order_id}
         try:
             algo = await self._request("GET", "/fapi/v1/algoOrder", algo_params, retryable=True)
-        except ExecutionError:
+        except OrderNotFoundError:
             return None
 
         # Normalize to the same shape a regular order query returns.

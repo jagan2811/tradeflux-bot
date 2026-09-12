@@ -10,6 +10,19 @@ class ExecutionError(TradingBotException):
     """Raised when order routing or broker API interactions fail."""
     pass
 
+class OrderNotFoundError(ExecutionError):
+    """
+    Raised only when Binance has positively confirmed an order does not
+    exist (error code -2013 "Order does not exist" / -2011 "Unknown order
+    sent"), as opposed to a request that merely failed to get an answer
+    (rate-limited, network error, unexpected server error). That
+    distinction matters: callers like OrderManager.resolve_stale_orders()
+    treat this specifically as evidence an order is gone, while any other
+    ExecutionError just means "couldn't check this cycle, try again" and
+    must never be treated as if the order were confirmed missing.
+    """
+    pass
+
 class DataQualityError(TradingBotException):
     """Raised when incoming market data is malformed, missing, or exhibits severe timestamp drift."""
     pass

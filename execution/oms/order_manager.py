@@ -1,8 +1,8 @@
-from datetime import date
+from datetime import date, datetime
 from typing import Dict, Optional, Tuple
 
 from core.config.settings import settings
-from core.exceptions import RiskViolationError, ExecutionError
+from core.exceptions import RiskViolationError, ExecutionError, OrderNotFoundError
 from core.logging import setup_logger, notify
 from core.models.enums import OrderSide, OrderType, OrderStatus, PositionSide, PositionStatus, ExitReason
 from core.models.events import SignalEvent, ExecutionReportEvent
@@ -276,6 +276,36 @@ class OrderManager:
             )
             await self.on_execution_report(event)
 
+    async def _cancel_and_mark(self, symbol: str, client_order_id: str, context: str) -> None:
+        """
+        Cancels a resting order and immediately reflects the outcome in
+        our own DB, instead of leaving that to the next reconciliation
+        cycle (up to RECONCILE_INTERVAL_SECONDS later) to discover.
+        Previously every cancel call site here fired-and-forgot: on
+        success, the DB row stayed NEW until some later reconciliation
+        pass happened to re-check it and see it gone — an unnecessary gap
+        where our own state was already stale the moment we caused it.
+
+        OrderNotFoundError (Binance positively confirming the order is
+        already gone, not just "we couldn't check") is treated the same
+        as a successful cancel: either way there's nothing left to
+        cancel, and no further action is needed. Any other exception
+        (rate limit exhausted, network error, unexpected failure) leaves
+        the DB row untouched — still NEW, so the normal reconciliation
+        loop will keep trying rather than this call silently giving up.
+        """
+        try:
+            await self.broker.cancel_order(symbol, client_order_id)
+        except OrderNotFoundError:
+            logger.debug(f"{context} {client_order_id}: already gone (not an error) — marking canceled.")
+        except Exception as e:
+            logger.warning(f"Failed to cancel {context} {client_order_id}: {e}")
+            return
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            await repo.update_order(client_order_id, status=OrderStatus.CANCELED)
+
     # ------------------------------------------------------------------
     # Fill / cancel / reject handling — the ONLY place position state changes
     # ------------------------------------------------------------------
@@ -484,10 +514,7 @@ class OrderManager:
             siblings = [o for o in open_orders if o.position_id == position_id and o.client_order_id != order.client_order_id]
 
         for sibling in siblings:
-            try:
-                await self.broker.cancel_order(symbol, sibling.client_order_id)
-            except Exception as e:
-                logger.warning(f"Failed to cancel sibling bracket order {sibling.client_order_id}: {e}")
+            await self._cancel_and_mark(symbol, sibling.client_order_id, "sibling bracket order")
 
     # ------------------------------------------------------------------
     # Kill switch hook
@@ -527,11 +554,15 @@ class OrderManager:
     # a fresh id, since the order genuinely no longer exists on the broker.
     _DEAD_ORDER_STATUSES = {OrderStatus.EXPIRED, OrderStatus.CANCELED, OrderStatus.REJECTED}
 
-    # Consecutive "not found" results required before an algo-type order
-    # (STOP_MARKET/TAKE_PROFIT_MARKET) is trusted as truly dead -- see
+    # Consecutive genuine "not found" (OrderNotFoundError) results
+    # required before any order is trusted as truly dead -- see
     # resolve_stale_orders(). At RECONCILE_INTERVAL_SECONDS=15s, 3 misses
-    # spans ~30-45s of sustained "not found" before giving up, well past
-    # any single transient blip.
+    # spans ~30-45s of sustained "not found" before giving up. Applies
+    # uniformly to every order type; a rate-limited or otherwise-failed
+    # lookup never reaches this counter at all (see binance_rest.py's
+    # OrderNotFoundError), so this is now a grace period against genuine
+    # eventual-consistency lag, not the primary defense against
+    # misclassified transient failures.
     _DEAD_CHECK_THRESHOLD = 3
 
     async def _flatten_position(
@@ -609,10 +640,7 @@ class OrderManager:
                 client_order_id = f"{base_client_order_id}_R{attempt}"
 
         if outdated_order_id is not None:
-            try:
-                await self.broker.cancel_order(snap.symbol, outdated_order_id)
-            except Exception as e:
-                logger.warning(f"Failed to cancel outdated close order {outdated_order_id} for re-price: {e}")
+            await self._cancel_and_mark(snap.symbol, outdated_order_id, "outdated close order (re-price)")
 
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
@@ -622,10 +650,7 @@ class OrderManager:
             ]
 
         for order in bracket_orders:
-            try:
-                await self.broker.cancel_order(snap.symbol, order.client_order_id)
-            except Exception as e:
-                logger.warning(f"Failed to cancel bracket order {order.client_order_id} during flatten: {e}")
+            await self._cancel_and_mark(snap.symbol, order.client_order_id, "bracket order during flatten")
 
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
@@ -661,31 +686,54 @@ class OrderManager:
             # the timeout, including legitimately-resting brackets -- see
             # get_orders_needing_reconciliation's docstring for why this
             # must NOT reuse get_stale_orders() (which only flags orders
-            # that look abandoned, for monitor_loop's alarm).
-            stale = await repo.get_orders_needing_reconciliation(older_than_seconds=settings.STALE_ORDER_TIMEOUT_SECONDS)
+            # that look abandoned, for monitor_loop's alarm). An order
+            # already positively confirmed resting backs off to
+            # RECONCILE_RECHECK_INTERVAL_SECONDS instead of being
+            # re-verified every cycle for its entire (possibly
+            # hours-long) lifetime -- see database/models/execution.py's
+            # last_checked_at docstring for why that unbounded polling of
+            # orders nothing was wrong with was itself the main source of
+            # excess API load.
+            stale = await repo.get_orders_needing_reconciliation(
+                older_than_seconds=settings.STALE_ORDER_TIMEOUT_SECONDS,
+                recheck_interval_seconds=settings.RECONCILE_RECHECK_INTERVAL_SECONDS,
+            )
 
         for order in stale:
             try:
                 broker_state = await self.broker.get_order(order.symbol, order.client_order_id)
             except Exception as e:
+                # Anything reaching here means "couldn't get an answer this
+                # cycle" (rate limit exhausted, network error, unexpected
+                # failure) -- NOT "confirmed gone" (that's the OrderNotFoundError
+                # path inside get_order(), which surfaces as broker_state is
+                # None below, never as an exception). Deliberately does not
+                # touch dead_check_count: a failed check is not evidence of
+                # anything, and the order stays eligible for an immediate
+                # recheck next cycle since last_checked_at is untouched too.
                 logger.error(f"Reconciliation: get_order failed for {order.client_order_id}: {e}")
                 continue
 
             if broker_state is None:
-                # Binance's algo order book (where STOP_MARKET/TAKE_PROFIT_MARKET
-                # brackets actually live) has occasionally returned a false
-                # "not found" for a genuinely still-resting order -- confirmed
-                # live three separate times (ETHUSDT, BCHUSDC twice, BTCUSDT),
-                # each one permanently orphaning a real position because a
-                # single miss used to be trusted as proof the order was dead.
-                # A plain MARKET/LIMIT order looked up on the regular book has
-                # never shown this flakiness, so only algo-type orders get the
-                # extra grace -- a genuinely-abandoned PENDING_NEW order (the
-                # original reason this branch exists) still expires on the
-                # very first miss, same as before.
-                is_algo_type = order.order_type in (OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET)
+                # get_order() only returns None when BOTH the regular and
+                # algo order books positively confirmed (a real
+                # OrderNotFoundError) that this order doesn't exist -- a
+                # rate-limited or otherwise-failed lookup raises instead
+                # (caught above), so reaching here is a genuine "Binance
+                # says this isn't there" result, not a guess. Historically
+                # (before that distinction existed) a single such miss was
+                # trusted as proof of death, which incorrectly orphaned a
+                # real position multiple times live (ETHUSDT, BCHUSDC
+                # twice, BTCUSDT) whenever the miss was actually caused by
+                # transient API trouble rather than a real disappearance.
+                # This grace period is now cheap insurance against a rare,
+                # genuine eventual-consistency lag rather than the primary
+                # defense -- so it applies uniformly to every order type,
+                # not just algo orders (a plain LIMIT close resting for
+                # hours is just as real a "should not vanish on one miss"
+                # case as a bracket order).
                 new_count = order.dead_check_count + 1
-                if is_algo_type and new_count < self._DEAD_CHECK_THRESHOLD:
+                if new_count < self._DEAD_CHECK_THRESHOLD:
                     logger.warning(
                         f"[RECONCILE] {order.client_order_id} not found by broker "
                         f"({new_count}/{self._DEAD_CHECK_THRESHOLD} consecutive misses) "
@@ -716,15 +764,16 @@ class OrderManager:
                     )
                 continue
 
-            if order.dead_check_count:
-                # The broker found it this time -- a prior miss (or misses)
-                # was transient, not the start of a real disappearance.
-                # Reset so a later, unrelated blip doesn't inherit this
-                # order's old miss count and expire it after fewer than
-                # _DEAD_CHECK_THRESHOLD genuinely consecutive misses.
-                async with AsyncSessionLocal() as session:
-                    repo = TradingRepository(session)
-                    await repo.update_order(order.client_order_id, dead_check_count=0)
+            # Positively confirmed still resting. Reset dead_check_count (a
+            # prior miss, if any, was transient) AND stamp last_checked_at
+            # so this order backs off to the slow RECONCILE_RECHECK_INTERVAL_SECONDS
+            # cadence instead of being re-verified again next cycle -- it's
+            # known-healthy right now, not ambiguous.
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                await repo.update_order(
+                    order.client_order_id, dead_check_count=0, last_checked_at=datetime.utcnow(),
+                )
 
             mapped_status = _map_status(broker_state.get("status"))
             if mapped_status and mapped_status != order.status:
