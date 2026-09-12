@@ -290,6 +290,99 @@ async def test_close_position_with_limit_price_places_resting_limit_order(om, db
     assert om.position_store.get(999, "BTCUSDT") is None
 
 
+async def test_limit_close_cancels_original_tp_sl_brackets_and_edit_never_duplicates(om, db_session):
+    """
+    Regression/scenario check: a user reported that after using "Edit
+    price" to re-price a resting Limit Close, Binance's own UI showed the
+    re-priced order as a *second*, separate resting order alongside the
+    position's original Take Profit/Stop Loss brackets -- i.e. a "basic"
+    LIMIT order coexisting with the still-live "conditional" TP bracket,
+    instead of the TP/SL being retired the moment a manual close was
+    requested.
+
+    This proves the OMS's actual behavior end-to-end: requesting a Limit
+    Close cancels BOTH original brackets (not just their sibling on a
+    fill) immediately, and editing the price afterward replaces the one
+    manual order in place -- it never resurrects or duplicates anything,
+    and at every point in the sequence there is exactly ONE live order
+    for this position.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    assert snap.take_profit_price == pytest.approx(110.0)
+    assert snap.stop_loss_price == pytest.approx(95.0)
+
+    async def live_orders_for_position():
+        # expire_all() first: the OMS commits every state change through
+        # its own short-lived AsyncSessionLocal() sessions (by design --
+        # see order_manager.py), never this fixture's db_session. Without
+        # expiring, a second read through the SAME session on
+        # already-identity-mapped rows would silently return their
+        # stale, first-read attribute values instead of re-querying --
+        # not a real "the row didn't change" result.
+        db_session.expire_all()
+        repo = TradingRepository(db_session)
+        orders = await repo.get_recent_orders(limit=50)
+        return [
+            o for o in orders
+            if o.position_id == snap.id and o.status in (OrderStatus.NEW, OrderStatus.PENDING_NEW, OrderStatus.PARTIALLY_FILLED)
+        ]
+
+    # Right after entry: exactly the two brackets, nothing else.
+    live = await live_orders_for_position()
+    assert {o.order_type for o in live} == {OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET}
+
+    # Request a Limit Close -- both original brackets must be retired
+    # immediately, leaving exactly the one manual LIMIT order.
+    await om.close_position(snap.id, limit_price=110.0)
+    await _drain(broker)
+    assert om.position_store.get(999, "BTCUSDT") is not None  # resting, not yet filled
+
+    live = await live_orders_for_position()
+    assert len(live) == 1
+    assert live[0].order_type == OrderType.LIMIT
+    assert live[0].price == pytest.approx(110.0)
+
+    db_session.expire_all()
+    repo = TradingRepository(db_session)
+    all_orders = await repo.get_recent_orders(limit=50)
+    brackets = [o for o in all_orders if o.position_id == snap.id and o.order_type in (OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET)]
+    assert len(brackets) == 2
+    assert all(o.status == OrderStatus.CANCELED for o in brackets)
+
+    # "Edit price" -- re-request the close at a new price. This must
+    # REPLACE the one live order, never add a second one, and must NOT
+    # resurrect either retired bracket.
+    await om.close_position(snap.id, limit_price=115.0)
+    await _drain(broker)
+
+    live = await live_orders_for_position()
+    assert len(live) == 1
+    assert live[0].order_type == OrderType.LIMIT
+    assert live[0].price == pytest.approx(115.0)
+
+    db_session.expire_all()
+    all_orders = await repo.get_recent_orders(limit=50)
+    brackets = [o for o in all_orders if o.position_id == snap.id and o.order_type in (OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET)]
+    assert all(o.status == OrderStatus.CANCELED for o in brackets), "editing the close price must never bring a bracket back"
+
+    # And it actually closes at the new (not the old) price.
+    broker.update_mock_price("BTCUSDT", 115.0)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+    assert om.position_store.get(999, "BTCUSDT") is None
+
+
 async def test_close_position_reprice_cancels_stale_order_and_places_new_one(om, db_session):
     """
     Regression: re-requesting a Limit Close at a DIFFERENT price than an
