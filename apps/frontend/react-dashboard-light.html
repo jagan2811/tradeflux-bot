@@ -2225,6 +2225,14 @@
                                             <div className="text-[10px] text-slate-500 dark:text-zinc-500 mb-1">Margin ({pos.leverage || 5}x)</div>
                                             <div className="text-sm font-bold text-slate-900 dark:text-white number">${(notionalValue / (pos.leverage || 5)).toFixed(4)}</div>
                                         </div>
+                                        <div>
+                                            <div className="text-[10px] text-slate-500 dark:text-zinc-500 mb-1">Take Profit</div>
+                                            <div className="text-sm font-bold text-emerald-600 dark:text-emerald-400 number">{pos.take_profit != null ? `$${pos.take_profit.toFixed(4)}` : '—'}</div>
+                                        </div>
+                                        <div>
+                                            <div className="text-[10px] text-slate-500 dark:text-zinc-500 mb-1">Stop Loss</div>
+                                            <div className="text-sm font-bold text-red-500 dark:text-red-400 number">{pos.stop_loss != null ? `$${pos.stop_loss.toFixed(4)}` : '—'}</div>
+                                        </div>
                                     </div>
                                     
                                     {limitCloseFor === pos.id ? (
