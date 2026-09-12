@@ -140,6 +140,9 @@ class ClosePositionRequest(BaseModel):
     # reduce-only LIMIT order resting at that price instead.
     limit_price: float | None = None
 
+class TakeProfitUpdatePayload(BaseModel):
+    take_profit_price: float = Field(gt=0)
+
 class CreateBotPayload(BaseModel):
     name:              Optional[str] = None
     symbol:            str
@@ -1190,7 +1193,7 @@ async def get_active_positions(
         result = await session.execute(text("""
             SELECT p.id, p.bot_id, p.strategy_id, p.symbol, p.side, p.size, p.avg_entry_price,
                    p.take_profit_price, p.stop_loss_price, p.opened_at,
-                   p.close_requested, p.close_limit_price,
+                   p.close_requested, p.close_limit_price, p.pending_take_profit_price,
                    COALESCE(bc.leverage, 5.0) AS leverage
             FROM positions p
             LEFT JOIN bot_configs bc ON bc.bot_id = p.bot_id
@@ -1240,6 +1243,11 @@ async def get_active_positions(
                 # true for as long as the resting order takes to fill.
                 "close_requested": bool(row["close_requested"]),
                 "close_limit_price": float(row["close_limit_price"]) if row["close_limit_price"] is not None else None,
+                # Non-null from the moment "Edit Take Profit" is submitted
+                # until the worker's _poll_take_profit_update_requests
+                # actually replaces the resting order -- usually clears
+                # within a few seconds, see OrderManager.update_take_profit.
+                "pending_take_profit_price": float(row["pending_take_profit_price"]) if row["pending_take_profit_price"] is not None else None,
             })
 
         # Entry orders submitted but not yet confirmed filled -- a real,
@@ -1299,6 +1307,7 @@ async def get_active_positions(
                 # position yet, so "closing" doesn't apply -- always False.
                 "close_requested": False,
                 "close_limit_price": None,
+                "pending_take_profit_price": None,
             })
         return positions
     except Exception as e:
@@ -1336,6 +1345,30 @@ async def request_close_position(
     return {
         "status": "close_requested",
         "message": message,
+    }
+
+@app.post("/api/positions/{position_id}/take-profit", dependencies=[Depends(verify_api_key)])
+async def request_take_profit_update(
+    position_id: int,
+    body: TakeProfitUpdatePayload,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """
+    Requests a new take-profit price for one open position. Same bridging
+    pattern as request_close_position: the API process doesn't hold the
+    live broker connection or position store, so this just flags the
+    position in the DB; the worker's _poll_take_profit_update_requests
+    picks it up within a few seconds and actually cancels the resting
+    TAKE_PROFIT_MARKET order and replaces it at the new price on Binance
+    (or the paper broker, in paper mode).
+    """
+    repo = TradingRepository(session)
+    found = await repo.request_take_profit_update(position_id, new_price=body.take_profit_price)
+    if not found:
+        raise HTTPException(status_code=404, detail="No open position with that id.")
+    return {
+        "status": "take_profit_update_requested",
+        "message": f"Take-profit will be moved to ${body.take_profit_price:,.4f} within a few seconds.",
     }
 
 @app.post("/api/emergency-stop")

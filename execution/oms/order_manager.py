@@ -480,6 +480,97 @@ class OrderManager:
 
         logger.info(f"[BRACKET PLACED] pos={position.id} {position.symbol} SL={stop_loss_price:.4f} TP={take_profit_price:.4f}")
 
+    async def update_take_profit(self, position_id: int, new_price: float) -> None:
+        """
+        Replaces a position's resting TAKE_PROFIT_MARKET order with a new
+        one at new_price -- the actual broker-side effect behind the
+        dashboard's "Edit Take Profit" action. Walks forward through the
+        TP leg's numbered id variants (base, _R2, _R3, ...) the exact same
+        way _flatten_position does for its own exit orders, so a second
+        edit landing before a prior one's cancel/place has settled doesn't
+        collide with the still-live previous attempt's id. Never touches
+        the sibling stop-loss order. Used via
+        apps/worker/trading_engine.py's _poll_take_profit_update_requests.
+        """
+        snap = next((p for p in self.position_store.all_open() if p.id == position_id), None)
+        if snap is None:
+            logger.warning(f"update_take_profit: no open position found with id={position_id} (already closed?).")
+            return
+
+        exit_side = OrderSide.SELL if snap.side == PositionSide.LONG.value else OrderSide.BUY
+        base_client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(position_id, "TP")
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            attempt = 1
+            client_order_id = base_client_order_id
+            existing = await repo.get_order_by_client_id(client_order_id)
+            while True:
+                next_attempt = attempt + 1
+                next_id = f"{base_client_order_id}_R{next_attempt}"
+                next_existing = await repo.get_order_by_client_id(next_id)
+                if next_existing is None:
+                    break
+                attempt, client_order_id, existing = next_attempt, next_id, next_existing
+
+        outdated_order_id = None
+        if existing is not None and existing.status == OrderStatus.FILLED:
+            # Already filled -- the position should already be closing via
+            # _handle_exit_fill; nothing sensible left to replace.
+            logger.warning(f"update_take_profit: TP for position {position_id} already filled -- skipping replace.")
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                await repo.update_position(position_id, pending_take_profit_price=None)
+            return
+        elif existing is not None and existing.status in self._DEAD_ORDER_STATUSES:
+            # Latest attempt is dead -- safe to place fresh under a new id.
+            attempt += 1
+            client_order_id = f"{base_client_order_id}_R{attempt}"
+        elif existing is not None:
+            # Still live (PENDING_NEW/NEW/PARTIALLY_FILLED). Already resting
+            # at the requested price -- same no-op check _flatten_position
+            # uses for a re-priced limit close at an unchanged price.
+            if existing.price is not None and abs(existing.price - new_price) < 1e-9:
+                async with AsyncSessionLocal() as session:
+                    repo = TradingRepository(session)
+                    await repo.update_position(position_id, pending_take_profit_price=None)
+                return
+            outdated_order_id = existing.client_order_id
+            attempt += 1
+            client_order_id = f"{base_client_order_id}_R{attempt}"
+
+        if outdated_order_id is not None:
+            await self._cancel_and_mark(snap.symbol, outdated_order_id, "take-profit order (replaced)")
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            await repo.create_pending_order({
+                "client_order_id": client_order_id,
+                "bot_id": snap.bot_id,
+                "strategy_id": snap.strategy_id,
+                "symbol": snap.symbol,
+                "side": exit_side,
+                "order_type": OrderType.TAKE_PROFIT_MARKET,
+                "status": OrderStatus.PENDING_NEW,
+                "price": new_price,
+                "quantity": abs(snap.size),
+                "position_id": position_id,
+            })
+            await repo.update_position(position_id, take_profit_price=new_price, pending_take_profit_price=None)
+
+        # Keep the PositionStore cache in sync immediately -- the same
+        # reason _place_exit_brackets updates its Position object's
+        # take_profit_price right after its own DB write, rather than
+        # leaving this snapshot (what strategies and the dashboard read)
+        # serving the old price until the next full reload.
+        snap.take_profit_price = new_price
+
+        await self._place_and_track(
+            client_order_id, snap.symbol, exit_side.value, OrderType.TAKE_PROFIT_MARKET.value,
+            abs(snap.size), stop_price=new_price, reduce_only=True, oco_group=f"pos-{position_id}",
+        )
+        logger.info(f"[TP UPDATED] pos={position_id} {snap.symbol} new_TP={new_price:.4f}")
+
     async def _handle_exit_fill(self, order, event: ExecutionReportEvent) -> None:
         realized_delta = 0.0
         position_id, symbol, bot_id = order.position_id, order.symbol, order.bot_id

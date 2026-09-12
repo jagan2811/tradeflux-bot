@@ -47,6 +47,17 @@ class Position(Base):
     close_requested = Column(Boolean, nullable=False, default=False)
     close_limit_price = Column(Float, nullable=True)
 
+    # Set by the dashboard's "Edit Take Profit" action (POST
+    # /api/positions/{id}/take-profit); the trading engine's
+    # _poll_take_profit_update_requests picks it up within a few seconds
+    # and replaces the resting TAKE_PROFIT_MARKET order at this price.
+    # Unlike close_requested, this does NOT stay true until the position
+    # closes -- a TP replace is one decisive cancel-then-place action, not
+    # a resting order that can take hours to fill, so the poll clears it
+    # back to NULL as soon as it has been acted on once (see
+    # OrderManager.update_take_profit).
+    pending_take_profit_price = Column(Float, nullable=True)
+
     opened_at = Column(DateTime, default=datetime.utcnow)
     closed_at = Column(DateTime, nullable=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

@@ -344,6 +344,105 @@ async def test_close_position_reprice_cancels_stale_order_and_places_new_one(om,
     assert om.position_store.get(999, "BTCUSDT") is None
 
 
+async def test_update_take_profit_cancels_old_bracket_and_places_new_one(om, db_session):
+    """
+    "Edit Take Profit": update_take_profit(position_id, new_price) should
+    cancel the resting TAKE_PROFIT_MARKET order placed at entry and
+    replace it with a new one at new_price, on the real broker (paper
+    here, real Binance in live mode) -- not just in the DB. The sibling
+    stop-loss order must be left completely untouched.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    original_tp = snap.take_profit_price  # 100 * 1.10 = 110.0 from bot_configs
+    assert original_tp == pytest.approx(110.0)
+
+    await om.update_take_profit(snap.id, 120.0)
+    await _drain(broker)
+
+    # The PositionStore snapshot (what strategies/dashboard-adjacent code
+    # reads) reflects the new price immediately, not just the DB row.
+    assert om.position_store.get(999, "BTCUSDT").take_profit_price == pytest.approx(120.0)
+
+    repo = TradingRepository(db_session)
+    orders = await repo.get_recent_orders(limit=50)
+    tp_orders = [o for o in orders if o.position_id == snap.id and o.order_type == OrderType.TAKE_PROFIT_MARKET]
+    sl_orders = [o for o in orders if o.position_id == snap.id and o.order_type == OrderType.STOP_MARKET]
+
+    assert len(tp_orders) == 2
+    by_price = {round(o.price, 4): o.status for o in tp_orders}
+    assert by_price[110.0] == OrderStatus.CANCELED
+    assert by_price[120.0] == OrderStatus.NEW
+
+    # The stop-loss bracket is a completely separate leg -- untouched.
+    assert len(sl_orders) == 1
+    assert sl_orders[0].status == OrderStatus.NEW
+    assert sl_orders[0].price == pytest.approx(95.0)  # 100 * (1 - 0.05) from bot_configs
+
+    # The DB position row itself is updated too, and the pending flag
+    # (had it been set by the API layer) would be cleared.
+    result = await db_session.execute(text("SELECT take_profit_price, pending_take_profit_price FROM positions WHERE id = :id"), {"id": snap.id})
+    row = result.mappings().fetchone()
+    assert row["take_profit_price"] == pytest.approx(120.0)
+    assert row["pending_take_profit_price"] is None
+
+    # The old 110.0 trigger no longer closes the position; only the new
+    # 120.0 one does -- proving this is a real, functioning broker order,
+    # not just a DB bookkeeping change.
+    broker.update_mock_price("BTCUSDT", 110.0)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+    assert om.position_store.get(999, "BTCUSDT") is not None
+
+    broker.update_mock_price("BTCUSDT", 120.0)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+    assert om.position_store.get(999, "BTCUSDT") is None
+
+
+async def test_update_take_profit_is_a_no_op_when_price_is_unchanged(om, db_session):
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+
+    # Re-requesting the SAME price the bracket already rests at should
+    # cancel/replace nothing.
+    await om.update_take_profit(snap.id, snap.take_profit_price)
+    await _drain(broker)
+
+    repo = TradingRepository(db_session)
+    orders = await repo.get_recent_orders(limit=50)
+    tp_orders = [o for o in orders if o.position_id == snap.id and o.order_type == OrderType.TAKE_PROFIT_MARKET]
+    assert len(tp_orders) == 1
+    assert tp_orders[0].status == OrderStatus.NEW
+
+
+async def test_update_take_profit_on_closed_position_is_a_safe_no_op(om):
+    """A stale/bogus position id (already closed, or never existed) must
+    not raise -- it should just be a warned-and-ignored no-op, the same
+    defensive shape close_position() already uses."""
+    await om.update_take_profit(999999, 123.45)
+
+
 async def test_close_position_reprice_does_not_churn_when_cancel_fails(om, db_session):
     """
     Regression: if the cancel of a stale-priced resting order never

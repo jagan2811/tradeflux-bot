@@ -238,6 +238,30 @@ class TradingRepository:
         )
         return [(row[0], row[1]) for row in result.all()]
 
+    async def request_take_profit_update(self, position_id: int, new_price: float) -> bool:
+        """
+        Flags an open position's take-profit price for replacement — the
+        trading engine's _poll_take_profit_update_requests picks this up
+        within a few seconds and cancels/replaces the resting
+        TAKE_PROFIT_MARKET order (see OrderManager.update_take_profit).
+        Returns False if no OPEN position with this id exists.
+        """
+        result = await self.session.execute(
+            sa_update(Position)
+            .where(Position.id == position_id, Position.status == PositionStatus.OPEN)
+            .values(pending_take_profit_price=new_price)
+        )
+        await self.session.commit()
+        return result.rowcount > 0
+
+    async def list_take_profit_update_requests(self) -> List[tuple]:
+        """Returns (position_id, pending_take_profit_price) for every OPEN position with a pending TP edit."""
+        result = await self.session.execute(
+            select(Position.id, Position.pending_take_profit_price)
+            .where(Position.status == PositionStatus.OPEN, Position.pending_take_profit_price.is_not(None))
+        )
+        return [(row[0], row[1]) for row in result.all()]
+
     async def create_position(self, position_data: dict) -> Position:
         position = Position(**position_data)
         self.session.add(position)

@@ -367,6 +367,29 @@ class TradingEngine:
                 logger.error(f"Manual close poll failed: {e}")
             await asyncio.sleep(5)
 
+    async def _poll_take_profit_update_requests(self):
+        """
+        Reads positions.pending_take_profit_price every 5 s -- the bridge
+        for the dashboard's "Edit Take Profit" action, same pattern as
+        _poll_manual_close_requests. Unlike a close request, a TP replace
+        is one decisive cancel-then-place action rather than a resting
+        order that can legitimately take hours to fill, so
+        OrderManager.update_take_profit clears the flag itself once it has
+        acted on the request -- this loop never needs to re-drive the same
+        request across multiple cycles the way manual-close polling does.
+        """
+        while self.is_running:
+            try:
+                async with AsyncSessionLocal() as session:
+                    repo = TradingRepository(session)
+                    requests = await repo.list_take_profit_update_requests()
+                for position_id, new_price in requests:
+                    logger.info(f"[TP UPDATE] Requested via dashboard for position id={position_id} -> {new_price}")
+                    await self.order_manager.update_take_profit(position_id, new_price)
+            except Exception as e:
+                logger.error(f"Take-profit update poll failed: {e}")
+            await asyncio.sleep(5)
+
     async def _poll_position_timeouts(self):
         """
         Force-closes a position at market once it's been open longer than
@@ -621,6 +644,7 @@ class TradingEngine:
         asyncio.create_task(self._poll_min_signal_confidence())  # ← bridges the Risk tab's confidence slider
         asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
         asyncio.create_task(self._poll_manual_close_requests())  # ← bridges the "Market Close Position" button
+        asyncio.create_task(self._poll_take_profit_update_requests())  # ← bridges the "Edit Take Profit" action
         asyncio.create_task(self._poll_position_timeouts())      # ← force-closes past a bot's max_hold_minutes
         asyncio.create_task(self._periodic_reconciliation())
         asyncio.create_task(self._poll_custom_watchlist())   # ← bridges dashboard-added watchlist coins
