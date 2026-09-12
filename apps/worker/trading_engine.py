@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import time
 from datetime import datetime
 from typing import Dict, List, Optional
@@ -52,6 +53,54 @@ _TICK_BROADCAST_INTERVAL_SECONDS = 0.5
 # would just add DB load with no one reading the extra freshness.
 _LIVE_PRICE_DB_WRITE_INTERVAL_SECONDS = 2.0
 
+# Every strategy class this engine knows how to run, keyed by the
+# strategy_id stored in the `bots` table (database/models/bot.py). Used
+# by load_bots_from_db() below to turn a DB row into a live strategy
+# instance -- mirrors apps/api/api_server.py's _STRATEGY_PARAM_FIELDS,
+# which validates a Create Bot request against the same set of classes.
+STRATEGY_CLASSES = {
+    "EMA_CROSS_V1":   EMACrossStrategy,
+    "GRID_V1":        GridStrategy,
+    "SCALPER_PRO_V1": ScalpingStrategy,
+    "BOLLINGER_V1":   BollingerBandsStrategy,
+}
+
+
+async def load_bots_from_db() -> List[BaseStrategy]:
+    """
+    Builds the live strategy roster from the `bots` table instead of a
+    hardcoded list, so a bot created or deleted from the dashboard's
+    Create Bot screen changes what this engine runs on its next restart
+    (this engine only reads the bot roster at startup -- see main()
+    below -- a running process keeps whatever it already loaded until
+    restarted).
+    """
+    strategies: List[BaseStrategy] = []
+    async with AsyncSessionLocal() as session:
+        rows = (await session.execute(
+            text("SELECT id, symbol, strategy_id, strategy_params FROM bots ORDER BY id")
+        )).mappings().fetchall()
+
+    for row in rows:
+        cls = STRATEGY_CLASSES.get(row["strategy_id"])
+        if cls is None:
+            logger.warning(f"Bot {row['id']} ({row['symbol']}) has unknown strategy_id '{row['strategy_id']}' -- skipped.")
+            continue
+
+        # Filter strategy_params against this class's actual constructor
+        # signature -- defense in depth against a stale/garbage key in the
+        # JSON column (e.g. left over from a strategy_id that was later
+        # changed) raising a TypeError at startup instead of just being
+        # ignored, the same permissive handling api_server.py's Create Bot
+        # endpoint already applies before writing that column.
+        accepted = set(inspect.signature(cls.__init__).parameters)
+        raw_params = row["strategy_params"] or {}
+        params = {k: v for k, v in raw_params.items() if k in accepted}
+
+        strategies.append(cls(strategy_id=row["strategy_id"], symbol=row["symbol"], bot_id=row["id"], **params))
+
+    return strategies
+
 
 class TradingEngine:
     """
@@ -62,7 +111,7 @@ class TradingEngine:
     through OrderManager (execution/oms/order_manager.py), which is the
     only place a fill is allowed to open or close a position.
     """
-    def __init__(self, symbols: List[str]):
+    def __init__(self, symbols: List[str], active_strategies: List[BaseStrategy]):
         self.symbols = symbols
         self.is_running = False
 
@@ -76,69 +125,12 @@ class TradingEngine:
         self.quality_guard = DataQualityGuard()
 
         # 2. Features & Strategies
-        #    bot_id matches the id in ACTIVE_BOTS in api_server.py and bot_status table
-        self.active_strategies: List[BaseStrategy] = [
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="BTCUSDT", bot_id=1),
-            GridStrategy(strategy_id="GRID_V1",            symbol="ETHUSDT", bot_id=2),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="SOLUSDT", bot_id=3),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="BTCUSDT", bot_id=4),
-            # Top-20-by-market-cap expansion (bots 5-16).
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="BNBUSDC",  bot_id=5),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="LINKUSDC", bot_id=6),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="ADAUSDC",  bot_id=7),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="LTCUSDC",  bot_id=8),
-            GridStrategy(strategy_id="GRID_V1",            symbol="XRPUSDC",  bot_id=9),
-            GridStrategy(strategy_id="GRID_V1",            symbol="XLMUSDT",  bot_id=10),
-            GridStrategy(strategy_id="GRID_V1",            symbol="BCHUSDC",  bot_id=11),
-            GridStrategy(strategy_id="GRID_V1",            symbol="TRXUSDT",  bot_id=12),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="DOGEUSDC", bot_id=13),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="ZECUSDC",  bot_id=14),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="HYPEUSDT", bot_id=15),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="XMRUSDT",  bot_id=16),
-            # Bollinger Bands mean-reversion (bots 17-19) -- given equal
-            # footing on the same three symbols this bot started with.
-            BollingerBandsStrategy(strategy_id="BOLLINGER_V1", symbol="BTCUSDT", bot_id=17),
-            BollingerBandsStrategy(strategy_id="BOLLINGER_V1", symbol="ETHUSDT", bot_id=18),
-            BollingerBandsStrategy(strategy_id="BOLLINGER_V1", symbol="SOLUSDT", bot_id=19),
-            # Top-50-by-market-cap expansion (bots 20-55). Must mirror
-            # BOT_METADATA in api_server.py exactly (id, symbol, strategy).
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="UNIUSDC",      bot_id=20),
-            GridStrategy(strategy_id="GRID_V1",            symbol="AVAXUSDC",     bot_id=21),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="HBARUSDC",     bot_id=22),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="NEARUSDC",     bot_id=23),
-            GridStrategy(strategy_id="GRID_V1",            symbol="1000SHIBUSDC", bot_id=24),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="SUIUSDC",      bot_id=25),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="TAOUSDT",      bot_id=26),
-            GridStrategy(strategy_id="GRID_V1",            symbol="AAVEUSDC",     bot_id=27),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="ASTERUSDT",    bot_id=28),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="DOTUSDT",      bot_id=29),
-            GridStrategy(strategy_id="GRID_V1",            symbol="ONDOUSDT",     bot_id=30),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="MORPHOUSDT",   bot_id=31),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="ICPUSDT",      bot_id=32),
-            GridStrategy(strategy_id="GRID_V1",            symbol="WLDUSDC",      bot_id=33),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="ENAUSDC",      bot_id=34),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="1000PEPEUSDC", bot_id=35),
-            GridStrategy(strategy_id="GRID_V1",            symbol="SKYUSDT",      bot_id=36),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="ETCUSDT",      bot_id=37),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="POLUSDT",      bot_id=38),
-            GridStrategy(strategy_id="GRID_V1",            symbol="KASUSDT",      bot_id=39),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="ARBUSDC",      bot_id=40),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="QNTUSDT",      bot_id=41),
-            GridStrategy(strategy_id="GRID_V1",            symbol="ATOMUSDT",     bot_id=42),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="ALGOUSDT",     bot_id=43),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="JUPUSDT",      bot_id=44),
-            GridStrategy(strategy_id="GRID_V1",            symbol="DASHUSDT",     bot_id=45),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="RENDERUSDT",   bot_id=46),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="CAKEUSDT",     bot_id=47),
-            GridStrategy(strategy_id="GRID_V1",            symbol="FILUSDC",      bot_id=48),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="VETUSDT",      bot_id=49),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="INJUSDT",      bot_id=50),
-            GridStrategy(strategy_id="GRID_V1",            symbol="APTUSDT",      bot_id=51),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="CRVUSDC",      bot_id=52),
-            EMACrossStrategy(strategy_id="EMA_CROSS_V1",   symbol="STXUSDT",      bot_id=53),
-            GridStrategy(strategy_id="GRID_V1",            symbol="PYTHUSDT",     bot_id=54),
-            ScalpingStrategy(strategy_id="SCALPER_PRO_V1", symbol="FETUSDT",      bot_id=55),
-        ]
+        #    Built by load_bots_from_db() below from the `bots` table
+        #    (database/models/bot.py) -- not hardcoded here -- so a bot
+        #    created/deleted from the dashboard's Create Bot screen takes
+        #    effect on this engine's next restart without a code change.
+        #    bot_id matches the id in the `bots` table and bot_status table.
+        self.active_strategies: List[BaseStrategy] = active_strategies
         # Fast lookup: bot_id → strategy instance
         self._bot_map: Dict[int, BaseStrategy] = {
             s.bot_id: s for s in self.active_strategies
@@ -649,27 +641,21 @@ class TradingEngine:
 
 async def main():
     enable_dashboard_notifications()
-    # What the active strategies trade (top-50-by-market-cap expansion —
-    # USDC-margined pairs where Binance lists one, else USDT); the rest are
-    # watchlist-only symbols subscribed purely so the dashboard's ticker
-    # bar can show real prices for coins beyond what the bots trade — no
-    # strategy is registered for them, so FeatureEngine.process_candle's
-    # per-strategy symbol match just skips their candles harmlessly.
-    trading_symbols = [
-        "BTCUSDT", "ETHUSDT", "SOLUSDT",
-        "BNBUSDC", "LINKUSDC", "ADAUSDC", "LTCUSDC",
-        "XRPUSDC", "XLMUSDT", "BCHUSDC", "TRXUSDT",
-        "DOGEUSDC", "ZECUSDC", "HYPEUSDT", "XMRUSDT",
-        "UNIUSDC", "AVAXUSDC", "HBARUSDC", "NEARUSDC", "1000SHIBUSDC",
-        "SUIUSDC", "TAOUSDT", "AAVEUSDC", "ASTERUSDT", "DOTUSDT",
-        "ONDOUSDT", "MORPHOUSDT", "ICPUSDT", "WLDUSDC", "ENAUSDC",
-        "1000PEPEUSDC", "SKYUSDT", "ETCUSDT", "POLUSDT", "KASUSDT",
-        "ARBUSDC", "QNTUSDT", "ATOMUSDT", "ALGOUSDT", "JUPUSDT",
-        "DASHUSDT", "RENDERUSDT", "CAKEUSDT", "FILUSDC", "VETUSDT",
-        "INJUSDT", "APTUSDT", "CRVUSDC", "STXUSDT", "PYTHUSDT", "FETUSDT",
-    ]
+
+    # What the active strategies trade -- built from the `bots` table
+    # (see load_bots_from_db() above) instead of a hardcoded list, so a
+    # bot created/deleted from the dashboard's Create Bot screen changes
+    # what this engine runs on its next restart. watchlist_only_symbols
+    # are subscribed purely so the dashboard's ticker bar can show real
+    # prices for a few coins beyond what the bots trade -- no strategy is
+    # registered for them, so FeatureEngine.process_candle's per-strategy
+    # symbol match just skips their candles harmlessly.
+    active_strategies = await load_bots_from_db()
+    trading_symbols = sorted({s.symbol for s in active_strategies})
+    logger.info(f"Loaded {len(active_strategies)} bots from the database, trading {len(trading_symbols)} distinct symbols.")
+
     watchlist_only_symbols = ["BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "LINKUSDT"]
-    engine = TradingEngine(symbols=trading_symbols + watchlist_only_symbols)
+    engine = TradingEngine(symbols=trading_symbols + watchlist_only_symbols, active_strategies=active_strategies)
     try:
         await engine.start()
     except asyncio.CancelledError:

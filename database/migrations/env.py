@@ -19,6 +19,7 @@ import database.models.process_heartbeat
 import database.models.live_price
 import database.models.system_setting
 import database.models.note
+import database.models.bot
 
 config = context.config
 

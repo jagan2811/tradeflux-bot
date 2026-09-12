@@ -14,7 +14,7 @@ from core.config.settings import Settings, settings
 from core.logging import setup_logger
 from risk.kill_switch import EmergencyKillSwitch
 from execution.brokers.binance_rest import BinanceRestClient
-from market_data.adapters.binance_symbol_validator import is_well_formed_symbol, symbol_exists_on_binance
+from market_data.adapters.binance_symbol_validator import is_well_formed_symbol, symbol_exists_on_binance, get_live_price
 from core.ws_manager import manager
 from apps.api.dependencies import get_db_session, get_current_settings, verify_local_access, verify_api_key
 
@@ -50,75 +50,38 @@ app.add_middleware(
 _rest_client = BinanceRestClient()
 _kill_switch = EmergencyKillSwitch(_rest_client)
 
-# --- STATIC BOT METADATA (display-only; status/pnl/trades are computed
-# fresh from the DB on every GET /api/bots — see get_active_bots) ---
-BOT_METADATA = [
-    {"id": 1,  "name": "EMA Trend BTC",   "pair": "BTCUSDT", "strategy": "EMA_CROSS_V1",   "iconStr": "₿", "badgeColor": "bg-orange-500"},
-    {"id": 2,  "name": "Grid Trader ETH", "pair": "ETHUSDT", "strategy": "GRID_V1",        "iconStr": "Ξ", "badgeColor": "bg-blue-500"},
-    {"id": 3,  "name": "Scalper Pro SOL", "pair": "SOLUSDT", "strategy": "SCALPER_PRO_V1", "iconStr": "◎", "badgeColor": "bg-purple-500"},
-    {"id": 4,  "name": "Scalper Pro BTC", "pair": "BTCUSDT", "strategy": "SCALPER_PRO_V1", "iconStr": "⚡", "badgeColor": "bg-red-500"},
-    # Top-20-by-market-cap expansion. Quote asset is USDC where Binance
-    # lists a USDC-margined perpetual for the coin (puts the previously
-    # idle USDC balance to work), else USDT.
-    {"id": 5,  "name": "EMA Trend BNB",   "pair": "BNBUSDC",  "strategy": "EMA_CROSS_V1",   "iconStr": "B", "badgeColor": "bg-yellow-500"},
-    {"id": 6,  "name": "EMA Trend LINK",  "pair": "LINKUSDC", "strategy": "EMA_CROSS_V1",   "iconStr": "L", "badgeColor": "bg-blue-600"},
-    {"id": 7,  "name": "EMA Trend ADA",   "pair": "ADAUSDC",  "strategy": "EMA_CROSS_V1",   "iconStr": "A", "badgeColor": "bg-indigo-500"},
-    {"id": 8,  "name": "EMA Trend LTC",   "pair": "LTCUSDC",  "strategy": "EMA_CROSS_V1",   "iconStr": "Ł", "badgeColor": "bg-slate-400"},
-    {"id": 9,  "name": "Grid Trader XRP", "pair": "XRPUSDC",  "strategy": "GRID_V1",        "iconStr": "X", "badgeColor": "bg-slate-700"},
-    {"id": 10, "name": "Grid Trader XLM", "pair": "XLMUSDT",  "strategy": "GRID_V1",        "iconStr": "S", "badgeColor": "bg-sky-500"},
-    {"id": 11, "name": "Grid Trader BCH", "pair": "BCHUSDC",  "strategy": "GRID_V1",        "iconStr": "B", "badgeColor": "bg-emerald-600"},
-    {"id": 12, "name": "Grid Trader TRX", "pair": "TRXUSDT",  "strategy": "GRID_V1",        "iconStr": "T", "badgeColor": "bg-red-600"},
-    {"id": 13, "name": "Scalper DOGE",    "pair": "DOGEUSDC", "strategy": "SCALPER_PRO_V1", "iconStr": "D", "badgeColor": "bg-amber-500"},
-    {"id": 14, "name": "Scalper ZEC",     "pair": "ZECUSDC",  "strategy": "SCALPER_PRO_V1", "iconStr": "Z", "badgeColor": "bg-yellow-600"},
-    {"id": 15, "name": "Scalper HYPE",    "pair": "HYPEUSDT", "strategy": "SCALPER_PRO_V1", "iconStr": "H", "badgeColor": "bg-teal-500"},
-    {"id": 16, "name": "Scalper XMR",     "pair": "XMRUSDT",  "strategy": "SCALPER_PRO_V1", "iconStr": "M", "badgeColor": "bg-orange-700"},
-    # Bollinger Bands mean-reversion -- given equal footing on the same
-    # three symbols this bot started with (bots 1-3).
-    {"id": 17, "name": "Bollinger BTC",   "pair": "BTCUSDT",  "strategy": "BOLLINGER_V1",   "iconStr": "β", "badgeColor": "bg-cyan-600"},
-    {"id": 18, "name": "Bollinger ETH",   "pair": "ETHUSDT",  "strategy": "BOLLINGER_V1",   "iconStr": "β", "badgeColor": "bg-cyan-700"},
-    {"id": 19, "name": "Bollinger SOL",   "pair": "SOLUSDT",  "strategy": "BOLLINGER_V1",   "iconStr": "β", "badgeColor": "bg-cyan-800"},
-    # Top-50-by-market-cap expansion (bots 20-55). Same USDC-where-available,
-    # else USDT convention as the top-20 batch above. Strategy rotates
-    # EMA/Grid/Scalper round-robin across symbols in market-cap rank order;
-    # stablecoins, wrapped/synthetic tokens, and exchange tokens with no
-    # Binance Futures listing (e.g. CRO, MNT, OKB) are excluded.
-    {"id": 20, "name": "EMA Trend UNI",    "pair": "UNIUSDC",      "strategy": "EMA_CROSS_V1",   "iconStr": "U", "badgeColor": "bg-fuchsia-500"},
-    {"id": 21, "name": "Grid Trader AVAX", "pair": "AVAXUSDC",     "strategy": "GRID_V1",        "iconStr": "A", "badgeColor": "bg-lime-600"},
-    {"id": 22, "name": "Scalper HBAR",     "pair": "HBARUSDC",     "strategy": "SCALPER_PRO_V1", "iconStr": "H", "badgeColor": "bg-rose-500"},
-    {"id": 23, "name": "EMA Trend NEAR",   "pair": "NEARUSDC",     "strategy": "EMA_CROSS_V1",   "iconStr": "N", "badgeColor": "bg-violet-600"},
-    {"id": 24, "name": "Grid Trader SHIB", "pair": "1000SHIBUSDC", "strategy": "GRID_V1",        "iconStr": "S", "badgeColor": "bg-amber-600"},
-    {"id": 25, "name": "Scalper SUI",      "pair": "SUIUSDC",      "strategy": "SCALPER_PRO_V1", "iconStr": "S", "badgeColor": "bg-cyan-500"},
-    {"id": 26, "name": "EMA Trend TAO",    "pair": "TAOUSDT",      "strategy": "EMA_CROSS_V1",   "iconStr": "T", "badgeColor": "bg-emerald-500"},
-    {"id": 27, "name": "Grid Trader AAVE", "pair": "AAVEUSDC",     "strategy": "GRID_V1",        "iconStr": "A", "badgeColor": "bg-pink-600"},
-    {"id": 28, "name": "Scalper ASTER",    "pair": "ASTERUSDT",    "strategy": "SCALPER_PRO_V1", "iconStr": "A", "badgeColor": "bg-indigo-600"},
-    {"id": 29, "name": "EMA Trend DOT",    "pair": "DOTUSDT",      "strategy": "EMA_CROSS_V1",   "iconStr": "D", "badgeColor": "bg-orange-500"},
-    {"id": 30, "name": "Grid Trader ONDO", "pair": "ONDOUSDT",     "strategy": "GRID_V1",        "iconStr": "O", "badgeColor": "bg-teal-600"},
-    {"id": 31, "name": "Scalper MORPHO",   "pair": "MORPHOUSDT",   "strategy": "SCALPER_PRO_V1", "iconStr": "M", "badgeColor": "bg-sky-600"},
-    {"id": 32, "name": "EMA Trend ICP",    "pair": "ICPUSDT",      "strategy": "EMA_CROSS_V1",   "iconStr": "I", "badgeColor": "bg-fuchsia-600"},
-    {"id": 33, "name": "Grid Trader WLD",  "pair": "WLDUSDC",      "strategy": "GRID_V1",        "iconStr": "W", "badgeColor": "bg-lime-500"},
-    {"id": 34, "name": "Scalper ENA",      "pair": "ENAUSDC",      "strategy": "SCALPER_PRO_V1", "iconStr": "E", "badgeColor": "bg-rose-600"},
-    {"id": 35, "name": "EMA Trend PEPE",   "pair": "1000PEPEUSDC", "strategy": "EMA_CROSS_V1",   "iconStr": "P", "badgeColor": "bg-violet-500"},
-    {"id": 36, "name": "Grid Trader SKY",  "pair": "SKYUSDT",      "strategy": "GRID_V1",        "iconStr": "S", "badgeColor": "bg-amber-500"},
-    {"id": 37, "name": "Scalper ETC",      "pair": "ETCUSDT",      "strategy": "SCALPER_PRO_V1", "iconStr": "E", "badgeColor": "bg-cyan-600"},
-    {"id": 38, "name": "EMA Trend POL",    "pair": "POLUSDT",      "strategy": "EMA_CROSS_V1",   "iconStr": "P", "badgeColor": "bg-emerald-600"},
-    {"id": 39, "name": "Grid Trader KAS",  "pair": "KASUSDT",      "strategy": "GRID_V1",        "iconStr": "K", "badgeColor": "bg-pink-500"},
-    {"id": 40, "name": "Scalper ARB",      "pair": "ARBUSDC",      "strategy": "SCALPER_PRO_V1", "iconStr": "A", "badgeColor": "bg-indigo-500"},
-    {"id": 41, "name": "EMA Trend QNT",    "pair": "QNTUSDT",      "strategy": "EMA_CROSS_V1",   "iconStr": "Q", "badgeColor": "bg-orange-600"},
-    {"id": 42, "name": "Grid Trader ATOM", "pair": "ATOMUSDT",     "strategy": "GRID_V1",        "iconStr": "A", "badgeColor": "bg-teal-500"},
-    {"id": 43, "name": "Scalper ALGO",     "pair": "ALGOUSDT",     "strategy": "SCALPER_PRO_V1", "iconStr": "A", "badgeColor": "bg-sky-500"},
-    {"id": 44, "name": "EMA Trend JUP",    "pair": "JUPUSDT",      "strategy": "EMA_CROSS_V1",   "iconStr": "J", "badgeColor": "bg-fuchsia-500"},
-    {"id": 45, "name": "Grid Trader DASH", "pair": "DASHUSDT",     "strategy": "GRID_V1",        "iconStr": "D", "badgeColor": "bg-lime-600"},
-    {"id": 46, "name": "Scalper RENDER",   "pair": "RENDERUSDT",   "strategy": "SCALPER_PRO_V1", "iconStr": "R", "badgeColor": "bg-rose-500"},
-    {"id": 47, "name": "EMA Trend CAKE",   "pair": "CAKEUSDT",     "strategy": "EMA_CROSS_V1",   "iconStr": "C", "badgeColor": "bg-violet-600"},
-    {"id": 48, "name": "Grid Trader FIL",  "pair": "FILUSDC",      "strategy": "GRID_V1",        "iconStr": "F", "badgeColor": "bg-amber-600"},
-    {"id": 49, "name": "Scalper VET",      "pair": "VETUSDT",      "strategy": "SCALPER_PRO_V1", "iconStr": "V", "badgeColor": "bg-cyan-500"},
-    {"id": 50, "name": "EMA Trend INJ",    "pair": "INJUSDT",      "strategy": "EMA_CROSS_V1",   "iconStr": "I", "badgeColor": "bg-emerald-500"},
-    {"id": 51, "name": "Grid Trader APT",  "pair": "APTUSDT",      "strategy": "GRID_V1",        "iconStr": "A", "badgeColor": "bg-pink-600"},
-    {"id": 52, "name": "Scalper CRV",      "pair": "CRVUSDC",      "strategy": "SCALPER_PRO_V1", "iconStr": "C", "badgeColor": "bg-indigo-600"},
-    {"id": 53, "name": "EMA Trend STX",    "pair": "STXUSDT",      "strategy": "EMA_CROSS_V1",   "iconStr": "S", "badgeColor": "bg-orange-500"},
-    {"id": 54, "name": "Grid Trader PYTH", "pair": "PYTHUSDT",     "strategy": "GRID_V1",        "iconStr": "P", "badgeColor": "bg-teal-600"},
-    {"id": 55, "name": "Scalper FET",      "pair": "FETUSDT",      "strategy": "SCALPER_PRO_V1", "iconStr": "F", "badgeColor": "bg-sky-600"},
-]
+# --- BOT METADATA (identity/display fields live in the `bots` table --
+# see database/models/bot.py -- so bots can be created/deleted from the
+# dashboard instead of only by editing source code. status/pnl/trades are
+# always computed fresh from the DB too, on every GET /api/bots.) ---
+async def _load_bot_metadata(session: AsyncSession) -> list[dict]:
+    result = await session.execute(text(
+        "SELECT id, name, symbol, strategy_id, icon_str, badge_color FROM bots ORDER BY id"
+    ))
+    return [
+        {
+            "id":         row.id,
+            "name":       row.name,
+            "pair":       row.symbol,
+            "strategy":   row.strategy_id,
+            "iconStr":    row.icon_str,
+            "badgeColor": row.badge_color,
+        }
+        for row in result.fetchall()
+    ]
+
+# Every strategy class trading_engine.py knows how to run, and the
+# strategy-specific constructor kwargs a Create Bot request may override
+# for it (validated against this whitelist so stray/garbage keys never
+# reach a strategy constructor). Mirrors apps/worker/trading_engine.py's
+# STRATEGY_CLASSES map -- kept here too since the API validates a create
+# request without importing the worker's runtime dependencies.
+_STRATEGY_PARAM_FIELDS = {
+    "EMA_CROSS_V1":   {"fast_period", "slow_period"},
+    "GRID_V1":        set(),  # grid_lower/upper/grids already live in bot_configs
+    "SCALPER_PRO_V1": {"rsi_period", "atr_period", "rsi_oversold", "rsi_overbought"},
+    "BOLLINGER_V1":   {"period", "num_std"},
+}
 
 # --- PYDANTIC MODELS ---
 class BotSettingsPayload(BaseModel):
@@ -167,6 +130,30 @@ class ClosePositionRequest(BaseModel):
     # None (or an absent body) = immediate market close. A value = a
     # reduce-only LIMIT order resting at that price instead.
     limit_price: float | None = None
+
+class CreateBotPayload(BaseModel):
+    name:              Optional[str] = None
+    symbol:            str
+    strategy:          str
+    investment_amount: float = 250.0
+    stop_loss_pct:     float = 0.5
+    take_profit_pct:   float = 1.0
+    leverage:           float = 5.0
+    auto_compound:     bool  = True
+    max_hold_minutes:  Optional[int] = None
+    # Only meaningful (and only editable from the Create Bot form) for
+    # GRID_V1, where the grid range *is* the strategy; for SCALPER_PRO_V1
+    # and BOLLINGER_V1, which also read grid_lower/upper as a trade-zone
+    # safety gate, both are auto-sized from the live price instead if left
+    # unset. Ignored entirely for EMA_CROSS_V1, which never reads them.
+    grid_lower: Optional[float] = None
+    grid_upper: Optional[float] = None
+    grids:      int = 20
+    # Strategy-specific constructor overrides -- whitelisted per strategy
+    # in _STRATEGY_PARAM_FIELDS above (e.g. fast_period/slow_period for
+    # EMA_CROSS_V1). Unknown keys for the chosen strategy are dropped
+    # rather than rejected, so a stray field never fails bot creation.
+    strategy_params: dict = Field(default_factory=dict)
 
 # --- WEBSOCKET MANAGER (dashboard log console) ---
 class LogConnectionManager:
@@ -367,12 +354,13 @@ async def startup_event():
                 VALUES ('min_signal_confidence', :val)
                 ON CONFLICT (key) DO NOTHING
             """), {"val": cfg.MIN_SIGNAL_CONFIDENCE})
-            for bot in BOT_METADATA:
+            bot_ids = (await session.execute(text("SELECT id FROM bots"))).scalars().all()
+            for bot_id in bot_ids:
                 await session.execute(text("""
                     INSERT INTO bot_status (bot_id, status, updated_at)
                     VALUES (:bot_id, 'Running', NOW())
                     ON CONFLICT (bot_id) DO NOTHING
-                """), {"bot_id": bot["id"]})
+                """), {"bot_id": bot_id})
             await session.commit()
         except Exception as e:
             logger.warning(f"Could not initialise system_flags/system_settings/bot_status rows: {e}")
@@ -432,8 +420,9 @@ async def get_active_bots(session: AsyncSession = Depends(get_db_session)):
     """))
     perf_by_bot = {row.bot_id: row for row in perf_rows}
 
+    bot_metadata = await _load_bot_metadata(session)
     bots = []
-    for meta in BOT_METADATA:
+    for meta in bot_metadata:
         bot_id = meta["id"]
         perf = perf_by_bot.get(bot_id)
         total_pnl = float(perf.total_pnl) if perf else 0.0
@@ -460,6 +449,115 @@ async def get_active_bots(session: AsyncSession = Depends(get_db_session)):
         })
     return bots
 
+# Auto-generated display metadata for a bot created from the dashboard --
+# same conventions used when the top-20/top-50 rosters were added:
+# name = "<strategy label> <symbol base>", icon = symbol's first letter,
+# badge color cycles through a fixed palette so no two consecutive
+# creations look identical.
+_STRATEGY_NAME_PREFIX = {
+    "EMA_CROSS_V1":   "EMA Trend",
+    "GRID_V1":        "Grid Trader",
+    "SCALPER_PRO_V1": "Scalper",
+    "BOLLINGER_V1":   "Bollinger",
+}
+_BADGE_PALETTE = [
+    "bg-fuchsia-500", "bg-lime-600", "bg-rose-500", "bg-violet-600",
+    "bg-amber-600", "bg-cyan-500", "bg-emerald-500", "bg-pink-600",
+    "bg-indigo-600", "bg-orange-500", "bg-teal-600", "bg-sky-600",
+]
+
+@app.post("/api/bots", dependencies=[Depends(verify_api_key)])
+async def create_bot(
+    payload: CreateBotPayload,
+    session: AsyncSession = Depends(get_db_session),
+):
+    strategy_id = payload.strategy.strip().upper()
+    if strategy_id not in _STRATEGY_PARAM_FIELDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown strategy '{payload.strategy}'. Must be one of {sorted(_STRATEGY_PARAM_FIELDS)}.",
+        )
+
+    symbol = payload.symbol.strip().upper()
+    if not is_well_formed_symbol(symbol):
+        raise HTTPException(status_code=400, detail=f"'{symbol}' doesn't look like a Binance USDT/USDC pair (e.g. ARBUSDC).")
+    live_price = await get_live_price(symbol)
+    if live_price is None:
+        raise HTTPException(status_code=400, detail=f"'{symbol}' isn't a recognized Binance Futures symbol.")
+
+    # GRID_V1 uses grid_lower/upper as its actual trading range -- honor
+    # a user-supplied value there. SCALPER_PRO_V1/BOLLINGER_V1 only use it
+    # as a wide "halt if price breaks out of this zone" safety rail (not
+    # exposed on the Create Bot form), so always auto-size theirs from the
+    # live price. EMA_CROSS_V1 never reads either field.
+    grid_lower, grid_upper = payload.grid_lower, payload.grid_upper
+    if strategy_id in ("GRID_V1", "SCALPER_PRO_V1", "BOLLINGER_V1") and (grid_lower is None or grid_upper is None):
+        band = 0.20 if strategy_id == "GRID_V1" else 0.30
+        grid_lower, grid_upper = live_price * (1 - band), live_price * (1 + band)
+
+    allowed_params = _STRATEGY_PARAM_FIELDS[strategy_id]
+    strategy_params = {k: v for k, v in payload.strategy_params.items() if k in allowed_params}
+
+    repo = TradingRepository(session)
+    symbol_base = symbol.replace("1000", "").replace("USDC", "").replace("USDT", "")
+    name = payload.name.strip() if payload.name and payload.name.strip() else f"{_STRATEGY_NAME_PREFIX[strategy_id]} {symbol_base}"
+    icon_str = symbol_base[:1] or "?"
+    badge_color = _BADGE_PALETTE[hash(symbol) % len(_BADGE_PALETTE)]
+
+    bot = await repo.create_bot(
+        name=name, symbol=symbol, strategy_id=strategy_id,
+        icon_str=icon_str, badge_color=badge_color,
+        strategy_params=strategy_params or None,
+    )
+
+    await session.execute(text("""
+        INSERT INTO bot_configs
+            (bot_id, investment_amount, grid_lower, grid_upper, grids,
+             stop_loss_pct, take_profit_pct, auto_compound, leverage, max_hold_minutes)
+        VALUES (:id, :inv, :gl, :gu, :g, :sl, :tp, :ac, :lev, :mhm)
+    """), {
+        "id": bot.id, "inv": payload.investment_amount,
+        "gl": grid_lower, "gu": grid_upper, "g": payload.grids,
+        "sl": payload.stop_loss_pct, "tp": payload.take_profit_pct,
+        "ac": payload.auto_compound, "lev": payload.leverage,
+        "mhm": payload.max_hold_minutes,
+    })
+    # New bots start Paused, never Running -- a newly created bot's
+    # settings haven't been reviewed yet, so nothing should trade until
+    # the user explicitly hits Start (same reasoning as every other
+    # action here going through bot_status rather than an implicit default).
+    await session.execute(text("""
+        INSERT INTO bot_status (bot_id, status, updated_at)
+        VALUES (:bot_id, 'Paused', NOW())
+        ON CONFLICT (bot_id) DO NOTHING
+    """), {"bot_id": bot.id})
+    await session.commit()
+
+    logger.info(f"Bot created (id={bot.id}, name={name}, symbol={symbol}, strategy={strategy_id})")
+    return {
+        "id": bot.id, "name": name, "pair": symbol, "strategy": strategy_id,
+        "iconStr": icon_str, "badgeColor": badge_color, "status": "Paused",
+        "message": "Bot created and Paused. Restart the trading engine to load it, then Start it from Bot Center.",
+    }
+
+@app.delete("/api/bots/{bot_id}", dependencies=[Depends(verify_api_key)])
+async def delete_bot(
+    bot_id:  int,
+    session: AsyncSession = Depends(get_db_session),
+):
+    repo = TradingRepository(session)
+    bot = await repo.get_bot(bot_id)
+    if bot is None:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    if await repo.has_open_position(bot_id):
+        raise HTTPException(
+            status_code=409,
+            detail=f"{bot.name} has an open position — close it before deleting this bot.",
+        )
+    await repo.delete_bot(bot_id)
+    logger.info(f"Bot deleted (id={bot_id}, name={bot.name})")
+    return {"status": "success", "message": "Bot deleted. Restart the trading engine to stop it from loading this bot on next boot."}
+
 # Human-readable description of what each real strategy actually does —
 # shown under its name on the Strategies tab. Not marketing copy: matches
 # the docstring of the corresponding class in strategies/.
@@ -481,8 +579,9 @@ async def get_strategies_summary(session: AsyncSession = Depends(get_db_session)
     status_rows = await session.execute(text("SELECT bot_id, status FROM bot_status"))
     status_by_bot = {row.bot_id: row.status for row in status_rows}
 
+    bot_metadata = await _load_bot_metadata(session)
     bots_by_strategy = {}
-    for meta in BOT_METADATA:
+    for meta in bot_metadata:
         bots_by_strategy.setdefault(meta["strategy"], []).append(meta)
 
     strategies = []
@@ -517,16 +616,16 @@ async def get_strategies_summary(session: AsyncSession = Depends(get_db_session)
 async def get_bots_summary(session: AsyncSession = Depends(get_db_session)):
     """
     Real numbers for the Bot Center header cards. These were previously
-    hardcoded literals claiming 12 total bots (this system runs exactly
-    4, from BOT_METADATA), a fixed 24h profit, a fixed win rate, and a
-    fixed active-trades/volume figure that never changed regardless of
-    what the bots actually did.
+    hardcoded literals claiming 12 total bots, a fixed 24h profit, a fixed
+    win rate, and a fixed active-trades/volume figure that never changed
+    regardless of what the bots actually did.
     """
     status_rows = await session.execute(text("SELECT bot_id, status FROM bot_status"))
     status_by_bot = {row.bot_id: row.status for row in status_rows}
 
+    bot_metadata = await _load_bot_metadata(session)
     active_count = paused_count = stopped_count = 0
-    for meta in BOT_METADATA:
+    for meta in bot_metadata:
         status = status_by_bot.get(meta["id"], "Running")
         if status == "Running":
             active_count += 1
@@ -548,7 +647,7 @@ async def get_bots_summary(session: AsyncSession = Depends(get_db_session)):
     best_bot_pnl_24h = 0.0
     if pnl_24h_by_bot:
         best_bot_id, best_bot_pnl_24h = max(pnl_24h_by_bot.items(), key=lambda kv: kv[1])
-        best_bot_name = next((m["name"] for m in BOT_METADATA if m["id"] == best_bot_id), None)
+        best_bot_name = next((m["name"] for m in bot_metadata if m["id"] == best_bot_id), None)
 
     agg_rows = (await session.execute(text("""
         SELECT
@@ -568,7 +667,7 @@ async def get_bots_summary(session: AsyncSession = Depends(get_db_session)):
     """))).scalar() or 0.0)
 
     return {
-        "total_bots":        len(BOT_METADATA),
+        "total_bots":        len(bot_metadata),
         "active_count":      active_count,
         "paused_count":      paused_count,
         "stopped_count":     stopped_count,
@@ -591,7 +690,8 @@ async def manage_bot(
         raise HTTPException(status_code=400, detail=f"Invalid action. Must be one of {valid_actions}")
     if _kill_switch.is_active and request.action == "start":
         raise HTTPException(status_code=403, detail="Cannot start bot while Emergency Kill Switch is active.")
-    if not any(b["id"] == bot_id for b in BOT_METADATA):
+    bot_exists = (await session.execute(text("SELECT 1 FROM bots WHERE id = :bot_id"), {"bot_id": bot_id})).first()
+    if not bot_exists:
         return {"status": "error", "message": "Bot not found"}
 
     status_map = {"start": "Running", "pause": "Paused", "stop": "Stopped"}
@@ -689,7 +789,7 @@ async def update_bot_settings(
     leverage_applied_live = None
     leverage_error = None
     if cfg.TRADING_MODE == "live":
-        bot_symbol = next((b["pair"] for b in BOT_METADATA if b["id"] == bot_id), None)
+        bot_symbol = (await session.execute(text("SELECT symbol FROM bots WHERE id = :bot_id"), {"bot_id": bot_id})).scalar()
         if bot_symbol:
             try:
                 await _rest_client.set_leverage(bot_symbol, int(payload.leverage))
@@ -1155,7 +1255,8 @@ async def trigger_emergency_stop(
     _key:    None        = Depends(verify_api_key),
 ):
     logger.critical("Emergency stop requested via API!")
-    active_symbols = [b["pair"] for b in BOT_METADATA]
+    bot_metadata = await _load_bot_metadata(session)
+    active_symbols = [b["pair"] for b in bot_metadata]
 
     # Redundant best-effort fast path (see _kill_switch comment above) —
     # NOT what actually flattens positions. Deliberately does NOT touch
@@ -1183,7 +1284,7 @@ async def trigger_emergency_stop(
             ON CONFLICT (bot_id) DO UPDATE
                 SET status     = 'Stopped',
                     updated_at = EXCLUDED.updated_at
-        """), {"bot_ids": [b["id"] for b in BOT_METADATA]})
+        """), {"bot_ids": [b["id"] for b in bot_metadata]})
         await session.commit()
         logger.info("Kill switch flag set in DB and every bot marked Stopped. Trading engine will cancel orders and flatten positions within 5 seconds.")
     except Exception as e:

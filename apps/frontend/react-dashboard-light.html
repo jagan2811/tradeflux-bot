@@ -660,14 +660,17 @@
         };
 
         // --- BOT SETTINGS DRAWER OVERLAY ---
-        const BotSettingsDrawer = ({ bot, onClose, onSave, showToast }) => {
+        const BotSettingsDrawer = ({ bot, onClose, onSave, onDeleted, showToast }) => {
             const [form, setForm] = useState(null);
             const [isLoading, setIsLoading] = useState(true);
             const [isSaving, setIsSaving] = useState(false);
+            const [confirmDelete, setConfirmDelete] = useState(false);
+            const [isDeleting, setIsDeleting] = useState(false);
 
             // Fetch the saved config from the API whenever the drawer opens
             // for a different bot, so fields reflect what is actually stored.
             useEffect(() => {
+                setConfirmDelete(false);
                 if (!bot) { setForm(null); return; }
 
                 let cancelled = false;
@@ -749,6 +752,38 @@
                     showToast('Failed to save settings');
                 } finally {
                     setIsSaving(false);
+                }
+            };
+
+            const handleDelete = async () => {
+                if (!confirmDelete) { setConfirmDelete(true); return; }
+                setIsDeleting(true);
+                try {
+                    const res = await fetch(`http://localhost:8000/api/bots/${bot.id}`, {
+                        method: 'DELETE',
+                        headers: authHeaders(),
+                    });
+                    if (res.ok) {
+                        showToast(`${bot.name} deleted — restart the trading engine to fully stop it`);
+                        onDeleted();
+                        onClose();
+                    } else if (res.status === 409) {
+                        const data = await res.json().catch(() => ({}));
+                        showToast(data.detail || `${bot.name} has an open position — close it before deleting.`);
+                        setConfirmDelete(false);
+                    } else if (res.status === 401 || res.status === 403) {
+                        showToast('Failed to delete: set the Internal API Key first (top-right key icon).');
+                        setConfirmDelete(false);
+                    } else {
+                        showToast(`Failed to delete ${bot.name}`);
+                        setConfirmDelete(false);
+                    }
+                } catch (err) {
+                    console.error("Delete error:", err);
+                    showToast('Error connecting to API');
+                    setConfirmDelete(false);
+                } finally {
+                    setIsDeleting(false);
                 }
             };
 
@@ -864,16 +899,275 @@
                             )}
                         </div>
 
+                        {confirmDelete ? (
+                            <div className="p-6 border-t border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-500/10 flex items-center gap-3 shrink-0">
+                                <div className="flex-1 text-xs font-bold text-red-700 dark:text-red-400">Delete {bot.name}? Trade history is kept, but this stops it from loading on the next worker restart.</div>
+                                <button onClick={() => setConfirmDelete(false)} disabled={isDeleting}
+                                    className="px-4 h-11 rounded-xl font-bold text-sm bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors disabled:opacity-50">
+                                    No
+                                </button>
+                                <button onClick={handleDelete} disabled={isDeleting}
+                                    className="px-4 h-11 rounded-xl font-bold text-sm bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-50">
+                                    {isDeleting ? 'Deleting...' : 'Yes, delete'}
+                                </button>
+                            </div>
+                        ) : (
+                            <div className="p-6 border-t border-slate-200 dark:border-zinc-800 flex items-center gap-3 shrink-0">
+                                <button onClick={handleDelete} title="Delete bot" className="w-12 h-11 shrink-0 rounded-xl flex items-center justify-center bg-red-100 dark:bg-red-500/10 text-red-600 dark:text-red-500 hover:bg-red-200 dark:hover:bg-red-500/20 transition-colors">
+                                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                                </button>
+                                <button onClick={onClose} className="flex-1 h-11 rounded-xl font-bold text-sm bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors">
+                                    Cancel
+                                </button>
+                                <button onClick={handleSave} disabled={isLoading || isSaving || !form}
+                                    className="flex-1 h-11 rounded-xl font-bold text-sm bg-brand-purple hover:bg-indigo-500 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+                                    {isSaving ? 'Saving...' : 'Save Changes'}
+                                </button>
+                            </div>
+                        )}
+                    </div>
+                </>
+            );
+        };
+
+        // --- CREATE BOT DRAWER ---
+        const _CREATE_BOT_DEFAULTS = {
+            name: '', symbol: '', strategy: 'EMA_CROSS_V1',
+            investment_amount: 250, stop_loss_pct: 0.5, take_profit_pct: 1.0,
+            leverage: 5, auto_compound: true, max_hold_minutes: null,
+            grid_lower: '', grid_upper: '', grids: 20,
+            fast_period: 9, slow_period: 21,
+            rsi_period: 14, atr_period: 14, rsi_oversold: 40, rsi_overbought: 60,
+            period: 20, num_std: 2.0,
+        };
+
+        const CreateBotDrawer = ({ open, onClose, onCreated, showToast }) => {
+            const [form, setForm] = useState(_CREATE_BOT_DEFAULTS);
+            const [isCreating, setIsCreating] = useState(false);
+
+            useEffect(() => {
+                if (open) setForm(_CREATE_BOT_DEFAULTS);
+            }, [open]);
+
+            if (!open) return null;
+
+            const setField = (key, value) => setForm(prev => ({ ...prev, [key]: value }));
+            const inputCls = "w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-800 rounded-xl px-4 py-2.5 text-sm text-slate-900 dark:text-white outline-none focus:border-brand-purple transition-colors";
+
+            const strategyParamsFor = (strategy) => {
+                switch (strategy) {
+                    case 'EMA_CROSS_V1':   return { fast_period: parseInt(form.fast_period, 10), slow_period: parseInt(form.slow_period, 10) };
+                    case 'SCALPER_PRO_V1': return {
+                        rsi_period: parseInt(form.rsi_period, 10), atr_period: parseInt(form.atr_period, 10),
+                        rsi_oversold: parseFloat(form.rsi_oversold), rsi_overbought: parseFloat(form.rsi_overbought),
+                    };
+                    case 'BOLLINGER_V1':   return { period: parseInt(form.period, 10), num_std: parseFloat(form.num_std) };
+                    default:               return {};
+                }
+            };
+
+            const handleCreate = async () => {
+                const symbol = form.symbol.trim().toUpperCase();
+                if (!symbol) { showToast('Enter a symbol (e.g. ARBUSDC)'); return; }
+                setIsCreating(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/bots', {
+                        method: 'POST',
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({
+                            name: form.name.trim() || null,
+                            symbol,
+                            strategy: form.strategy,
+                            investment_amount: parseFloat(form.investment_amount),
+                            stop_loss_pct: parseFloat(form.stop_loss_pct),
+                            take_profit_pct: parseFloat(form.take_profit_pct),
+                            leverage: parseFloat(form.leverage),
+                            auto_compound: !!form.auto_compound,
+                            max_hold_minutes: form.max_hold_minutes === null ? null : parseInt(form.max_hold_minutes, 10),
+                            grid_lower: form.strategy === 'GRID_V1' && form.grid_lower !== '' ? parseFloat(form.grid_lower) : null,
+                            grid_upper: form.strategy === 'GRID_V1' && form.grid_upper !== '' ? parseFloat(form.grid_upper) : null,
+                            grids: parseInt(form.grids, 10),
+                            strategy_params: strategyParamsFor(form.strategy),
+                        }),
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (res.ok) {
+                        showToast(data.message || `${data.name} created`);
+                        onCreated();
+                        onClose();
+                    } else if (res.status === 401 || res.status === 403) {
+                        showToast('Failed to create bot: set the Internal API Key first (top-right key icon).');
+                    } else {
+                        showToast(data.detail || 'Failed to create bot');
+                    }
+                } catch (err) {
+                    console.error("Create bot error:", err);
+                    showToast('Error connecting to API');
+                } finally {
+                    setIsCreating(false);
+                }
+            };
+
+            return (
+                <>
+                    <div className="fixed inset-0 bg-slate-900/20 dark:bg-black/60 backdrop-blur-sm z-[90]" onClick={onClose}></div>
+                    <div className="fixed top-0 right-0 bottom-0 w-full max-w-[420px] bg-white dark:bg-[#0a0a0c] border-l border-slate-200 dark:border-zinc-800 z-[100] flex flex-col shadow-2xl">
+                        <div className="p-6 border-b border-slate-200 dark:border-zinc-800 shrink-0">
+                            <h2 className="text-lg font-bold text-slate-900 dark:text-white leading-tight">Create Bot</h2>
+                            <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5">New bots start Paused. Restart the trading engine to load it, then Start it from Bot Center.</p>
+                        </div>
+
+                        <div className="flex-1 overflow-y-auto p-6 space-y-5 no-scrollbar">
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Strategy</label>
+                                <ThemedSelect
+                                    value={form.strategy}
+                                    onChange={v => setField('strategy', v)}
+                                    className="w-full justify-between"
+                                    options={[
+                                        { value: 'EMA_CROSS_V1',   label: 'EMA Trend (Crossover)' },
+                                        { value: 'GRID_V1',        label: 'Grid Trader (Mean Reversion)' },
+                                        { value: 'SCALPER_PRO_V1', label: 'Scalper Pro (RSI + ATR)' },
+                                        { value: 'BOLLINGER_V1',   label: 'Bollinger Bands (Mean Reversion)' },
+                                    ]}
+                                />
+                            </div>
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Symbol</label>
+                                <input type="text" value={form.symbol} placeholder="e.g. ARBUSDC"
+                                    onChange={e => setField('symbol', e.target.value.toUpperCase())} className={inputCls + " uppercase"} />
+                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">Must be a real Binance Futures pair — checked when you create the bot.</p>
+                            </div>
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Bot Name <span className="font-normal text-slate-400">(optional)</span></label>
+                                <input type="text" value={form.name} placeholder="Auto-generated if left blank"
+                                    onChange={e => setField('name', e.target.value)} className={inputCls} />
+                            </div>
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Investment Amount</label>
+                                <div className="relative">
+                                    <span className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500">$</span>
+                                    <input type="number" value={form.investment_amount}
+                                        onChange={e => setField('investment_amount', e.target.value)} className={inputCls + " pl-8"} />
+                                </div>
+                            </div>
+
+                            {form.strategy === 'EMA_CROSS_V1' && (
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Fast EMA Period</label>
+                                        <input type="number" value={form.fast_period}
+                                            onChange={e => setField('fast_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Slow EMA Period</label>
+                                        <input type="number" value={form.slow_period}
+                                            onChange={e => setField('slow_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                </div>
+                            )}
+
+                            {form.strategy === 'GRID_V1' && (
+                                <>
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <div>
+                                            <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Grid Lower <span className="font-normal text-slate-400">(optional)</span></label>
+                                            <input type="number" value={form.grid_lower} placeholder="Auto (±20% of price)"
+                                                onChange={e => setField('grid_lower', e.target.value)} className={inputCls} />
+                                        </div>
+                                        <div>
+                                            <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Grid Upper <span className="font-normal text-slate-400">(optional)</span></label>
+                                            <input type="number" value={form.grid_upper} placeholder="Auto (±20% of price)"
+                                                onChange={e => setField('grid_upper', e.target.value)} className={inputCls} />
+                                        </div>
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Number of Grids</label>
+                                        <input type="number" value={form.grids}
+                                            onChange={e => setField('grids', e.target.value)} className={inputCls} />
+                                    </div>
+                                </>
+                            )}
+
+                            {form.strategy === 'SCALPER_PRO_V1' && (
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Period</label>
+                                        <input type="number" value={form.rsi_period}
+                                            onChange={e => setField('rsi_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">ATR Period</label>
+                                        <input type="number" value={form.atr_period}
+                                            onChange={e => setField('atr_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Oversold</label>
+                                        <input type="number" value={form.rsi_oversold}
+                                            onChange={e => setField('rsi_oversold', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Overbought</label>
+                                        <input type="number" value={form.rsi_overbought}
+                                            onChange={e => setField('rsi_overbought', e.target.value)} className={inputCls} />
+                                    </div>
+                                </div>
+                            )}
+
+                            {form.strategy === 'BOLLINGER_V1' && (
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">BB Period</label>
+                                        <input type="number" value={form.period}
+                                            onChange={e => setField('period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Std Dev Multiplier</label>
+                                        <input type="number" step="0.1" value={form.num_std}
+                                            onChange={e => setField('num_std', e.target.value)} className={inputCls} />
+                                    </div>
+                                </div>
+                            )}
+
+                            <div className="grid grid-cols-2 gap-4">
+                                <div>
+                                    <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Stop Loss %</label>
+                                    <input type="number" value={form.stop_loss_pct}
+                                        onChange={e => setField('stop_loss_pct', e.target.value)} className={inputCls} />
+                                </div>
+                                <div>
+                                    <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Take Profit %</label>
+                                    <input type="number" value={form.take_profit_pct}
+                                        onChange={e => setField('take_profit_pct', e.target.value)} className={inputCls} />
+                                </div>
+                            </div>
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Leverage</label>
+                                <div className="relative">
+                                    <input type="number" value={form.leverage}
+                                        onChange={e => setField('leverage', e.target.value)} className={inputCls + " pr-8"} />
+                                    <span className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500">x</span>
+                                </div>
+                            </div>
+                            <div className="flex items-center justify-between p-4 bg-slate-50 dark:bg-zinc-900/30 border border-slate-200 dark:border-zinc-800 rounded-xl">
+                                <div>
+                                    <div className="text-sm font-bold text-slate-900 dark:text-white">Auto-compound profits</div>
+                                    <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5">Reinvest profits into position sizing</div>
+                                </div>
+                                <button onClick={() => setField('auto_compound', !form.auto_compound)}
+                                    className={`w-11 h-6 rounded-full relative transition-colors ${form.auto_compound ? 'bg-brand-purple' : 'bg-slate-300 dark:bg-zinc-700'}`}>
+                                    <span className={`absolute top-1 w-4 h-4 bg-white rounded-full transition-transform ${form.auto_compound ? 'left-6' : 'left-1'}`}></span>
+                                </button>
+                            </div>
+                        </div>
+
                         <div className="p-6 border-t border-slate-200 dark:border-zinc-800 flex items-center gap-3 shrink-0">
-                            <button onClick={() => { showToast(`${bot.name} deleted`); onClose(); }} className="w-12 h-11 shrink-0 rounded-xl flex items-center justify-center bg-red-100 dark:bg-red-500/10 text-red-600 dark:text-red-500 hover:bg-red-200 dark:hover:bg-red-500/20 transition-colors">
-                                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
-                            </button>
                             <button onClick={onClose} className="flex-1 h-11 rounded-xl font-bold text-sm bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors">
                                 Cancel
                             </button>
-                            <button onClick={handleSave} disabled={isLoading || isSaving || !form}
-                                className="flex-1 h-11 rounded-xl font-bold text-sm bg-brand-purple hover:bg-indigo-500 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
-                                {isSaving ? 'Saving...' : 'Save Changes'}
+                            <button onClick={handleCreate} disabled={isCreating}
+                                className="flex-1 h-11 rounded-xl font-bold text-sm bg-brand-green hover:bg-emerald-400 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+                                {isCreating ? 'Creating...' : 'Create Bot'}
                             </button>
                         </div>
                     </div>
@@ -1746,7 +2040,7 @@
         };
 
         // --- NEW TAB: BOT CENTER ---
-        const TabBotCenter = ({ showToast, onOpenSettings, onOpenTrades }) => {
+        const TabBotCenter = ({ showToast, onOpenSettings, onOpenTrades, onOpenCreateBot }) => {
             const [summary, setSummary] = useState(null);
 
             useEffect(() => {
@@ -1781,7 +2075,7 @@
                                 <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
                                 Export
                             </button>
-                            <button className="px-4 py-2 rounded-xl bg-brand-green hover:bg-emerald-400 text-white text-sm font-bold shadow-lg shadow-emerald-500/20 transition-colors flex items-center gap-2">
+                            <button onClick={onOpenCreateBot} className="px-4 py-2 rounded-xl bg-brand-green hover:bg-emerald-400 text-white text-sm font-bold shadow-lg shadow-emerald-500/20 transition-colors flex items-center gap-2">
                                 <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v16m8-8H4"/></svg>
                                 Create Bot
                             </button>
@@ -2984,6 +3278,7 @@
             const [killModal, setKillModal] = useState(false);
             const [settingsBot, setSettingsBot] = useState(null);
             const [tradesBot, setTradesBot] = useState(null);
+            const [createBotOpen, setCreateBotOpen] = useState(false);
             const [toast, setToast] = useState({ visible: false, msg: '' });
             const [theme, setTheme] = useState('dark');
 
@@ -3133,7 +3428,7 @@
                 switch(activeTab) {
                     case 'Dashboard': return <TabDashboard />;
                     case 'Market Overview': return <TabMarketOverview theme={theme} customSymbols={customWatchlistSymbols} />;
-                    case 'Bot Center': return <TabBotCenter showToast={showToast} onOpenSettings={setSettingsBot} onOpenTrades={setTradesBot} />;
+                    case 'Bot Center': return <TabBotCenter showToast={showToast} onOpenSettings={setSettingsBot} onOpenTrades={setTradesBot} onOpenCreateBot={() => setCreateBotOpen(true)} />;
                     case 'Positions': return <TabPositions showToast={showToast} onOpenSettings={setSettingsBot} prices={prices} />;
                     case 'Orders':    return <TabOrders />;
                     case 'Strategies':return <TabStrategies />;
@@ -3182,12 +3477,20 @@
                         bot={settingsBot}
                         onClose={() => setSettingsBot(null)}
                         onSave={() => showToast('Settings saved successfully')}
+                        onDeleted={() => {}}
                         showToast={showToast}
                     />
 
                     {tradesBot && (
                         <BotTradesModal bot={tradesBot} onClose={() => setTradesBot(null)} />
                     )}
+
+                    <CreateBotDrawer
+                        open={createBotOpen}
+                        onClose={() => setCreateBotOpen(false)}
+                        onCreated={() => {}}
+                        showToast={showToast}
+                    />
 
                     {killModal && (
                         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/20 dark:bg-black/80 backdrop-blur-sm px-4">

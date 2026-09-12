@@ -10,6 +10,7 @@ from database.models.execution import OrderExecution
 from database.models.position import Position
 from database.models.watchlist import WatchlistSymbol
 from database.models.note import Note
+from database.models.bot import Bot
 from database.models.live_price import LivePrice
 from database.models.daily_equity import DailyEquitySnapshot
 from core.models.events import CandleEvent
@@ -413,5 +414,52 @@ class TradingRepository:
         if note is None:
             return False
         await self.session.delete(note)
+        await self.session.commit()
+        return True
+
+    # ------------------------------------------------------------------
+    # Bots (dashboard-created bot definitions -- see database/models/bot.py)
+    # ------------------------------------------------------------------
+    async def list_bots(self) -> List[Bot]:
+        result = await self.session.execute(select(Bot).order_by(Bot.id))
+        return list(result.scalars().all())
+
+    async def get_bot(self, bot_id: int) -> Optional[Bot]:
+        return await self.session.get(Bot, bot_id)
+
+    async def create_bot(
+        self, name: str, symbol: str, strategy_id: str,
+        icon_str: Optional[str], badge_color: Optional[str],
+        strategy_params: Optional[dict],
+    ) -> Bot:
+        bot = Bot(
+            name=name, symbol=symbol, strategy_id=strategy_id,
+            icon_str=icon_str, badge_color=badge_color,
+            strategy_params=strategy_params,
+        )
+        self.session.add(bot)
+        await self.session.commit()
+        await self.session.refresh(bot)
+        return bot
+
+    async def has_open_position(self, bot_id: int) -> bool:
+        result = await self.session.execute(
+            text("SELECT 1 FROM positions WHERE bot_id = :bot_id AND status = 'OPEN' LIMIT 1"),
+            {"bot_id": bot_id},
+        )
+        return result.first() is not None
+
+    async def delete_bot(self, bot_id: int) -> bool:
+        """
+        Removes the bot's identity/config/status rows. Deliberately leaves
+        positions and order_executions untouched -- a deleted bot's trade
+        history should stay queryable, not disappear with it.
+        """
+        bot = await self.session.get(Bot, bot_id)
+        if bot is None:
+            return False
+        await self.session.execute(text("DELETE FROM bot_configs WHERE bot_id = :bot_id"), {"bot_id": bot_id})
+        await self.session.execute(text("DELETE FROM bot_status WHERE bot_id = :bot_id"), {"bot_id": bot_id})
+        await self.session.delete(bot)
         await self.session.commit()
         return True

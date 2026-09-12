@@ -11,6 +11,9 @@ from market_data.adapters.binance_symbol_validator import is_well_formed_symbol
     ("SOLUSDT", True),
     ("DOTUSDT", True),
     ("MATICUSDT", True),  # well-formed even though it doesn't exist on testnet
+    ("BNBUSDC", True),     # USDC-margined pairs are also valid (top-50 roster)
+    ("1000SHIBUSDC", True),
+    ("BTCUSD", False),     # USD alone isn't a supported quote asset
     ("A", False),
     ("USDT", False),      # no base asset at all
     ("BTC", False),       # missing USDT suffix

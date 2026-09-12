@@ -24,9 +24,6 @@ from core.logging import setup_logger
 
 logger = setup_logger("Bootstrap")
 
-# Must match apps/api/api_server.py's BOT_METADATA ids.
-_KNOWN_BOT_IDS = list(range(1, 56))
-
 
 def run_migrations() -> None:
     # Shelled out to the `alembic` CLI rather than calling
@@ -53,7 +50,11 @@ async def seed_defaults() -> None:
             VALUES ('min_signal_confidence', 0.80)
             ON CONFLICT (key) DO NOTHING
         """))
-        for bot_id in _KNOWN_BOT_IDS:
+        # bots is seeded by the add_bots_table migration (and grows from
+        # there via the dashboard's Create Bot screen), so read the known
+        # bot ids from it directly rather than a hardcoded range here.
+        bot_ids = (await session.execute(text("SELECT id FROM bots"))).scalars().all()
+        for bot_id in bot_ids:
             await session.execute(text("""
                 INSERT INTO bot_status (bot_id, status, updated_at)
                 VALUES (:bot_id, 'Running', NOW())
