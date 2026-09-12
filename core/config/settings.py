@@ -35,8 +35,9 @@ class Settings(BaseSettings):
     # by this cap whenever other bots already held all 6 slots (confirmed
     # live: Scalper Pro BTC generated 9 real signals over 8 hours, several
     # above the 80% confidence threshold, and every single one was blocked
-    # here since exactly 6 positions were already open each time).
-    MAX_CONCURRENT_POSITIONS: int = 12
+    # here since exactly 6 positions were already open each time). Raised
+    # again to 15 to let even more of the 19 bots hold a position at once.
+    MAX_CONCURRENT_POSITIONS: int = 15
     MAX_AGGREGATE_NOTIONAL_PCT: float = 0.50
     MAX_DAILY_DRAWDOWN_PCT: float = 0.05
 
