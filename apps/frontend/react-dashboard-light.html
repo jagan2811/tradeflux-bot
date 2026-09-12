@@ -1474,16 +1474,25 @@
                 }
             });
 
+            const totalCount   = bots.length;
+            const runningCount = bots.filter(b => b.status === 'Running').length;
+            const pausedCount  = bots.filter(b => b.status === 'Paused').length;
+            const stoppedCount = bots.filter(b => b.status === 'Stopped').length;
+
+            const FilterCountBadge = ({ count, active }) => (
+                <span className={`text-[11px] font-bold px-1.5 py-0.5 rounded-md ${active ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-zinc-700 text-slate-600 dark:text-zinc-300'}`}>{count}</span>
+            );
+
             return (
                 <div className="flex flex-col gap-6 w-full">
                     {/* Filter & Search Bar Area */}
                     <div className="flex flex-col gap-4">
                         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                             <div className="flex flex-wrap items-center gap-2">
-                                <button onClick={() => setStatusFilter('All Bots')} className={`px-4 py-2 text-sm font-bold rounded-lg outline-none transition-colors flex items-center gap-2 ${statusFilter === 'All Bots' ? 'bg-emerald-500 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-white hover:bg-slate-50 dark:hover:bg-zinc-900/50'}`}>All Bots</button>
-                                <button onClick={() => setStatusFilter('Running')} className={`px-4 py-2 text-sm font-medium rounded-lg outline-none transition-colors flex items-center gap-2 ${statusFilter === 'Running' ? 'bg-zinc-800 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-white hover:bg-slate-50 dark:hover:bg-zinc-900/50'}`}>Running</button>
-                                <button onClick={() => setStatusFilter('Paused')} className={`px-4 py-2 text-sm font-medium rounded-lg outline-none transition-colors flex items-center gap-2 ${statusFilter === 'Paused' ? 'bg-zinc-800 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-white hover:bg-slate-50 dark:hover:bg-zinc-900/50'}`}>Paused</button>
-                                <button onClick={() => setStatusFilter('Stopped')} className={`px-4 py-2 text-sm font-medium rounded-lg outline-none transition-colors flex items-center gap-2 ${statusFilter === 'Stopped' ? 'bg-zinc-800 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-white hover:bg-slate-50 dark:hover:bg-zinc-900/50'}`}>Stopped</button>
+                                <button onClick={() => setStatusFilter('All Bots')} className={`px-4 py-2 text-sm font-bold rounded-lg outline-none transition-colors flex items-center gap-2 ${statusFilter === 'All Bots' ? 'bg-emerald-500 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-white hover:bg-slate-50 dark:hover:bg-zinc-900/50'}`}>All Bots <FilterCountBadge count={totalCount} active={statusFilter === 'All Bots'} /></button>
+                                <button onClick={() => setStatusFilter('Running')} className={`px-4 py-2 text-sm font-medium rounded-lg outline-none transition-colors flex items-center gap-2 ${statusFilter === 'Running' ? 'bg-zinc-800 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-white hover:bg-slate-50 dark:hover:bg-zinc-900/50'}`}>Running <FilterCountBadge count={runningCount} active={statusFilter === 'Running'} /></button>
+                                <button onClick={() => setStatusFilter('Paused')} className={`px-4 py-2 text-sm font-medium rounded-lg outline-none transition-colors flex items-center gap-2 ${statusFilter === 'Paused' ? 'bg-zinc-800 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-white hover:bg-slate-50 dark:hover:bg-zinc-900/50'}`}>Paused <FilterCountBadge count={pausedCount} active={statusFilter === 'Paused'} /></button>
+                                <button onClick={() => setStatusFilter('Stopped')} className={`px-4 py-2 text-sm font-medium rounded-lg outline-none transition-colors flex items-center gap-2 ${statusFilter === 'Stopped' ? 'bg-zinc-800 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-white hover:bg-slate-50 dark:hover:bg-zinc-900/50'}`}>Stopped <FilterCountBadge count={stoppedCount} active={statusFilter === 'Stopped'} /></button>
                             </div>
                             <div className="flex items-center gap-3 w-full lg:w-auto">
                                 <div className="relative w-full lg:w-64">
