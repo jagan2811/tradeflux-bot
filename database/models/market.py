@@ -1,6 +1,6 @@
 from sqlalchemy import Column, String, Float, DateTime, Boolean
-from datetime import datetime
 from database.models.orm_base import Base
+from core.time_utils import utcnow
 
 class Candlestick(Base):
     """
@@ -11,7 +11,7 @@ class Candlestick(Base):
     
     # Composite primary key setup tailored for time-series data
     symbol = Column(String(20), primary_key=True, index=True)
-    timestamp = Column(DateTime, primary_key=True, default=datetime.utcnow)
+    timestamp = Column(DateTime, primary_key=True, default=utcnow)
     interval = Column(String(5), primary_key=True)
     
     open = Column(Float, nullable=False)

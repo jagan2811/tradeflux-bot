@@ -1,8 +1,8 @@
 from sqlalchemy import Column, String, Float, DateTime, Integer, Boolean, Enum as SQLEnum
-from datetime import datetime
 
 from database.models.orm_base import Base
 from core.models.enums import PositionSide, PositionStatus
+from core.time_utils import utcnow
 
 
 class Position(Base):
@@ -58,6 +58,6 @@ class Position(Base):
     # OrderManager.update_take_profit).
     pending_take_profit_price = Column(Float, nullable=True)
 
-    opened_at = Column(DateTime, default=datetime.utcnow)
+    opened_at = Column(DateTime, default=utcnow)
     closed_at = Column(DateTime, nullable=True)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)

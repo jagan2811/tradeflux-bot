@@ -1,7 +1,7 @@
 from sqlalchemy import Column, Integer, Text, DateTime
-from datetime import datetime
 
 from database.models.orm_base import Base
+from core.time_utils import utcnow
 
 
 class Note(Base):
@@ -15,5 +15,5 @@ class Note(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     content = Column(Text, nullable=False)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
-    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=utcnow)
+    updated_at = Column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)

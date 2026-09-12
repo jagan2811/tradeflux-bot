@@ -5,7 +5,7 @@ Revises: c3d8f2a5e6b1
 Create Date: 2026-09-12 11:00:00.000000
 """
 from typing import Sequence, Union
-from datetime import datetime
+from datetime import datetime, timezone
 
 from alembic import op
 import sqlalchemy as sa
@@ -102,7 +102,7 @@ def upgrade() -> None:
         sa.column('badge_color', sa.String),
         sa.column('created_at', sa.DateTime),
     )
-    seeded_at = datetime.utcnow()
+    seeded_at = datetime.now(timezone.utc).replace(tzinfo=None)
     op.bulk_insert(bots_table, [
         {
             "id": bot_id, "name": name, "symbol": symbol, "strategy_id": strategy_id,

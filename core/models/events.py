@@ -3,13 +3,14 @@ from datetime import datetime
 from typing import Optional
 
 from core.models.enums import OrderSide, OrderStatus, OrderType
+from core.time_utils import utcnow
 
 class MarketTick(BaseModel):
     """Real-time top-of-book or last trade price update."""
     symbol: str
     price: float
     volume: Optional[float] = 0.0
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=utcnow)
 
 class CandleEvent(BaseModel):
     """Aggregated OHLCV candlestick data."""
@@ -40,7 +41,7 @@ class SignalEvent(BaseModel):
     # brackets as before — see OrderManager._place_exit_brackets.
     take_profit_price: Optional[float] = None
     stop_loss_price: Optional[float] = None
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=utcnow)
 
 class ExecutionReportEvent(BaseModel):
     """Callback payload from the broker confirming order state changes."""
@@ -53,11 +54,11 @@ class ExecutionReportEvent(BaseModel):
     average_price: float
     commission_paid: float = 0.0
     commission_asset: Optional[str] = None
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=utcnow)
 
 class BotCommandEvent(BaseModel):
     """Internal system event for starting, stopping, or updating a bot."""
     bot_id: int
     command: str  # e.g., "START", "PAUSE", "STOP", "UPDATE_CONFIG"
     payload: Optional[dict] = None
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=utcnow)

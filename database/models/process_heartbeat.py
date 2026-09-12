@@ -1,7 +1,7 @@
 from sqlalchemy import Column, String, DateTime
-from datetime import datetime
 
 from database.models.orm_base import Base
+from core.time_utils import utcnow
 
 
 class ProcessHeartbeat(Base):
@@ -20,5 +20,5 @@ class ProcessHeartbeat(Base):
 
     process_name = Column(String(50), primary_key=True)
     instance_id = Column(String(36), nullable=False)
-    started_at = Column(DateTime, nullable=False, default=datetime.utcnow)
-    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    started_at = Column(DateTime, nullable=False, default=utcnow)
+    updated_at = Column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)

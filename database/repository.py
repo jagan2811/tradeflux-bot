@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from typing import List, Optional, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +16,7 @@ from database.models.daily_equity import DailyEquitySnapshot
 from core.models.events import CandleEvent
 from core.models.enums import OrderStatus, OrderType, PositionStatus
 from core.logging import setup_logger
+from core.time_utils import utcnow
 
 _DEFAULT_BOT_CONFIG = {
     "investment_amount": 10000.0,
@@ -89,7 +90,7 @@ class TradingRepository:
         return result.scalar_one_or_none()
 
     async def update_order(self, client_order_id: str, **fields) -> None:
-        fields["updated_at"] = datetime.utcnow()
+        fields["updated_at"] = utcnow()
         await self.session.execute(
             sa_update(OrderExecution)
             .where(OrderExecution.client_order_id == client_order_id)
@@ -125,7 +126,7 @@ class TradingRepository:
         and tripped monitor_loop's "reconciliation may be hung" false
         alarm after just 2 minutes, even though nothing was wrong.
         """
-        cutoff = datetime.utcnow() - timedelta(seconds=older_than_seconds)
+        cutoff = utcnow() - timedelta(seconds=older_than_seconds)
         result = await self.session.execute(
             select(OrderExecution).where(
                 OrderExecution.created_at < cutoff,
@@ -169,7 +170,7 @@ class TradingRepository:
         resolved promptly. Omitting this parameter (None) reconciles
         every eligible order unconditionally, as before.
         """
-        cutoff = datetime.utcnow() - timedelta(seconds=older_than_seconds)
+        cutoff = utcnow() - timedelta(seconds=older_than_seconds)
         conditions = [
             OrderExecution.created_at < cutoff,
             OrderExecution.status.in_(
@@ -177,7 +178,7 @@ class TradingRepository:
             ),
         ]
         if recheck_interval_seconds is not None:
-            recheck_cutoff = datetime.utcnow() - timedelta(seconds=recheck_interval_seconds)
+            recheck_cutoff = utcnow() - timedelta(seconds=recheck_interval_seconds)
             conditions.append(
                 or_(
                     OrderExecution.last_checked_at.is_(None),
@@ -270,7 +271,7 @@ class TradingRepository:
         return position
 
     async def update_position(self, position_id: int, **fields) -> None:
-        fields["updated_at"] = datetime.utcnow()
+        fields["updated_at"] = utcnow()
         await self.session.execute(
             sa_update(Position).where(Position.id == position_id).values(**fields)
         )
@@ -282,8 +283,8 @@ class TradingRepository:
             return
         position.realized_pnl += realized_pnl_delta
         position.status = PositionStatus.CLOSED
-        position.closed_at = datetime.utcnow()
-        position.updated_at = datetime.utcnow()
+        position.closed_at = utcnow()
+        position.updated_at = utcnow()
         await self.session.commit()
 
     async def get_realized_pnl_summary(self) -> float:
@@ -330,7 +331,7 @@ class TradingRepository:
         if row is None:
             return None
         price, updated_at = row
-        if (datetime.utcnow() - updated_at).total_seconds() > max_age_seconds:
+        if (utcnow() - updated_at).total_seconds() > max_age_seconds:
             return None
         return float(price)
 
@@ -447,7 +448,7 @@ class TradingRepository:
         if note is None:
             return None
         note.content = content
-        note.updated_at = datetime.utcnow()
+        note.updated_at = utcnow()
         await self.session.commit()
         await self.session.refresh(note)
         return note

@@ -1,7 +1,7 @@
 from sqlalchemy import Column, String, DateTime
-from datetime import datetime
 
 from database.models.orm_base import Base
+from core.time_utils import utcnow
 
 
 class WatchlistSymbol(Base):
@@ -15,4 +15,4 @@ class WatchlistSymbol(Base):
     __tablename__ = "watchlist_symbols"
 
     symbol = Column(String(20), primary_key=True)
-    added_at = Column(DateTime, default=datetime.utcnow)
+    added_at = Column(DateTime, default=utcnow)

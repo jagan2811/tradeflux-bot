@@ -6,7 +6,7 @@ reachable (see tests/conftest.py) — run `docker-compose up -d timescaledb`
 and `python scripts/bootstrap_db.py` first to exercise this for real.
 """
 import asyncio
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import text
@@ -14,6 +14,7 @@ from sqlalchemy import text
 from core.exceptions import ExecutionError, ReduceOnlyRejectedError
 from core.models.enums import OrderSide, OrderType, OrderStatus, ExitReason, PositionSide, PositionStatus
 from core.models.events import SignalEvent, ExecutionReportEvent
+from core.time_utils import utcnow
 from database.repository import TradingRepository
 from execution.brokers.paper_broker import PaperBrokerClient
 from execution.oms.order_manager import OrderManager
@@ -751,7 +752,7 @@ async def test_get_stale_orders_ignores_legitimately_resting_conditional_orders(
     MARKET order (which should fill within seconds) is actually stale.
     """
     repo = TradingRepository(db_session)
-    old_time = datetime.utcnow() - timedelta(seconds=999)
+    old_time = utcnow() - timedelta(seconds=999)
 
     await repo.create_pending_order({
         "client_order_id": "TEST_STALE_RESTING_LIMIT",
@@ -885,7 +886,7 @@ async def test_resolve_stale_orders_catches_a_silently_filled_resting_bracket(om
     # and stub the broker to report it as FILLED (as if it triggered on
     # the exchange while this process wasn't listening).
     repo = TradingRepository(db_session)
-    old_time = datetime.utcnow() - timedelta(seconds=999)
+    old_time = utcnow() - timedelta(seconds=999)
     await db_session.execute(text(
         "UPDATE order_executions SET created_at = :t WHERE client_order_id = :cid"
     ), {"t": old_time, "cid": tp_client_order_id})
@@ -947,7 +948,7 @@ async def test_resolve_stale_orders_requires_repeated_misses_before_expiring_an_
     sl_client_order_id = f"NXS_EXIT_{snap.id}_SL"
 
     repo = TradingRepository(db_session)
-    old_time = datetime.utcnow() - timedelta(seconds=999)
+    old_time = utcnow() - timedelta(seconds=999)
     await db_session.execute(text(
         "UPDATE order_executions SET created_at = :t WHERE client_order_id = :cid"
     ), {"t": old_time, "cid": sl_client_order_id})
@@ -999,7 +1000,7 @@ async def test_resolve_stale_orders_never_treats_a_failed_check_as_a_miss(om, db
     sl_client_order_id = f"NXS_EXIT_{snap.id}_SL"
 
     repo = TradingRepository(db_session)
-    old_time = datetime.utcnow() - timedelta(seconds=999)
+    old_time = utcnow() - timedelta(seconds=999)
     await db_session.execute(text(
         "UPDATE order_executions SET created_at = :t WHERE client_order_id = :cid"
     ), {"t": old_time, "cid": sl_client_order_id})
@@ -1042,7 +1043,7 @@ async def test_resolve_stale_orders_backs_off_once_an_order_is_confirmed_resting
     sl_client_order_id = f"NXS_EXIT_{snap.id}_SL"
 
     repo = TradingRepository(db_session)
-    old_time = datetime.utcnow() - timedelta(seconds=999)
+    old_time = utcnow() - timedelta(seconds=999)
     await db_session.execute(text(
         "UPDATE order_executions SET created_at = :t WHERE client_order_id = :cid"
     ), {"t": old_time, "cid": sl_client_order_id})

@@ -1,6 +1,6 @@
 from sqlalchemy import Column, String, Float, DateTime
-from datetime import datetime
 from database.models.orm_base import Base
+from core.time_utils import utcnow
 
 
 class LivePrice(Base):
@@ -16,4 +16,4 @@ class LivePrice(Base):
 
     symbol = Column(String(20), primary_key=True)
     price = Column(Float, nullable=False)
-    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)

@@ -1,7 +1,7 @@
 from sqlalchemy import Column, String, Boolean, DateTime, Integer
-from datetime import datetime
 
 from database.models.orm_base import Base
+from core.time_utils import utcnow
 
 
 class SystemFlag(Base):
@@ -26,4 +26,4 @@ class BotStatus(Base):
 
     bot_id = Column(Integer, primary_key=True)
     status = Column(String(10), nullable=False, default="Running")
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)

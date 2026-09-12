@@ -1,13 +1,13 @@
 import asyncio
 import inspect
 import time
-from datetime import datetime
 from typing import Dict, List, Optional
 
 import httpx
 from sqlalchemy import text
 
 from core.config.settings import settings
+from core.time_utils import utcnow, utcfromtimestamp
 from core.logging import setup_logger, enable_dashboard_notifications
 from core.exceptions import DataQualityError
 from core.models.events import CandleEvent, SignalEvent
@@ -409,7 +409,7 @@ class TradingEngine:
                     repo = TradingRepository(session)
                     open_positions = await repo.list_open_positions()
 
-                now = datetime.utcnow()
+                now = utcnow()
                 for position in open_positions:
                     async with AsyncSessionLocal() as session:
                         repo = TradingRepository(session)
@@ -580,7 +580,7 @@ class TradingEngine:
                         open=open_, high=high, low=low, close=close,
                         volume=volume,
                         is_closed=True,
-                        timestamp=datetime.utcfromtimestamp(kline.get("T", 0) / 1000.0),
+                        timestamp=utcfromtimestamp(kline.get("T", 0) / 1000.0),
                     )
 
                     await self.aggregator.add_candle(candle_event)

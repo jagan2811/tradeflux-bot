@@ -1,8 +1,8 @@
 from sqlalchemy import Column, String, Float, DateTime, Integer, Enum as SQLEnum
-from datetime import datetime
 
 from database.models.orm_base import Base
 from core.models.enums import OrderSide, OrderStatus, OrderType
+from core.time_utils import utcnow
 
 class OrderExecution(Base):
     """SQLAlchemy model for tracking order lifecycle and trade executions."""
@@ -75,5 +75,5 @@ class OrderExecution(Base):
     # load that occasionally triggered rate-limiting in the first place.
     last_checked_at = Column(DateTime, nullable=True)
 
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)

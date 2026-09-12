@@ -1,7 +1,7 @@
 from sqlalchemy import Column, Integer, String, DateTime, JSON
-from datetime import datetime
 
 from database.models.orm_base import Base
+from core.time_utils import utcnow
 
 
 class Bot(Base):
@@ -32,4 +32,4 @@ class Bot(Base):
     # takes a different set of knobs. trading_engine.py filters this
     # against each class's actual constructor signature before use.
     strategy_params = Column(JSON, nullable=True)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    created_at = Column(DateTime, nullable=False, default=utcnow)

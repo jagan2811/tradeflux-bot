@@ -1,10 +1,11 @@
-from datetime import date, datetime
+from datetime import date
 from typing import Dict, Optional, Tuple
 
 from core.config.settings import settings
 from core.exceptions import RiskViolationError, ExecutionError, OrderNotFoundError, ReduceOnlyRejectedError
 from core.logging import setup_logger, notify
 from core.alerting import send_alert
+from core.time_utils import utcnow
 from core.models.enums import OrderSide, OrderType, OrderStatus, PositionSide, PositionStatus, ExitReason
 from core.models.events import SignalEvent, ExecutionReportEvent
 
@@ -366,7 +367,7 @@ class OrderManager:
                 review_reason=f"ReduceOnly rejected; broker confirms 0 position -- position auto-closed: {error}",
             )
             await repo.update_position(
-                order.position_id, status=PositionStatus.CLOSED, closed_at=datetime.utcnow(),
+                order.position_id, status=PositionStatus.CLOSED, closed_at=utcnow(),
                 close_requested=False, close_limit_price=None,
             )
 
@@ -959,7 +960,7 @@ class OrderManager:
             async with AsyncSessionLocal() as session:
                 repo = TradingRepository(session)
                 await repo.update_order(
-                    order.client_order_id, dead_check_count=0, last_checked_at=datetime.utcnow(),
+                    order.client_order_id, dead_check_count=0, last_checked_at=utcnow(),
                 )
 
             mapped_status = _map_status(broker_state.get("status"))

@@ -6,7 +6,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
-from datetime import datetime, timedelta
+from datetime import timedelta
+
+from core.time_utils import utcnow
 
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
@@ -232,7 +234,7 @@ async def receive_internal_signal(payload: SignalPayload):
         "id":        int(time.time() * 1000),
         "symbol":    payload.symbol,
         "assetType": "Crypto",
-        "time":      datetime.utcnow().strftime("%H:%M:%S"),
+        "time":      utcnow().strftime("%H:%M:%S"),
         "side":      payload.side.upper(),
         "entry":     f"${payload.price:,.4f}",
         # Display-only approximation for the "recent signals" feed — the
@@ -257,7 +259,7 @@ async def get_live_signals():
 @app.post("/api/internal/log", dependencies=[Depends(verify_local_access)])
 async def receive_internal_log(log: LogMessage):
     await log_manager.broadcast({
-        "timestamp": datetime.utcnow().strftime("%H:%M:%S"),
+        "timestamp": utcnow().strftime("%H:%M:%S"),
         "level":     log.level.upper(),
         "message":   log.message,
     })
@@ -882,7 +884,7 @@ async def get_portfolio_performance(
     if not rows:
         # Honest fallback: a flat line at the starting balance, not a
         # fabricated rising curve implying trades that never happened.
-        today = datetime.utcnow().date()
+        today = utcnow().date()
         return [{"date": today.strftime("%b %d"), "net": cfg.INITIAL_PAPER_BALANCE}]
 
     equity = cfg.INITIAL_PAPER_BALANCE
@@ -948,7 +950,7 @@ async def get_portfolio_summary(
         applicable = [v for d, v in curve.items() if d <= target_date]
         return applicable[-1] if applicable else initial_balance
 
-    today = datetime.utcnow().date()
+    today = utcnow().date()
     equity_yesterday = equity_asof(today - timedelta(days=1))
     equity_7d_ago = equity_asof(today - timedelta(days=7))
     equity_30d_ago = equity_asof(today - timedelta(days=30))
@@ -1130,7 +1132,7 @@ async def get_orders(session: AsyncSession = Depends(get_db_session), bot_id: in
 
             orders.append({
                 "id":        row["id"],
-                # Sent as UTC ISO-8601 (created_at is stored via datetime.utcnow())
+                # Sent as UTC ISO-8601 (created_at is stored via utcnow())
                 # and formatted client-side in the viewer's local timezone — matching
                 # how Binance's own UI displays order times — rather than pre-formatted
                 # here, which previously baked in UTC regardless of who was looking.
