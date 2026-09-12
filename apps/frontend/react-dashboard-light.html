@@ -3648,7 +3648,7 @@
                         <div className="text-center text-slate-500 dark:text-zinc-500 py-10">No notes yet — add your first idea above.</div>
                     )}
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="grid grid-cols-1 gap-4">
                         {notes.map(note => {
                             const isEditing = editingId === note.id;
                             const created = fmtUtcAndIst(note.created_at);
