@@ -326,8 +326,12 @@ async def get_active_bots(session: AsyncSession = Depends(get_db_session)):
     did, and status lived only in this process's memory (reset to
     "Running" on every API restart) instead of the shared DB table.
     """
-    status_rows = await session.execute(text("SELECT bot_id, status FROM bot_status"))
+    status_rows = (await session.execute(text("SELECT bot_id, status, updated_at FROM bot_status"))).fetchall()
     status_by_bot = {row.bot_id: row.status for row in status_rows}
+    # bot_status.updated_at only moves on an actual status transition (a
+    # start/pause/stop action), never touched by routine polling -- so it's
+    # exactly "since this bot's current status began," not just noise.
+    status_since_by_bot = {row.bot_id: row.updated_at for row in status_rows}
 
     perf_rows = await session.execute(text("""
         SELECT
@@ -349,9 +353,16 @@ async def get_active_bots(session: AsyncSession = Depends(get_db_session)):
         wins = int(perf.wins) if perf else 0
         win_rate = (wins / closed_trades * 100) if closed_trades else 0.0
 
+        status_since = status_since_by_bot.get(bot_id)
+
         bots.append({
             **meta,
-            "status":    status_by_bot.get(bot_id, "Running"),
+            "status":      status_by_bot.get(bot_id, "Running"),
+            # ISO UTC -- the client computes and live-formats the elapsed
+            # duration itself (same convention as every other raw
+            # timestamp this API sends), rather than a string baked here
+            # that would go stale between polls.
+            "statusSince": (status_since.isoformat() + "Z") if status_since else None,
             "pnl":       f"{'+' if total_pnl >= 0 else '-'}${abs(total_pnl):,.2f}",
             "pnlColor":  "text-emerald-500" if total_pnl > 0 else ("text-red-500" if total_pnl < 0 else "text-slate-500"),
             "winRate":   f"{win_rate:.1f}%",

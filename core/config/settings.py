@@ -30,7 +30,13 @@ class Settings(BaseSettings):
     # positions can't all simultaneously sit at their individual max with
     # zero margin buffer left.
     MAX_NOTIONAL_PER_ORDER_PCT: float = 0.05
-    MAX_CONCURRENT_POSITIONS: int = 6
+    # Raised from 6 -> 12 once the bot roster grew to 19 -- at 6, several
+    # bots' otherwise-valid, high-confidence signals were silently rejected
+    # by this cap whenever other bots already held all 6 slots (confirmed
+    # live: Scalper Pro BTC generated 9 real signals over 8 hours, several
+    # above the 80% confidence threshold, and every single one was blocked
+    # here since exactly 6 positions were already open each time).
+    MAX_CONCURRENT_POSITIONS: int = 12
     MAX_AGGREGATE_NOTIONAL_PCT: float = 0.50
     MAX_DAILY_DRAWDOWN_PCT: float = 0.05
 
