@@ -2540,6 +2540,7 @@
             const [isLoading, setIsLoading] = useState(true);
             const [searchQuery, setSearchQuery] = useState('');
             const [sideFilter, setSideFilter] = useState('All');
+            const [statusFilter, setStatusFilter] = useState('All');
             const [sortBy, setSortBy] = useState('default');
             const [limitCloseFor, setLimitCloseFor] = useState(null); // position id currently showing the limit-price input
             const [limitPriceInput, setLimitPriceInput] = useState('');
@@ -2595,11 +2596,15 @@
                 requestClose(position, parsed);
             };
 
+            const openCount = positions.filter(p => p.status !== 'PENDING').length;
+            const pendingCount = positions.filter(p => p.status === 'PENDING').length;
+
             const filtered = positions.filter(pos => {
                 const isLong = pos.net_qty > 0;
                 const matchSide = sideFilter === 'All' || (sideFilter === 'Long' ? isLong : !isLong);
+                const matchStatus = statusFilter === 'All' || (statusFilter === 'Pending' ? pos.status === 'PENDING' : pos.status !== 'PENDING');
                 const matchSearch = pos.symbol.toLowerCase().includes(searchQuery.toLowerCase());
-                return matchSide && matchSearch;
+                return matchSide && matchStatus && matchSearch;
             });
 
             const sorted = [...filtered].sort((a, b) => {
@@ -2626,10 +2631,25 @@
 
                     {positions.length > 0 && (
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5">
-                            <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-zinc-900/50 p-1 rounded-lg border border-slate-200 dark:border-zinc-800 w-fit">
-                                {['All', 'Long', 'Short'].map(s => (
-                                    <button key={s} onClick={() => setSideFilter(s)} className={`px-3 py-1 text-xs font-bold rounded-md transition-colors ${sideFilter === s ? 'bg-white dark:bg-zinc-700 text-slate-800 dark:text-white shadow-sm border border-slate-200 dark:border-transparent' : 'text-slate-400 dark:text-zinc-500 hover:text-slate-700 dark:hover:text-white'}`}>{s}</button>
-                                ))}
+                            <div className="flex flex-wrap items-center gap-2">
+                                <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-zinc-900/50 p-1 rounded-lg border border-slate-200 dark:border-zinc-800 w-fit">
+                                    {['All', 'Long', 'Short'].map(s => (
+                                        <button key={s} onClick={() => setSideFilter(s)} className={`px-3 py-1 text-xs font-bold rounded-md transition-colors ${sideFilter === s ? 'bg-white dark:bg-zinc-700 text-slate-800 dark:text-white shadow-sm border border-slate-200 dark:border-transparent' : 'text-slate-400 dark:text-zinc-500 hover:text-slate-700 dark:hover:text-white'}`}>{s}</button>
+                                    ))}
+                                </div>
+                                <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-zinc-900/50 p-1 rounded-lg border border-slate-200 dark:border-zinc-800 w-fit">
+                                    {[
+                                        { key: 'All',     label: 'All',     count: positions.length },
+                                        { key: 'Open',    label: 'Open',    count: openCount },
+                                        { key: 'Pending', label: 'Pending', count: pendingCount },
+                                    ].map(({ key, label, count }) => (
+                                        <button key={key} onClick={() => setStatusFilter(key)}
+                                            className={`px-3 py-1 text-xs font-bold rounded-md transition-colors flex items-center gap-1.5 ${statusFilter === key ? 'bg-white dark:bg-zinc-700 text-slate-800 dark:text-white shadow-sm border border-slate-200 dark:border-transparent' : 'text-slate-400 dark:text-zinc-500 hover:text-slate-700 dark:hover:text-white'}`}>
+                                            {label}
+                                            <span className={`text-[10px] px-1.5 py-0.5 rounded ${statusFilter === key ? 'bg-slate-100 dark:bg-zinc-600 text-slate-700 dark:text-white' : 'bg-slate-200 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400'}`}>{count}</span>
+                                        </button>
+                                    ))}
+                                </div>
                             </div>
                             <div className="flex items-center gap-3">
                                 <div className="relative">
