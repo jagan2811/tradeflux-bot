@@ -10,6 +10,7 @@ from database.models.execution import OrderExecution
 from database.models.position import Position
 from database.models.watchlist import WatchlistSymbol
 from database.models.note import Note
+from database.models.goal_board import GoalBoardDay
 from database.models.bot import Bot
 from database.models.live_price import LivePrice
 from database.models.daily_equity import DailyEquitySnapshot
@@ -484,6 +485,28 @@ class TradingRepository:
         await self.session.delete(note)
         await self.session.commit()
         return True
+
+    # ------------------------------------------------------------------
+    # Goal Board (150-day compounding profit-target tracker, global --
+    # see database/models/goal_board.py)
+    # ------------------------------------------------------------------
+    async def list_achieved_goal_days(self) -> List[int]:
+        result = await self.session.execute(select(GoalBoardDay.day))
+        return sorted(row[0] for row in result.all())
+
+    async def mark_goal_day_achieved(self, day: int) -> None:
+        existing = await self.session.get(GoalBoardDay, day)
+        if existing is not None:
+            return
+        self.session.add(GoalBoardDay(day=day))
+        await self.session.commit()
+
+    async def mark_goal_day_unachieved(self, day: int) -> None:
+        existing = await self.session.get(GoalBoardDay, day)
+        if existing is None:
+            return
+        await self.session.delete(existing)
+        await self.session.commit()
 
     # ------------------------------------------------------------------
     # Bots (dashboard-created bot definitions -- see database/models/bot.py)

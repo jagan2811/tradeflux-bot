@@ -345,6 +345,32 @@ async def delete_note(note_id: int, session: AsyncSession = Depends(get_db_sessi
     logger.info(f"Note deleted (id={note_id})")
     return {"status": "success"}
 
+# --- GOAL BOARD (150-day compounding profit-target tracker, global --
+# not tied to any bot/position; the target amounts themselves are pure
+# math and computed client-side, only which days are marked achieved
+# lives here) ---
+_GOAL_BOARD_MAX_DAY = 150
+
+@app.get("/api/goal-board")
+async def get_goal_board_progress(session: AsyncSession = Depends(get_db_session)):
+    repo = TradingRepository(session)
+    achieved_days = await repo.list_achieved_goal_days()
+    return {"achieved_days": achieved_days}
+
+@app.post("/api/goal-board/{day}/achieve", dependencies=[Depends(verify_api_key)])
+async def mark_goal_board_day_achieved(day: int, session: AsyncSession = Depends(get_db_session)):
+    if not (1 <= day <= _GOAL_BOARD_MAX_DAY):
+        raise HTTPException(status_code=400, detail=f"Day must be between 1 and {_GOAL_BOARD_MAX_DAY}.")
+    repo = TradingRepository(session)
+    await repo.mark_goal_day_achieved(day)
+    return {"status": "success", "day": day}
+
+@app.delete("/api/goal-board/{day}/achieve", dependencies=[Depends(verify_api_key)])
+async def mark_goal_board_day_unachieved(day: int, session: AsyncSession = Depends(get_db_session)):
+    repo = TradingRepository(session)
+    await repo.mark_goal_day_unachieved(day)
+    return {"status": "success", "day": day}
+
 # --- LIFECYCLE ---
 @app.on_event("startup")
 async def startup_event():
