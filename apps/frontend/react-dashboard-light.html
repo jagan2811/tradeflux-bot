@@ -1844,6 +1844,8 @@
             const [sortBy, setSortBy] = useState('default');
             const [bots, setBots] = useState([]);
             const [isLoading, setIsLoading] = useState(true);
+            const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+            const [deletingId, setDeletingId] = useState(null);
 
             useEffect(() => {
                 const fetchBots = async () => {
@@ -1890,6 +1892,34 @@
                 } catch (err) {
                     console.error("Action error:", err);
                     showToast("Error connecting to API");
+                }
+            };
+
+            const handleDeleteBot = async (bot) => {
+                if (confirmDeleteId !== bot.id) { setConfirmDeleteId(bot.id); return; }
+                setDeletingId(bot.id);
+                try {
+                    const res = await fetch(`http://localhost:8000/api/bots/${bot.id}`, {
+                        method: 'DELETE',
+                        headers: authHeaders(),
+                    });
+                    if (res.ok) {
+                        setBots(prev => prev.filter(b => b.id !== bot.id));
+                        showToast(`${bot.name} deleted — restart the trading engine to fully stop it`);
+                    } else if (res.status === 409) {
+                        const data = await res.json().catch(() => ({}));
+                        showToast(data.detail || `${bot.name} has an open position — close it before deleting.`);
+                    } else if (res.status === 401 || res.status === 403) {
+                        showToast('Failed to delete: set the Internal API Key first (top-right key icon).');
+                    } else {
+                        showToast(`Failed to delete ${bot.name}`);
+                    }
+                } catch (err) {
+                    console.error("Delete error:", err);
+                    showToast('Error connecting to API');
+                } finally {
+                    setDeletingId(null);
+                    setConfirmDeleteId(null);
                 }
             };
 
@@ -1997,26 +2027,43 @@
                                     </div>
                                 </div>
                                 
-                                <div className="p-4 border-t border-slate-200 dark:border-zinc-800/80 bg-slate-50/50 dark:bg-zinc-900/30 flex items-center justify-between">
-                                    <div className="flex items-center gap-2">
-                                        {bot.status === 'Running' ? (
-                                            <button onClick={() => handleBotAction(bot.id, 'pause', bot.name)} className="w-8 h-8 flex items-center justify-center rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-400 hover:text-amber-500 transition-colors" title="Pause">
-                                                <svg className="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
-                                            </button>
-                                        ) : (
-                                            <button onClick={() => handleBotAction(bot.id, 'start', bot.name)} className="w-8 h-8 flex items-center justify-center rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-400 hover:text-emerald-500 transition-colors" title="Start">
-                                                <svg className="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
-                                            </button>
-                                        )}
-                                        <button onClick={() => handleBotAction(bot.id, 'stop', bot.name)} className="w-8 h-8 flex items-center justify-center rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-400 hover:text-red-500 transition-colors" title="Stop">
-                                            <svg className="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>
+                                {confirmDeleteId === bot.id ? (
+                                    <div className="p-3 border-t border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-500/10 flex items-center gap-2">
+                                        <div className="flex-1 text-[11px] font-bold text-red-700 dark:text-red-400">Delete {bot.name}?</div>
+                                        <button onClick={() => setConfirmDeleteId(null)} disabled={deletingId === bot.id}
+                                            className="px-3 h-8 rounded-lg text-xs font-bold bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors disabled:opacity-50">
+                                            No
                                         </button>
-                                        <button onClick={() => onOpenSettings(bot)} className="w-8 h-8 flex items-center justify-center rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors" title="Settings">
-                                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
+                                        <button onClick={() => handleDeleteBot(bot)} disabled={deletingId === bot.id}
+                                            className="px-3 h-8 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-50">
+                                            {deletingId === bot.id ? 'Deleting…' : 'Yes, delete'}
                                         </button>
                                     </div>
-                                    <button onClick={() => onOpenTrades(bot)} className="text-[11px] font-bold text-slate-500 hover:text-white transition-colors">View Details</button>
-                                </div>
+                                ) : (
+                                    <div className="p-4 border-t border-slate-200 dark:border-zinc-800/80 bg-slate-50/50 dark:bg-zinc-900/30 flex items-center justify-between">
+                                        <div className="flex items-center gap-2">
+                                            {bot.status === 'Running' ? (
+                                                <button onClick={() => handleBotAction(bot.id, 'pause', bot.name)} className="w-8 h-8 flex items-center justify-center rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-400 hover:text-amber-500 transition-colors" title="Pause">
+                                                    <svg className="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
+                                                </button>
+                                            ) : (
+                                                <button onClick={() => handleBotAction(bot.id, 'start', bot.name)} className="w-8 h-8 flex items-center justify-center rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-400 hover:text-emerald-500 transition-colors" title="Start">
+                                                    <svg className="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                                                </button>
+                                            )}
+                                            <button onClick={() => handleBotAction(bot.id, 'stop', bot.name)} className="w-8 h-8 flex items-center justify-center rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-400 hover:text-red-500 transition-colors" title="Stop">
+                                                <svg className="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>
+                                            </button>
+                                            <button onClick={() => onOpenSettings(bot)} className="w-8 h-8 flex items-center justify-center rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors" title="Settings">
+                                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
+                                            </button>
+                                            <button onClick={() => setConfirmDeleteId(bot.id)} className="w-8 h-8 flex items-center justify-center rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-400 hover:text-red-500 transition-colors" title="Delete">
+                                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                                            </button>
+                                        </div>
+                                        <button onClick={() => onOpenTrades(bot)} className="text-[11px] font-bold text-slate-500 hover:text-white transition-colors">View Details</button>
+                                    </div>
+                                )}
                             </div>
                         ))}
                         {!isLoading && filtered.length === 0 && (
