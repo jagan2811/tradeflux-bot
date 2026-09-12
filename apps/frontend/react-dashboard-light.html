@@ -224,6 +224,95 @@
             );
         };
 
+        // Multi-select checklist dropdown -- same portal/positioning
+        // approach as ThemedSelect above (a plain `absolute` menu gets
+        // clipped by the Create Bot drawer's own overflow-y-auto area),
+        // plus a search box since the top-50 symbol list is long enough
+        // that scrolling to find one coin is impractical otherwise.
+        const ThemedMultiSelect = ({ values, onChange, options, placeholder = 'Select…', className = '' }) => {
+            const [isOpen, setIsOpen] = useState(false);
+            const [menuPos, setMenuPos] = useState(null);
+            const [search, setSearch] = useState('');
+            const containerRef = useRef(null);
+            const menuRef = useRef(null);
+
+            useEffect(() => {
+                const handleClickOutside = (e) => {
+                    const inTrigger = containerRef.current && containerRef.current.contains(e.target);
+                    const inMenu = menuRef.current && menuRef.current.contains(e.target);
+                    if (!inTrigger && !inMenu) setIsOpen(false);
+                };
+                document.addEventListener('mousedown', handleClickOutside);
+                return () => document.removeEventListener('mousedown', handleClickOutside);
+            }, []);
+
+            const toggleOpen = () => {
+                if (!isOpen && containerRef.current) {
+                    const rect = containerRef.current.getBoundingClientRect();
+                    const desiredHeight = 320;
+                    const spaceBelow = window.innerHeight - rect.bottom - 8;
+                    const spaceAbove = rect.top - 8;
+                    const dropUp = spaceBelow < desiredHeight && spaceAbove > spaceBelow;
+                    const available = dropUp ? spaceAbove : spaceBelow;
+                    setMenuPos({
+                        left: rect.left, minWidth: rect.width,
+                        maxHeight: Math.max(160, Math.min(desiredHeight, available)),
+                        ...(dropUp ? { bottom: window.innerHeight - rect.top + 8 } : { top: rect.bottom + 8 }),
+                    });
+                }
+                if (isOpen) setSearch('');
+                setIsOpen(o => !o);
+            };
+
+            const toggleValue = (v) => {
+                onChange(values.includes(v) ? values.filter(x => x !== v) : [...values, v]);
+            };
+
+            const filtered = options.filter(o => o.label.toLowerCase().includes(search.toLowerCase()));
+            const label = values.length === 0 ? placeholder : values.length === 1 ? values[0] : `${values.length} symbols selected`;
+
+            return (
+                <div ref={containerRef} className={`relative ${className}`}>
+                    <button type="button" onClick={toggleOpen}
+                        className="w-full flex items-center justify-between gap-2 bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-800 text-slate-800 dark:text-zinc-200 text-sm rounded-xl px-4 py-2.5 outline-none cursor-pointer hover:bg-slate-100 dark:hover:bg-zinc-800 transition-colors">
+                        <span className={values.length === 0 ? 'text-slate-400 dark:text-zinc-500' : 'font-bold'}>{label}</span>
+                        <svg className={`w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 transition-transform shrink-0 ${isOpen ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7" /></svg>
+                    </button>
+                    {isOpen && menuPos && ReactDOM.createPortal(
+                        <div ref={menuRef} style={{ position: 'fixed', ...menuPos }}
+                            className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl shadow-lg dark:shadow-black/40 z-[130] overflow-hidden flex flex-col">
+                            <div className="p-2 border-b border-slate-100 dark:border-zinc-800 flex items-center gap-2 shrink-0">
+                                <input autoFocus type="text" value={search} onChange={e => setSearch(e.target.value)}
+                                    placeholder="Search symbols…"
+                                    className="flex-1 bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 dark:text-white outline-none focus:border-brand-purple" />
+                                {values.length > 0 && (
+                                    <button type="button" onClick={() => onChange([])} className="text-[11px] font-bold text-red-500 hover:text-red-400 shrink-0 px-1">Clear</button>
+                                )}
+                            </div>
+                            <div className="flex-1 min-h-0 overflow-y-auto py-1">
+                                {filtered.length === 0 && (
+                                    <div className="px-4 py-3 text-xs text-slate-400 dark:text-zinc-500">No matches</div>
+                                )}
+                                {filtered.map(opt => {
+                                    const checked = values.includes(opt.value);
+                                    return (
+                                        <button key={opt.value} type="button" onClick={() => toggleValue(opt.value)}
+                                            className={`w-full flex items-center gap-2 text-left px-3 py-2 text-sm font-bold whitespace-nowrap transition-colors ${checked ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800'}`}>
+                                            <span className={`w-4 h-4 rounded border shrink-0 flex items-center justify-center ${checked ? 'bg-emerald-500 border-emerald-500' : 'border-slate-300 dark:border-zinc-600'}`}>
+                                                {checked && <svg className="w-3 h-3 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth="3"><path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" /></svg>}
+                                            </span>
+                                            {opt.label}
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                        </div>,
+                        document.body
+                    )}
+                </div>
+            );
+        };
+
         // --- COLLAPSIBLE SIDEBAR ---
         const Sidebar = ({ activeTab, setActiveTab, liveSignalsCount = 0 }) => {
             const [isCollapsed, setIsCollapsed] = useState(false);
@@ -931,8 +1020,25 @@
         };
 
         // --- CREATE BOT DRAWER ---
+        // Same top-50-by-market-cap roster used when the bot roster itself
+        // was expanded (Binance-Futures-tradeable, excluding stablecoins/
+        // wrapped tokens/exchange tokens with no futures listing) -- the
+        // candidate universe for the Create Bot symbol picker, not just
+        // whatever bots happen to exist already.
+        const _TOP_50_SYMBOLS = [
+            "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDC", "LINKUSDC", "ADAUSDC", "LTCUSDC",
+            "XRPUSDC", "XLMUSDT", "BCHUSDC", "TRXUSDT", "DOGEUSDC", "ZECUSDC", "HYPEUSDT",
+            "XMRUSDT", "UNIUSDC", "AVAXUSDC", "HBARUSDC", "NEARUSDC", "1000SHIBUSDC",
+            "SUIUSDC", "TAOUSDT", "AAVEUSDC", "ASTERUSDT", "DOTUSDT", "ONDOUSDT",
+            "MORPHOUSDT", "ICPUSDT", "WLDUSDC", "ENAUSDC", "1000PEPEUSDC", "SKYUSDT",
+            "ETCUSDT", "POLUSDT", "KASUSDT", "ARBUSDC", "QNTUSDT", "ATOMUSDT", "ALGOUSDT",
+            "JUPUSDT", "DASHUSDT", "RENDERUSDT", "CAKEUSDT", "FILUSDC", "VETUSDT",
+            "INJUSDT", "APTUSDT", "CRVUSDC", "STXUSDT", "PYTHUSDT", "FETUSDT",
+        ];
+        const _TOP_50_SYMBOL_OPTIONS = _TOP_50_SYMBOLS.map(s => ({ value: s, label: s }));
+
         const _CREATE_BOT_DEFAULTS = {
-            name: '', symbol: '', strategy: 'EMA_CROSS_V1',
+            name: '', symbols: [], strategy: 'EMA_CROSS_V1',
             investment_amount: 250, stop_loss_pct: 0.5, take_profit_pct: 1.0,
             leverage: 5, auto_compound: true, max_hold_minutes: null,
             grid_lower: '', grid_upper: '', grids: 20,
@@ -966,43 +1072,73 @@
                 }
             };
 
+            // One symbol -> one bot per request (the API creates a single
+            // bot per call); a custom name only makes sense for a single
+            // symbol, and a single grid_lower/upper can't sensibly apply
+            // across differently-priced coins -- both fall back to
+            // per-symbol auto-generation/auto-sizing once more than one
+            // symbol is selected, same as leaving them blank for one.
+            const buildPayload = (symbol) => ({
+                name: form.symbols.length === 1 ? (form.name.trim() || null) : null,
+                symbol,
+                strategy: form.strategy,
+                investment_amount: parseFloat(form.investment_amount),
+                stop_loss_pct: parseFloat(form.stop_loss_pct),
+                take_profit_pct: parseFloat(form.take_profit_pct),
+                leverage: parseFloat(form.leverage),
+                auto_compound: !!form.auto_compound,
+                max_hold_minutes: form.max_hold_minutes === null ? null : parseInt(form.max_hold_minutes, 10),
+                grid_lower: form.strategy === 'GRID_V1' && form.symbols.length === 1 && form.grid_lower !== '' ? parseFloat(form.grid_lower) : null,
+                grid_upper: form.strategy === 'GRID_V1' && form.symbols.length === 1 && form.grid_upper !== '' ? parseFloat(form.grid_upper) : null,
+                grids: parseInt(form.grids, 10),
+                strategy_params: strategyParamsFor(form.strategy),
+            });
+
             const handleCreate = async () => {
-                const symbol = form.symbol.trim().toUpperCase();
-                if (!symbol) { showToast('Enter a symbol (e.g. ARBUSDC)'); return; }
+                if (form.symbols.length === 0) { showToast('Select at least one symbol'); return; }
                 setIsCreating(true);
+                const succeeded = [];
+                const failed = [];
                 try {
-                    const res = await fetch('http://localhost:8000/api/bots', {
-                        method: 'POST',
-                        headers: authHeaders({ 'Content-Type': 'application/json' }),
-                        body: JSON.stringify({
-                            name: form.name.trim() || null,
-                            symbol,
-                            strategy: form.strategy,
-                            investment_amount: parseFloat(form.investment_amount),
-                            stop_loss_pct: parseFloat(form.stop_loss_pct),
-                            take_profit_pct: parseFloat(form.take_profit_pct),
-                            leverage: parseFloat(form.leverage),
-                            auto_compound: !!form.auto_compound,
-                            max_hold_minutes: form.max_hold_minutes === null ? null : parseInt(form.max_hold_minutes, 10),
-                            grid_lower: form.strategy === 'GRID_V1' && form.grid_lower !== '' ? parseFloat(form.grid_lower) : null,
-                            grid_upper: form.strategy === 'GRID_V1' && form.grid_upper !== '' ? parseFloat(form.grid_upper) : null,
-                            grids: parseInt(form.grids, 10),
-                            strategy_params: strategyParamsFor(form.strategy),
-                        }),
-                    });
-                    const data = await res.json().catch(() => ({}));
-                    if (res.ok) {
-                        showToast(data.message || `${data.name} created`);
+                    // Sequential, not Promise.all -- each call is its own DB
+                    // insert + live-price lookup; N of those firing at once
+                    // is needless load for a dashboard action, and a clear
+                    // per-symbol failure (e.g. one bad symbol among 10) is
+                    // easier to attribute this way than from a settled array.
+                    for (const symbol of form.symbols) {
+                        try {
+                            const res = await fetch('http://localhost:8000/api/bots', {
+                                method: 'POST',
+                                headers: authHeaders({ 'Content-Type': 'application/json' }),
+                                body: JSON.stringify(buildPayload(symbol)),
+                            });
+                            if (res.ok) {
+                                succeeded.push(symbol);
+                            } else if (res.status === 401 || res.status === 403) {
+                                showToast('Failed to create bots: set the Internal API Key first (top-right key icon).');
+                                return;
+                            } else {
+                                const data = await res.json().catch(() => ({}));
+                                failed.push(`${symbol} (${data.detail || 'failed'})`);
+                            }
+                        } catch (err) {
+                            failed.push(`${symbol} (connection error)`);
+                        }
+                    }
+
+                    if (succeeded.length > 0 && failed.length === 0) {
+                        showToast(succeeded.length === 1
+                            ? `${succeeded[0]} bot created (Paused). Restart the trading engine to load it.`
+                            : `${succeeded.length} bots created (Paused). Restart the trading engine to load them.`);
                         onCreated();
                         onClose();
-                    } else if (res.status === 401 || res.status === 403) {
-                        showToast('Failed to create bot: set the Internal API Key first (top-right key icon).');
+                    } else if (succeeded.length > 0) {
+                        showToast(`Created ${succeeded.length}, failed ${failed.length}: ${failed.join(', ')}`);
+                        onCreated();
+                        onClose();
                     } else {
-                        showToast(data.detail || 'Failed to create bot');
+                        showToast(`Failed to create ${failed.length === 1 ? 'bot' : 'any bots'}: ${failed.join(', ')}`);
                     }
-                } catch (err) {
-                    console.error("Create bot error:", err);
-                    showToast('Error connecting to API');
                 } finally {
                     setIsCreating(false);
                 }
@@ -1033,15 +1169,22 @@
                                 />
                             </div>
                             <div>
-                                <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Symbol</label>
-                                <input type="text" value={form.symbol} placeholder="e.g. ARBUSDC"
-                                    onChange={e => setField('symbol', e.target.value.toUpperCase())} className={inputCls + " uppercase"} />
-                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">Must be a real Binance Futures pair — checked when you create the bot.</p>
+                                <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Symbols</label>
+                                <ThemedMultiSelect
+                                    values={form.symbols}
+                                    onChange={v => setField('symbols', v)}
+                                    options={_TOP_50_SYMBOL_OPTIONS}
+                                    placeholder="Select one or more symbols…"
+                                />
+                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">
+                                    {form.symbols.length > 1 ? `Creates ${form.symbols.length} separate bots, one per symbol, all with this strategy and these settings.` : 'Top-50-by-market-cap, Binance-Futures-tradeable symbols.'}
+                                </p>
                             </div>
                             <div>
                                 <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Bot Name <span className="font-normal text-slate-400">(optional)</span></label>
-                                <input type="text" value={form.name} placeholder="Auto-generated if left blank"
-                                    onChange={e => setField('name', e.target.value)} className={inputCls} />
+                                <input type="text" value={form.name} disabled={form.symbols.length > 1}
+                                    placeholder={form.symbols.length > 1 ? 'Auto-generated per symbol' : 'Auto-generated if left blank'}
+                                    onChange={e => setField('name', e.target.value)} className={inputCls + (form.symbols.length > 1 ? ' opacity-50 cursor-not-allowed' : '')} />
                             </div>
                             <div>
                                 <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Investment Amount</label>
@@ -1072,13 +1215,15 @@
                                     <div className="grid grid-cols-2 gap-4">
                                         <div>
                                             <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Grid Lower <span className="font-normal text-slate-400">(optional)</span></label>
-                                            <input type="number" value={form.grid_lower} placeholder="Auto (±20% of price)"
-                                                onChange={e => setField('grid_lower', e.target.value)} className={inputCls} />
+                                            <input type="number" value={form.grid_lower} disabled={form.symbols.length > 1}
+                                                placeholder={form.symbols.length > 1 ? 'Auto per symbol' : 'Auto (±20% of price)'}
+                                                onChange={e => setField('grid_lower', e.target.value)} className={inputCls + (form.symbols.length > 1 ? ' opacity-50 cursor-not-allowed' : '')} />
                                         </div>
                                         <div>
                                             <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Grid Upper <span className="font-normal text-slate-400">(optional)</span></label>
-                                            <input type="number" value={form.grid_upper} placeholder="Auto (±20% of price)"
-                                                onChange={e => setField('grid_upper', e.target.value)} className={inputCls} />
+                                            <input type="number" value={form.grid_upper} disabled={form.symbols.length > 1}
+                                                placeholder={form.symbols.length > 1 ? 'Auto per symbol' : 'Auto (±20% of price)'}
+                                                onChange={e => setField('grid_upper', e.target.value)} className={inputCls + (form.symbols.length > 1 ? ' opacity-50 cursor-not-allowed' : '')} />
                                         </div>
                                     </div>
                                     <div>
@@ -1165,9 +1310,9 @@
                             <button onClick={onClose} className="flex-1 h-11 rounded-xl font-bold text-sm bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors">
                                 Cancel
                             </button>
-                            <button onClick={handleCreate} disabled={isCreating}
+                            <button onClick={handleCreate} disabled={isCreating || form.symbols.length === 0}
                                 className="flex-1 h-11 rounded-xl font-bold text-sm bg-brand-green hover:bg-emerald-400 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
-                                {isCreating ? 'Creating...' : 'Create Bot'}
+                                {isCreating ? 'Creating...' : form.symbols.length > 1 ? `Create ${form.symbols.length} Bots` : 'Create Bot'}
                             </button>
                         </div>
                     </div>
