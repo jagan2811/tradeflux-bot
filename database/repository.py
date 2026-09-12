@@ -263,6 +263,30 @@ class TradingRepository:
         )
         return [(row[0], row[1]) for row in result.all()]
 
+    async def request_stop_loss_update(self, position_id: int, new_price: float) -> bool:
+        """
+        Flags an open position's stop-loss price for replacement — the
+        trading engine's _poll_stop_loss_update_requests picks this up
+        within a few seconds and cancels/replaces the resting
+        STOP_MARKET order (see OrderManager.update_stop_loss).
+        Returns False if no OPEN position with this id exists.
+        """
+        result = await self.session.execute(
+            sa_update(Position)
+            .where(Position.id == position_id, Position.status == PositionStatus.OPEN)
+            .values(pending_stop_loss_price=new_price)
+        )
+        await self.session.commit()
+        return result.rowcount > 0
+
+    async def list_stop_loss_update_requests(self) -> List[tuple]:
+        """Returns (position_id, pending_stop_loss_price) for every OPEN position with a pending SL edit."""
+        result = await self.session.execute(
+            select(Position.id, Position.pending_stop_loss_price)
+            .where(Position.status == PositionStatus.OPEN, Position.pending_stop_loss_price.is_not(None))
+        )
+        return [(row[0], row[1]) for row in result.all()]
+
     async def create_position(self, position_data: dict) -> Position:
         position = Position(**position_data)
         self.session.add(position)

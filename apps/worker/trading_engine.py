@@ -390,6 +390,27 @@ class TradingEngine:
                 logger.error(f"Take-profit update poll failed: {e}")
             await asyncio.sleep(5)
 
+    async def _poll_stop_loss_update_requests(self):
+        """
+        Reads positions.pending_stop_loss_price every 5 s -- the bridge
+        for the dashboard's "Edit Stop Loss" action. Same shape as
+        _poll_take_profit_update_requests (see its docstring): a SL
+        replace is one decisive cancel-then-place action, so
+        OrderManager.update_stop_loss clears the flag itself once acted
+        on, and this loop never needs to re-drive the same request.
+        """
+        while self.is_running:
+            try:
+                async with AsyncSessionLocal() as session:
+                    repo = TradingRepository(session)
+                    requests = await repo.list_stop_loss_update_requests()
+                for position_id, new_price in requests:
+                    logger.info(f"[SL UPDATE] Requested via dashboard for position id={position_id} -> {new_price}")
+                    await self.order_manager.update_stop_loss(position_id, new_price)
+            except Exception as e:
+                logger.error(f"Stop-loss update poll failed: {e}")
+            await asyncio.sleep(5)
+
     async def _poll_position_timeouts(self):
         """
         Force-closes a position at market once it's been open longer than
@@ -645,6 +666,7 @@ class TradingEngine:
         asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
         asyncio.create_task(self._poll_manual_close_requests())  # ← bridges the "Market Close Position" button
         asyncio.create_task(self._poll_take_profit_update_requests())  # ← bridges the "Edit Take Profit" action
+        asyncio.create_task(self._poll_stop_loss_update_requests())  # ← bridges the "Edit Stop Loss" action
         asyncio.create_task(self._poll_position_timeouts())      # ← force-closes past a bot's max_hold_minutes
         asyncio.create_task(self._periodic_reconciliation())
         asyncio.create_task(self._poll_custom_watchlist())   # ← bridges dashboard-added watchlist coins

@@ -58,6 +58,11 @@ class Position(Base):
     # OrderManager.update_take_profit).
     pending_take_profit_price = Column(Float, nullable=True)
 
+    # Same as pending_take_profit_price above, but for the dashboard's
+    # "Edit Stop Loss" action (POST /api/positions/{id}/stop-loss) and
+    # OrderManager.update_stop_loss.
+    pending_stop_loss_price = Column(Float, nullable=True)
+
     opened_at = Column(DateTime, default=utcnow)
     closed_at = Column(DateTime, nullable=True)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)

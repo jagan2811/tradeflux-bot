@@ -581,21 +581,60 @@ class OrderManager:
         """
         Replaces a position's resting TAKE_PROFIT_MARKET order with a new
         one at new_price -- the actual broker-side effect behind the
-        dashboard's "Edit Take Profit" action. Walks forward through the
-        TP leg's numbered id variants (base, _R2, _R3, ...) the exact same
+        dashboard's "Edit Take Profit" action. Never touches the sibling
+        stop-loss order. Used via apps/worker/trading_engine.py's
+        _poll_take_profit_update_requests. See _update_exit_bracket for
+        the shared mechanics (also used by update_stop_loss).
+        """
+        await self._update_exit_bracket(
+            position_id, new_price,
+            leg="TP", order_type=OrderType.TAKE_PROFIT_MARKET,
+            price_field="take_profit_price", pending_field="pending_take_profit_price",
+        )
+
+    async def update_stop_loss(self, position_id: int, new_price: float) -> None:
+        """
+        Replaces a position's resting STOP_MARKET order with a new one at
+        new_price -- the actual broker-side effect behind the dashboard's
+        "Edit Stop Loss" action. Never touches the sibling take-profit
+        order. Used via apps/worker/trading_engine.py's
+        _poll_stop_loss_update_requests. See _update_exit_bracket for the
+        shared mechanics (also used by update_take_profit).
+        """
+        await self._update_exit_bracket(
+            position_id, new_price,
+            leg="SL", order_type=OrderType.STOP_MARKET,
+            price_field="stop_loss_price", pending_field="pending_stop_loss_price",
+        )
+
+    async def _update_exit_bracket(
+        self,
+        position_id: int,
+        new_price: float,
+        *,
+        leg: str,
+        order_type: OrderType,
+        price_field: str,
+        pending_field: str,
+    ) -> None:
+        """
+        Shared implementation behind update_take_profit/update_stop_loss:
+        replaces a position's resting bracket order for `leg` ("TP" or
+        "SL") with a new one at new_price. Walks forward through that
+        leg's numbered id variants (base, _R2, _R3, ...) the exact same
         way _flatten_position does for its own exit orders, so a second
-        edit landing before a prior one's cancel/place has settled doesn't
-        collide with the still-live previous attempt's id. Never touches
-        the sibling stop-loss order. Used via
-        apps/worker/trading_engine.py's _poll_take_profit_update_requests.
+        edit landing before a prior one's cancel/place has settled
+        doesn't collide with the still-live previous attempt's id. Never
+        touches the sibling leg -- each is tracked under its own
+        `NXS_EXIT_{position_id}_{leg}` id family.
         """
         snap = next((p for p in self.position_store.all_open() if p.id == position_id), None)
         if snap is None:
-            logger.warning(f"update_take_profit: no open position found with id={position_id} (already closed?).")
+            logger.warning(f"update_exit_bracket[{leg}]: no open position found with id={position_id} (already closed?).")
             return
 
         exit_side = OrderSide.SELL if snap.side == PositionSide.LONG.value else OrderSide.BUY
-        base_client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(position_id, "TP")
+        base_client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(position_id, leg)
 
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
@@ -614,10 +653,10 @@ class OrderManager:
         if existing is not None and existing.status == OrderStatus.FILLED:
             # Already filled -- the position should already be closing via
             # _handle_exit_fill; nothing sensible left to replace.
-            logger.warning(f"update_take_profit: TP for position {position_id} already filled -- skipping replace.")
+            logger.warning(f"update_exit_bracket[{leg}]: {leg} for position {position_id} already filled -- skipping replace.")
             async with AsyncSessionLocal() as session:
                 repo = TradingRepository(session)
-                await repo.update_position(position_id, pending_take_profit_price=None)
+                await repo.update_position(position_id, **{pending_field: None})
             return
         elif existing is not None and existing.status in self._DEAD_ORDER_STATUSES:
             # Latest attempt is dead -- safe to place fresh under a new id.
@@ -630,14 +669,14 @@ class OrderManager:
             if existing.price is not None and abs(existing.price - new_price) < 1e-9:
                 async with AsyncSessionLocal() as session:
                     repo = TradingRepository(session)
-                    await repo.update_position(position_id, pending_take_profit_price=None)
+                    await repo.update_position(position_id, **{pending_field: None})
                 return
             outdated_order_id = existing.client_order_id
             attempt += 1
             client_order_id = f"{base_client_order_id}_R{attempt}"
 
         if outdated_order_id is not None:
-            await self._cancel_and_mark(snap.symbol, outdated_order_id, "take-profit order (replaced)")
+            await self._cancel_and_mark(snap.symbol, outdated_order_id, f"{leg} order (replaced)")
 
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
@@ -647,26 +686,26 @@ class OrderManager:
                 "strategy_id": snap.strategy_id,
                 "symbol": snap.symbol,
                 "side": exit_side,
-                "order_type": OrderType.TAKE_PROFIT_MARKET,
+                "order_type": order_type,
                 "status": OrderStatus.PENDING_NEW,
                 "price": new_price,
                 "quantity": abs(snap.size),
                 "position_id": position_id,
             })
-            await repo.update_position(position_id, take_profit_price=new_price, pending_take_profit_price=None)
+            await repo.update_position(position_id, **{price_field: new_price, pending_field: None})
 
         # Keep the PositionStore cache in sync immediately -- the same
         # reason _place_exit_brackets updates its Position object's
-        # take_profit_price right after its own DB write, rather than
+        # bracket prices right after its own DB write, rather than
         # leaving this snapshot (what strategies and the dashboard read)
         # serving the old price until the next full reload.
-        snap.take_profit_price = new_price
+        setattr(snap, price_field, new_price)
 
         await self._place_and_track(
-            client_order_id, snap.symbol, exit_side.value, OrderType.TAKE_PROFIT_MARKET.value,
+            client_order_id, snap.symbol, exit_side.value, order_type.value,
             abs(snap.size), stop_price=new_price, reduce_only=True, oco_group=f"pos-{position_id}",
         )
-        logger.info(f"[TP UPDATED] pos={position_id} {snap.symbol} new_TP={new_price:.4f}")
+        logger.info(f"[{leg} UPDATED] pos={position_id} {snap.symbol} new_{leg}={new_price:.4f}")
 
     async def _handle_exit_fill(self, order, event: ExecutionReportEvent) -> None:
         realized_delta = 0.0
