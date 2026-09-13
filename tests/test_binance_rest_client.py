@@ -169,3 +169,79 @@ async def test_cancel_order_falls_through_to_algo_book_on_not_found(monkeypatch)
     result = await client.cancel_order("BTCUSDT", "NXS_EXIT_1_SL")
 
     assert result["algoId"] == 5
+
+
+async def test_get_open_orders_merges_regular_and_algo_books(monkeypatch):
+    """
+    The actual gap behind 8 conditional (STOP_MARKET/TAKE_PROFIT_MARKET)
+    orders resting on Binance with zero visibility in this application:
+    nothing ever called /fapi/v1/openAlgoOrders. get_open_orders() must
+    return BOTH books merged, with algo entries normalized to the same
+    shape a regular order has (clientOrderId, status, etc.) -- see
+    OrderManager.reconcile_broker_state, which relies on this.
+    """
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fapi/v1/openOrders":
+            return httpx.Response(200, json=[
+                {"orderId": 1, "clientOrderId": "NXS_abc", "symbol": "BTCUSDT", "status": "NEW"}
+            ])
+        assert request.url.path == "/fapi/v1/openAlgoOrders"
+        return httpx.Response(200, json=[
+            {
+                "algoId": 999, "clientAlgoId": "NXS_EXIT_1_SL", "symbol": "BTCUSDT",
+                "side": "SELL", "orderType": "STOP_MARKET", "algoStatus": "NEW",
+                "triggerPrice": "95.0", "reduceOnly": True, "actualQty": "0", "actualPrice": "0",
+            },
+        ])
+
+    client = _client_with_transport(handler)
+    result = await client.get_open_orders()
+
+    assert len(result) == 2
+    regular = next(o for o in result if o["clientOrderId"] == "NXS_abc")
+    assert regular["status"] == "NEW"
+    algo = next(o for o in result if o["clientOrderId"] == "NXS_EXIT_1_SL")
+    assert algo["status"] == "NEW"
+    assert algo["symbol"] == "BTCUSDT"
+    assert algo["stopPrice"] == "95.0"
+    assert algo["orderId"] == 999
+
+
+async def test_get_open_orders_filters_algo_book_by_symbol_client_side(monkeypatch):
+    """/fapi/v1/openAlgoOrders is always queried account-wide (not confirmed
+    to accept a symbol filter) -- a symbol-scoped call must still only
+    return that symbol's algo orders, filtered after the fact."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fapi/v1/openOrders":
+            assert dict(request.url.params)["symbol"] == "BTCUSDT"
+            return httpx.Response(200, json=[])
+        assert request.url.path == "/fapi/v1/openAlgoOrders"
+        assert "symbol" not in dict(request.url.params)
+        return httpx.Response(200, json=[
+            {"algoId": 1, "clientAlgoId": "a", "symbol": "BTCUSDT", "algoStatus": "NEW"},
+            {"algoId": 2, "clientAlgoId": "b", "symbol": "ETHUSDT", "algoStatus": "NEW"},
+        ])
+
+    client = _client_with_transport(handler)
+    result = await client.get_open_orders(symbol="BTCUSDT")
+
+    assert [o["clientOrderId"] for o in result] == ["a"]
+
+
+async def test_get_open_orders_survives_algo_book_failure(monkeypatch):
+    """A failed algo-book fetch must not blow up the whole call -- it
+    should degrade to regular-book-only results rather than raise."""
+    async def fast_sleep(_seconds):
+        pass
+    monkeypatch.setattr("execution.brokers.binance_rest.asyncio.sleep", fast_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fapi/v1/openOrders":
+            return httpx.Response(200, json=[{"orderId": 1, "clientOrderId": "x", "symbol": "BTCUSDT", "status": "NEW"}])
+        return httpx.Response(500, json={"msg": "internal error"})
+
+    client = _client_with_transport(handler)
+    result = await client.get_open_orders()
+
+    assert len(result) == 1
+    assert result[0]["clientOrderId"] == "x"

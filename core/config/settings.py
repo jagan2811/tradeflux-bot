@@ -102,6 +102,34 @@ class Settings(BaseSettings):
     # check meaningfully delays the drawdown kill switch tripping.
     MONITOR_LOOP_INTERVAL_SECONDS: float = 5.0
 
+    # A ledger mismatch (our position size vs. the broker's) must persist
+    # across this many consecutive _poll_position_reconciliation checks
+    # (each MONITOR_LOOP_INTERVAL_SECONDS-independent -- see
+    # trading_engine.py, which polls this every 60s) before it's escalated
+    # to CRITICAL + an alert. Confirmed live: a real fill's execution
+    # report can lag the broker's own state by several minutes under real
+    # concurrent multi-bot load (the separate order-level reconciliation
+    # loop, not the user-data-stream, ends up being what actually catches
+    # it) -- self-healing mismatches observed taking up to ~4.3 minutes to
+    # resolve on their own. Below this threshold, a mismatch logs at
+    # WARNING (no alert) instead of screaming "needs manual review" for
+    # something that's very likely already resolving itself.
+    POSITION_MISMATCH_ALERT_AFTER_CHECKS: int = 3
+
+    # How often OrderManager.reconcile_broker_state() runs -- a bidirectional
+    # sweep of the broker's own open-order book (regular + algo/conditional)
+    # against the DB, in both directions: (1) an order the DB still thinks
+    # is open but the broker no longer shows -- resolved immediately here
+    # instead of waiting for resolve_stale_orders()'s own age-gated/backoff
+    # cadence, directly closing the gap that produces the LEDGER MISMATCH
+    # alerts above; (2) an order resting on the broker with no matching
+    # open row in the DB at all -- invisible to every other check, since
+    # resolve_stale_orders() only ever looks at orders it already knows
+    # about. Deliberately more frequent than RECONCILE_INTERVAL_SECONDS'
+    # per-order recheck backoff, since this one bulk call covers every
+    # symbol at once rather than one order at a time.
+    BROKER_RECONCILE_INTERVAL_SECONDS: float = 30.0
+
     # --- Alerting --------------------------------------------------------------
     # Optional webhook for critical events (kill switch, duplicate-instance
     # rejection, position-ledger mismatch). Works with Slack or Discord

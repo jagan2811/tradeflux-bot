@@ -472,8 +472,58 @@ class BinanceRestClient:
         }
 
     async def get_open_orders(self, symbol: Optional[str] = None) -> List[dict]:
+        """
+        Every currently-open order for `symbol` (or the whole account if
+        omitted), across BOTH the regular order book and the algo
+        (conditional) order book. STOP_MARKET/TAKE_PROFIT_MARKET orders
+        only ever rest on the algo book (see _ALGO_ORDER_TYPES) -- a
+        caller that only checked /fapi/v1/openOrders would never see them
+        at all. Confirmed live: this is exactly how 8 resting conditional
+        bracket orders went completely invisible to this application (no
+        DB row, no dashboard visibility, no reconciliation) -- nothing in
+        this codebase called /fapi/v1/openAlgoOrders before.
+
+        Algo entries are normalized to the same shape get_order() already
+        produces for a single algo order, so callers (OrderManager.
+        reconcile_broker_state) never need to know which book an order
+        actually came from.
+
+        /fapi/v1/openAlgoOrders is always queried account-wide (no symbol
+        param) and filtered client-side afterward -- unlike the regular
+        book, Binance's algo-order-list endpoint isn't confirmed to accept
+        a symbol filter, and account-wide is exactly what a full
+        reconciliation sweep needs anyway.
+        """
         params = {"symbol": symbol.upper()} if symbol else {}
-        return await self._request("GET", "/fapi/v1/openOrders", params, retryable=True)
+        regular = await self._request("GET", "/fapi/v1/openOrders", params, retryable=True)
+
+        try:
+            algo_raw = await self._request("GET", "/fapi/v1/openAlgoOrders", {}, retryable=True)
+        except Exception as e:
+            logger.error(f"get_open_orders: fetching open algo orders failed, returning regular-book orders only: {e}")
+            algo_raw = []
+        algo_list = algo_raw if isinstance(algo_raw, list) else algo_raw.get("orders", [])
+        if symbol:
+            algo_list = [a for a in algo_list if (a.get("symbol") or "").upper() == symbol.upper()]
+
+        status_map = {"NEW": "NEW", "TRIGGERING": "NEW", "TRIGGERED": "FILLED",
+                      "FINISHED": "FILLED", "CANCELED": "CANCELED", "REJECTED": "REJECTED"}
+        normalized_algo = [
+            {
+                "orderId": a.get("actualOrderId") or a.get("algoId"),
+                "clientOrderId": a.get("clientAlgoId"),
+                "symbol": a.get("symbol"),
+                "side": a.get("side"),
+                "type": a.get("orderType") or a.get("type"),
+                "status": status_map.get(a.get("algoStatus"), a.get("algoStatus")),
+                "stopPrice": a.get("triggerPrice"),
+                "reduceOnly": a.get("reduceOnly"),
+                "executedQty": a.get("actualQty") or "0",
+                "avgPrice": a.get("actualPrice") or "0",
+            }
+            for a in algo_list
+        ]
+        return list(regular) + normalized_algo
 
     async def get_positions(self) -> List[dict]:
         return await self._request("GET", "/fapi/v2/positionRisk", {}, retryable=True)

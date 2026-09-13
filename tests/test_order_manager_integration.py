@@ -1219,6 +1219,187 @@ async def test_cancel_sibling_bracket_immediately_marks_it_canceled_in_the_db(om
     assert sl_order.status == OrderStatus.CANCELED, "should be reflected in the DB immediately, not left NEW"
 
 
+@pytest.fixture
+def scoped_broker_reconciliation(monkeypatch):
+    """
+    OrderManager.reconcile_broker_state() deliberately queries every
+    non-terminal order account-wide via TradingRepository.get_open_orders
+    (by design -- see its docstring, it must see the whole account in
+    production). That is NOT safe to exercise directly against this test
+    suite's shared, non-isolated DB (see conftest.py's own docstring):
+    without scoping, it would also pull in every OTHER real bot's live
+    orders and reconcile them against THIS test's stubbed/paper broker,
+    which knows nothing about them -- every one looks "not found" and
+    gets marked a step closer to (or all the way to) EXPIRED. Confirmed
+    the hard way once already: an earlier, unscoped version of these
+    tests wrongly EXPIRED 6 real, still-resting bracket orders belonging
+    to the actual live trading engine sharing this database, repaired by
+    hand afterward.
+
+    Every test that calls om.reconcile_broker_state() directly must use
+    this fixture, scoping TradingRepository.get_open_orders to this
+    test's own bot_id=999 rows for its duration.
+    """
+    real_get_open_orders = TradingRepository.get_open_orders
+
+    async def scoped(self, symbol=None):
+        orders = await real_get_open_orders(self, symbol=symbol)
+        return [o for o in orders if o.bot_id == 999]
+
+    monkeypatch.setattr(TradingRepository, "get_open_orders", scoped)
+
+
+async def test_reconcile_broker_state_resolves_a_db_open_order_the_broker_no_longer_shows(om, db_session, scoped_broker_reconciliation):
+    """
+    Direction 1 of OrderManager.reconcile_broker_state: an order the DB
+    still considers open (NEW) but that no longer appears in the broker's
+    open-order list must be resolved immediately -- the direct fix for a
+    confirmed-live gap where a real fill's execution report lagged the
+    broker's own state by several minutes under real load, with only the
+    much slower resolve_stale_orders() backoff cadence eventually catching
+    it. reconcile_broker_state must not wait for that -- it should apply
+    the real (FILLED) status the moment it runs.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    tp_client_order_id = f"NXS_EXIT_{snap.id}_TP"
+
+    # Back-date it past reconcile_broker_state's freshness gate (a
+    # brand-new order may simply not have reached the broker yet).
+    old_time = utcnow() - timedelta(seconds=999)
+    await db_session.execute(text(
+        "UPDATE order_executions SET created_at = :t WHERE client_order_id = :cid"
+    ), {"t": old_time, "cid": tp_client_order_id})
+    await db_session.commit()
+
+    # The broker's open-order list no longer includes the TP bracket (as
+    # if it had already filled on the exchange) -- only the SL leg is
+    # still open.
+    sl_client_order_id = f"NXS_EXIT_{snap.id}_SL"
+
+    async def fake_get_open_orders(symbol=None):
+        return [{"clientOrderId": sl_client_order_id, "symbol": "BTCUSDT", "status": "NEW"}]
+    broker.get_open_orders = fake_get_open_orders
+
+    async def stub_get_order(symbol, client_order_id):
+        if client_order_id == tp_client_order_id:
+            return {
+                "orderId": "999999", "clientOrderId": client_order_id, "status": "FILLED",
+                "executedQty": str(snap.size), "avgPrice": str(snap.take_profit_price),
+            }
+        return await broker.get_order(symbol, client_order_id)
+    broker.get_order = stub_get_order
+
+    await om.reconcile_broker_state()
+
+    db_session.expire_all()
+    repo = TradingRepository(db_session)
+    order = await repo.get_order_by_client_id(tp_client_order_id)
+    assert order.status == OrderStatus.FILLED
+    assert om.position_store.get(999, "BTCUSDT") is None, "the position should now be closed"
+
+
+async def test_reconcile_broker_state_does_not_touch_orders_too_fresh_to_judge(om, db_session, scoped_broker_reconciliation):
+    """A just-created order may simply not have reached the broker's
+    open-order list yet (the DB row is written before place_order() is
+    even called) -- reconcile_broker_state must not treat that as
+    evidence of anything and must not increment dead_check_count."""
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    # Brackets were just placed -- created_at is fresh (not backdated).
+
+    async def empty_open_orders(symbol=None):
+        return []  # broker shows nothing open at all
+    broker.get_open_orders = empty_open_orders
+
+    get_order_calls = []
+    real_get_order = broker.get_order
+
+    async def spy_get_order(symbol, client_order_id):
+        get_order_calls.append(client_order_id)
+        return await real_get_order(symbol, client_order_id)
+    broker.get_order = spy_get_order
+
+    await om.reconcile_broker_state()
+
+    assert get_order_calls == [], "fresh orders must not be individually re-checked yet"
+    repo = TradingRepository(db_session)
+    tp_order = await repo.get_order_by_client_id(f"NXS_EXIT_{snap.id}_TP")
+    assert tp_order.status == OrderStatus.NEW
+    assert tp_order.dead_check_count == 0
+
+
+async def test_reconcile_broker_state_flags_an_untracked_broker_order(om, db_session, scoped_broker_reconciliation):
+    """
+    Direction 2 of OrderManager.reconcile_broker_state: an order resting
+    on the broker with no matching open row in the DB at all must be
+    detected and surfaced (system_flags + a CRITICAL alert), not silently
+    ignored -- confirmed live: 8 conditional orders resting on Binance
+    with zero DB row, invisible to every dashboard view and to
+    resolve_stale_orders() (which only ever checks orders it already
+    knows about).
+    """
+    broker = om.broker
+
+    async def untracked_open_orders(symbol=None):
+        return [{
+            "clientOrderId": "NXS_EXIT_999999_TP", "symbol": "ETHUSDT",
+            "side": "SELL", "type": "TAKE_PROFIT_MARKET", "status": "NEW",
+        }]
+    broker.get_open_orders = untracked_open_orders
+
+    await om.reconcile_broker_state()
+
+    result = await db_session.execute(text(
+        "SELECT value FROM system_flags WHERE key = 'untracked_broker_orders_detected'"
+    ))
+    row = result.fetchone()
+    assert row is not None and bool(row[0]) is True
+
+
+async def test_reconcile_broker_state_clears_untracked_flag_once_resolved(om, db_session, scoped_broker_reconciliation):
+    """The untracked-order flag must go back to False once the broker no
+    longer shows anything the DB doesn't already know about -- it's a
+    live signal, not a permanent scar."""
+    broker = om.broker
+
+    async def untracked_open_orders(symbol=None):
+        return [{"clientOrderId": "NXS_EXIT_999999_TP", "symbol": "ETHUSDT", "status": "NEW"}]
+    broker.get_open_orders = untracked_open_orders
+    await om.reconcile_broker_state()
+
+    async def nothing_open(symbol=None):
+        return []
+    broker.get_open_orders = nothing_open
+    await om.reconcile_broker_state()
+
+    result = await db_session.execute(text(
+        "SELECT value FROM system_flags WHERE key = 'untracked_broker_orders_detected'"
+    ))
+    row = result.fetchone()
+    assert row is not None and bool(row[0]) is False
+
+
 async def test_get_current_equity_prefers_live_price_over_candle_close(db_session):
     """
     The drawdown kill switch needs prices fresh enough to react within a

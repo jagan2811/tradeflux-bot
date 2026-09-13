@@ -34,6 +34,31 @@ A staged live capture was run against the running testnet account to settle the 
 
 ---
 
+## 1b. Second Live Confirmation (2026-09-13, real trading load) — D1 delivery reliability is an ACTIVE issue, and a first version of S-1 is now implemented
+
+Several hours after §1a, the live engine (now trading for real across 15 bots) produced a repeating pattern in its own logs, seven times over ~3.5 hours:
+
+1. A bracket order (SL or TP) genuinely fills on Binance.
+2. The position stays `OPEN` in the DB/PositionStore because the fill's `ORDER_TRADE_UPDATE` was never applied via the live user-data-stream path (confirmed: `[POSITION CLOSED]` never appears at fill time; only later via `[RECONCILE] ... was NEW in DB but broker reports FILLED`).
+3. `_poll_position_reconciliation` (the 60s ledger check) fires a `CRITICAL [LEDGER MISMATCH] ... Needs manual review` alert — sometimes **repeatedly, every 60s for 1–4.3 minutes** (e.g. pos 1632 XMRUSDT: 5 consecutive alerts over ~4.3 minutes) — before the separate, REST-polling `resolve_stale_orders()` loop eventually discovers and applies the real terminal status.
+
+Every one of the seven incidents self-resolved with correct final PnL; nothing went naked or duplicated. This **revises §1a's D1 downgrade**: the single isolated capture there proved the *matching logic* (fill → `clientAlgoId`) is correct, but it had the user-data-stream to itself. Under real concurrent multi-bot load, fill delivery via that single account-wide stream is evidently **not fully reliable** — some fills are missed or delayed, and only the slower REST-based reconciliation catches them, several minutes late. **D1 is reclassified from "disproven" to "confirmed active, recurring roughly every ~30 minutes across the fleet."**
+
+### Fixes implemented (2026-09-13)
+
+**1. Grace period on `_poll_position_reconciliation`** (`apps/worker/trading_engine.py`) — a mismatch must now persist across `settings.POSITION_MISMATCH_ALERT_AFTER_CHECKS` (default 3, ~3 minutes) consecutive 60s checks before escalating to `CRITICAL` + `send_alert`; below that it logs at `WARNING` with a visible grace counter. The comparison and streak bookkeeping were extracted into pure, unit-tested functions (`_compute_position_mismatches`, `_update_mismatch_streaks`) so the threshold logic doesn't require constructing a full engine to test.
+
+**2. First version of S-1, the bidirectional reconciler** (`execution/oms/order_manager.py: reconcile_broker_state()`, `execution/brokers/binance_rest.py: get_open_orders()`):
+- `get_open_orders()` now merges the regular book (`/fapi/v1/openOrders`) with the algo/conditional book (`/fapi/v1/openAlgoOrders`) — the exact call that was never made anywhere in this codebase before, and the direct fix for the 8 invisible orphans in §1a.
+- `OrderManager.reconcile_broker_state()`, run every `settings.BROKER_RECONCILE_INTERVAL_SECONDS` (default 30s) via a new `_periodic_broker_reconciliation` task, does two things:
+  - **Direction 1** (closes the gap this section is about): any order the DB still considers open but the broker's current open-order list no longer shows is resolved **immediately** via the same per-order logic `resolve_stale_orders()` uses (extracted into a shared `_reconcile_one_order` helper so both callers share one tested state-machine path) — instead of waiting for that loop's own age-gated/backoff cadence. A freshly-created order (younger than 10s) is excluded, since it may simply not have reached the broker yet.
+  - **Direction 2** (closes the 8-orphans gap directly): any order resting on the broker with no matching open DB row at all is surfaced via a `CRITICAL` alert and a new `untracked_broker_orders_detected` system flag — not yet auto-repaired (reconstructing it correctly needs to know which bot/position/leg it belongs to, which an untracked order doesn't carry; that's S-2's relational-model work, still open).
+- This is a **first version**, not the full S-1/S-2 from §10 — it detects and, for Direction 1, actively repairs; Direction 2 is detect-and-surface only. The full relational order model (parent/child/leg columns, matching by any identifier) remains open work.
+
+**Caution learned while building this:** `reconcile_broker_state()` deliberately queries every non-terminal order account-wide (correct for production, where it must see the whole account). Testing it directly against this test suite's shared, non-isolated database (see `tests/conftest.py`) without scoping caused exactly the failure mode this whole document describes: an early, unscoped version of the new tests reconciled *other real bots'* live orders against the test's own stubbed broker, which knew nothing about them, and wrongly `EXPIRED` 6 real, still-resting bracket orders belonging to the actual running engine. Caught immediately via a live Binance check (all 6 were still genuinely `NEW`) and repaired by hand; the tests were fixed with a `scoped_broker_reconciliation` fixture that scopes `TradingRepository.get_open_orders` to the test's own `bot_id=999` rows. Left here because it's a real demonstration of D2/RC-1's exact failure shape, caught in the act while fixing it.
+
+---
+
 ## 2. Root Cause(s)
 
 ### RC-1 (Primary, architectural): Reconciliation is one-directional and terminal states are a trap.
@@ -173,12 +198,15 @@ There is **no locking layer** (no DB row locks / `SELECT … FOR UPDATE`, no adv
 Two structural changes eliminate the *class* of bug; the rest are hardening.
 
 ### S-1 — Make Binance the source of truth via a **bidirectional reconciler** (fixes RC-1, D2, D9, and makes D1/D3/D5 self-healing).
+
+**Status: first version IMPLEMENTED 2026-09-13** — see §1b. `execution/brokers/binance_rest.py: get_open_orders()` now merges the regular + algo books; `execution/oms/order_manager.py: reconcile_broker_state()` (run every `BROKER_RECONCILE_INTERVAL_SECONDS`, default 30s, via `trading_engine.py`'s `_periodic_broker_reconciliation`) implements items 1–3 below for **orders**. Items 4–5 (full position-level adopt/reopen, and a "terminalized locally, later found live" audit trail) and the **positions** side of item 2 remain open work.
+
 Add a periodic **full reconciliation** (e.g. every 30–60s and on every reconnect/boot), per traded symbol:
-1. `openOrders = broker.get_open_orders(symbol)` and `positions = broker.get_positions()` — **including the algo/conditional book.**
-2. **Broker→DB:** for every open order on Binance with no matching non-terminal DB row → **re-import/repair** it (create or un-terminalize a row keyed by `clientOrderId`/`clientAlgoId`). This is the missing direction that would have auto-fixed every "conditional on Binance, gone from app" incident.
-3. **DB→broker:** for every non-terminal DB order absent from Binance's open set → confirm terminal via `get_order` (with the existing miss-grace) before terminalizing.
-4. **Positions:** reconcile size/side/entry against `get_positions`; a DB-OPEN position flat on Binance → close (already partially done reactively in `_reconcile_reduce_only_rejection`); a Binance position with no DB row → adopt or alert.
-5. Terminal states become **provisional, not absolute** — reconciliation may reopen a row it can prove is still live on Binance. (Keep an audit column for "terminalized locally, later found live.")
+1. `openOrders = broker.get_open_orders(symbol)` and `positions = broker.get_positions()` — **including the algo/conditional book.** ✅ done for orders.
+2. **Broker→DB:** for every open order on Binance with no matching non-terminal DB row → **re-import/repair** it (create or un-terminalize a row keyed by `clientOrderId`/`clientAlgoId`). This is the missing direction that would have auto-fixed every "conditional on Binance, gone from app" incident. ⚠️ Currently detect-and-alert only (`untracked_broker_orders_detected` flag) — auto-repair still needs S-2's relational model to know which bot/position/leg an untracked order belongs to.
+3. **DB→broker:** for every non-terminal DB order absent from Binance's open set → confirm terminal via `get_order` (with the existing miss-grace) before terminalizing. ✅ done (`reconcile_broker_state`'s Direction 1, reusing `resolve_stale_orders`'s `_reconcile_one_order`).
+4. **Positions:** reconcile size/side/entry against `get_positions`; a DB-OPEN position flat on Binance → close (already partially done reactively in `_reconcile_reduce_only_rejection`); a Binance position with no DB row → adopt or alert. Not yet done as its own periodic sweep (only reactive, on a ReduceOnly rejection).
+5. Terminal states become **provisional, not absolute** — reconciliation may reopen a row it can prove is still live on Binance. (Keep an audit column for "terminalized locally, later found live.") Not yet done.
 
 ### S-2 — Replace string-convention relationships with a **first-class relational order model** (fixes RC-2, D7, most of D4/D5 correctness).
 - Explicit columns/tables: `parent_order_id`, `oco_group_id`, `leg` (`SL`/`TP`/`ENTRY`/`CLOSE`), `order_book` (`REGULAR`/`ALGO`), and store **both** `client_order_id` and the Binance `algoId`/`orderId` and the **triggered child `orderId`** so a fill can be matched by *any* identifier, not just `clientOrderId`. This directly de-risks D1 (match the fill by child orderId when clientOrderId differs).

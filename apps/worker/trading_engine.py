@@ -1,7 +1,7 @@
 import asyncio
 import inspect
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import httpx
 from sqlalchemy import text
@@ -43,7 +43,7 @@ from risk.kill_switch import EmergencyKillSwitch
 
 from execution.brokers.factory import create_broker
 from execution.brokers.paper_broker import PaperBrokerClient
-from execution.oms.position_store import PositionStore
+from execution.oms.position_store import PositionStore, PositionSnapshot
 from execution.oms.order_manager import OrderManager
 
 logger = setup_logger("TradingEngine")
@@ -114,6 +114,51 @@ async def load_bots_from_db() -> List[BaseStrategy]:
     return strategies
 
 
+def _compute_position_mismatches(
+    open_snaps: List[PositionSnapshot],
+    broker_qty_by_symbol: Dict[str, float],
+) -> Dict[int, Tuple[PositionSnapshot, float, float]]:
+    """
+    Pure comparison step for _poll_position_reconciliation: for every
+    position we think is open, compares our tracked quantity (signed by
+    side) against the broker's reported quantity for that symbol (0.0 if
+    the broker shows nothing at all), within a small relative tolerance
+    to absorb float noise. Kept free of any I/O (DB, broker calls,
+    logging, alerting) specifically so this comparison logic -- including
+    the tolerance handling -- is unit-testable without constructing a
+    full TradingEngine (which needs a DB connection, WS adapters, etc. at
+    construction time).
+
+    Returns {position_id: (snapshot, our_signed_qty, broker_qty)} for
+    every mismatch found.
+    """
+    mismatches: Dict[int, Tuple[PositionSnapshot, float, float]] = {}
+    for snap in open_snaps:
+        our_qty = snap.size if snap.side == "LONG" else -snap.size
+        real_qty = broker_qty_by_symbol.get(snap.symbol, 0.0)
+        tolerance = max(0.001, abs(our_qty) * 0.01)
+        if abs(our_qty - real_qty) > tolerance:
+            mismatches[snap.id] = (snap, our_qty, real_qty)
+    return mismatches
+
+
+def _update_mismatch_streaks(
+    mismatched_ids: set,
+    streaks: Dict[int, int],
+) -> Dict[int, int]:
+    """
+    Pure bookkeeping step for _poll_position_reconciliation's grace
+    period: returns a NEW streak dict with every currently-mismatched
+    position's consecutive-check count incremented, and every
+    no-longer-mismatched position dropped entirely (resolved, whether by
+    the order-level reconciliation loop catching up or the position
+    closing outright). Kept free of I/O so the grace-period threshold
+    behavior (see settings.POSITION_MISMATCH_ALERT_AFTER_CHECKS) is
+    unit-testable in isolation.
+    """
+    return {pos_id: streaks.get(pos_id, 0) + 1 for pos_id in mismatched_ids}
+
+
 class TradingEngine:
     """
     The main asynchronous worker loop that coordinates market data ingestion,
@@ -178,6 +223,11 @@ class TradingEngine:
         self._http_client: Optional[httpx.AsyncClient] = None
         self._last_tick_broadcast: Dict[str, float] = {}
         self._last_live_price_write: Dict[str, float] = {}
+
+        # position_id -> consecutive-mismatch count, for
+        # _poll_position_reconciliation's grace period -- see
+        # _update_mismatch_streaks and settings.POSITION_MISMATCH_ALERT_AFTER_CHECKS.
+        self._position_mismatch_streaks: Dict[int, int] = {}
 
         # Dashboard-adjustable, polled from system_settings (see
         # _poll_min_signal_confidence) so moving the Risk tab's slider
@@ -462,6 +512,25 @@ class TradingEngine:
             except Exception as e:
                 logger.error(f"Periodic reconciliation failed: {e}")
 
+    async def _periodic_broker_reconciliation(self):
+        """
+        Bidirectional broker-vs-DB order sweep -- see
+        OrderManager.reconcile_broker_state's docstring. Distinct from
+        _periodic_reconciliation (which only ever re-checks orders the DB
+        already knows about, on that per-order loop's own age-gated
+        cadence): this asks the broker directly what it actually has open,
+        closing the gap that let a real fill sit stale in the DB for
+        minutes (see _poll_position_reconciliation's grace period) and
+        surfacing conditional orders resting on the broker with no DB row
+        at all -- confirmed live, both previously invisible until now.
+        """
+        while self.is_running:
+            await asyncio.sleep(settings.BROKER_RECONCILE_INTERVAL_SECONDS)
+            try:
+                await self.order_manager.reconcile_broker_state()
+            except Exception as e:
+                logger.error(f"Broker-state reconciliation failed: {e}")
+
     async def _poll_position_reconciliation(self):
         """
         Compares our own position ledger (position_store) against the
@@ -469,8 +538,20 @@ class TradingEngine:
         exposed to. This is the earliest possible signal of ledger drift —
         the exact class of bug (duplicate engine instances, a missed WS
         fill) that silently corrupted the SOL ledger for ~40 minutes before
-        it was caught by hand, entirely through manual inspection. A
-        mismatch here means something is wrong *right now*, not eventually.
+        it was caught by hand, entirely through manual inspection.
+
+        A mismatch must persist across
+        settings.POSITION_MISMATCH_ALERT_AFTER_CHECKS consecutive checks
+        (see _update_mismatch_streaks) before it's escalated to CRITICAL +
+        an alert -- confirmed live: a real fill's execution report can lag
+        the broker's own state by several minutes under real concurrent
+        multi-bot load, and the separate order-level reconciliation loop
+        (not this one) is what actually catches up and resolves it.
+        Screaming "needs manual review" on the very first check for
+        something that reliably self-heals within a few minutes was alert
+        fatigue on a false positive, not a useful signal. Below the
+        threshold this still logs at WARNING (with a visible grace
+        counter) so there's a trail without paging anyone.
         """
         while self.is_running:
             await asyncio.sleep(60)
@@ -482,13 +563,10 @@ class TradingEngine:
                     if qty != 0:
                         broker_qty_by_symbol[p["symbol"]] = qty
 
-                mismatches = []
-                for snap in self.position_store.all_open():
-                    our_qty = snap.size if snap.side == "LONG" else -snap.size
-                    real_qty = broker_qty_by_symbol.get(snap.symbol, 0.0)
-                    tolerance = max(0.001, abs(our_qty) * 0.01)
-                    if abs(our_qty - real_qty) > tolerance:
-                        mismatches.append((snap, our_qty, real_qty))
+                mismatches = _compute_position_mismatches(self.position_store.all_open(), broker_qty_by_symbol)
+                self._position_mismatch_streaks = _update_mismatch_streaks(
+                    set(mismatches.keys()), self._position_mismatch_streaks
+                )
 
                 async with AsyncSessionLocal() as session:
                     await session.execute(text("""
@@ -498,13 +576,19 @@ class TradingEngine:
                     """), {"active": bool(mismatches)})
                     await session.commit()
 
-                for snap, ours, real in mismatches:
+                for pos_id, (snap, ours, real) in mismatches.items():
+                    streak = self._position_mismatch_streaks[pos_id]
                     message = (
                         f"pos={snap.id} {snap.symbol} bot={snap.bot_id}: our ledger says "
-                        f"{ours}, broker reports {real}. Needs manual review."
+                        f"{ours}, broker reports {real}."
                     )
-                    logger.critical(f"[LEDGER MISMATCH] {message}")
-                    await send_alert("Position Ledger Mismatch Detected", message)
+                    if streak < settings.POSITION_MISMATCH_ALERT_AFTER_CHECKS:
+                        logger.warning(
+                            f"[LEDGER MISMATCH] (grace {streak}/{settings.POSITION_MISMATCH_ALERT_AFTER_CHECKS}) {message}"
+                        )
+                    else:
+                        logger.critical(f"[LEDGER MISMATCH] {message} Needs manual review.")
+                        await send_alert("Position Ledger Mismatch Detected", message)
             except Exception as e:
                 logger.error(f"Position reconciliation check failed: {e}")
 
@@ -669,6 +753,7 @@ class TradingEngine:
         asyncio.create_task(self._poll_stop_loss_update_requests())  # ← bridges the "Edit Stop Loss" action
         asyncio.create_task(self._poll_position_timeouts())      # ← force-closes past a bot's max_hold_minutes
         asyncio.create_task(self._periodic_reconciliation())
+        asyncio.create_task(self._periodic_broker_reconciliation())  # ← bidirectional broker-vs-DB order sweep
         asyncio.create_task(self._poll_custom_watchlist())   # ← bridges dashboard-added watchlist coins
 
         await self.ws_adapter.connect(self.handle_message)

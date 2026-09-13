@@ -1,6 +1,8 @@
 from datetime import date
 from typing import Dict, Optional, Tuple
 
+from sqlalchemy import text
+
 from core.config.settings import settings
 from core.exceptions import RiskViolationError, ExecutionError, OrderNotFoundError, ReduceOnlyRejectedError
 from core.logging import setup_logger, notify
@@ -927,94 +929,201 @@ class OrderManager:
             )
 
         for order in stale:
-            try:
-                broker_state = await self.broker.get_order(order.symbol, order.client_order_id)
-            except Exception as e:
-                # Anything reaching here means "couldn't get an answer this
-                # cycle" (rate limit exhausted, network error, unexpected
-                # failure) -- NOT "confirmed gone" (that's the OrderNotFoundError
-                # path inside get_order(), which surfaces as broker_state is
-                # None below, never as an exception). Deliberately does not
-                # touch dead_check_count: a failed check is not evidence of
-                # anything, and the order stays eligible for an immediate
-                # recheck next cycle since last_checked_at is untouched too.
-                logger.error(f"Reconciliation: get_order failed for {order.client_order_id}: {e}")
-                continue
+            await self._reconcile_one_order(order)
 
-            if broker_state is None:
-                # get_order() only returns None when BOTH the regular and
-                # algo order books positively confirmed (a real
-                # OrderNotFoundError) that this order doesn't exist -- a
-                # rate-limited or otherwise-failed lookup raises instead
-                # (caught above), so reaching here is a genuine "Binance
-                # says this isn't there" result, not a guess. Historically
-                # (before that distinction existed) a single such miss was
-                # trusted as proof of death, which incorrectly orphaned a
-                # real position multiple times live (ETHUSDT, BCHUSDC
-                # twice, BTCUSDT) whenever the miss was actually caused by
-                # transient API trouble rather than a real disappearance.
-                # This grace period is now cheap insurance against a rare,
-                # genuine eventual-consistency lag rather than the primary
-                # defense -- so it applies uniformly to every order type,
-                # not just algo orders (a plain LIMIT close resting for
-                # hours is just as real a "should not vanish on one miss"
-                # case as a bracket order).
-                new_count = order.dead_check_count + 1
-                if new_count < self._DEAD_CHECK_THRESHOLD:
-                    logger.warning(
-                        f"[RECONCILE] {order.client_order_id} not found by broker "
-                        f"({new_count}/{self._DEAD_CHECK_THRESHOLD} consecutive misses) "
-                        f"— not yet trusted as dead, will re-check next cycle."
-                    )
-                    async with AsyncSessionLocal() as session:
-                        repo = TradingRepository(session)
-                        await repo.update_order(order.client_order_id, dead_check_count=new_count)
-                    continue
+    async def _reconcile_one_order(self, order) -> None:
+        """
+        Positively resolves ONE order's real state against the broker and
+        applies it -- the actual per-order reconciliation mechanism shared
+        by two callers: resolve_stale_orders() (periodic, age-gated sweep
+        over every order the DB still considers open) and
+        reconcile_broker_state() (immediate re-check of a specific order
+        the broker's own open-order list no longer shows, without waiting
+        for resolve_stale_orders()'s own backoff cadence to get to it --
+        see that method's docstring for why the extra latency matters).
+        Extracted out of resolve_stale_orders() unchanged so both callers
+        share one tested state-machine path rather than two that could
+        drift apart.
+        """
+        try:
+            broker_state = await self.broker.get_order(order.symbol, order.client_order_id)
+        except Exception as e:
+            # Anything reaching here means "couldn't get an answer this
+            # cycle" (rate limit exhausted, network error, unexpected
+            # failure) -- NOT "confirmed gone" (that's the OrderNotFoundError
+            # path inside get_order(), which surfaces as broker_state is
+            # None below, never as an exception). Deliberately does not
+            # touch dead_check_count: a failed check is not evidence of
+            # anything, and the order stays eligible for an immediate
+            # recheck next cycle since last_checked_at is untouched too.
+            logger.error(f"Reconciliation: get_order failed for {order.client_order_id}: {e}")
+            return
 
-                logger.critical(
-                    f"[RECONCILE] {order.client_order_id} is stale and unknown to the broker "
-                    f"— likely never reached the exchange. Marking EXPIRED."
+        if broker_state is None:
+            # get_order() only returns None when BOTH the regular and
+            # algo order books positively confirmed (a real
+            # OrderNotFoundError) that this order doesn't exist -- a
+            # rate-limited or otherwise-failed lookup raises instead
+            # (caught above), so reaching here is a genuine "Binance
+            # says this isn't there" result, not a guess. Historically
+            # (before that distinction existed) a single such miss was
+            # trusted as proof of death, which incorrectly orphaned a
+            # real position multiple times live (ETHUSDT, BCHUSDC
+            # twice, BTCUSDT) whenever the miss was actually caused by
+            # transient API trouble rather than a real disappearance.
+            # This grace period is now cheap insurance against a rare,
+            # genuine eventual-consistency lag rather than the primary
+            # defense -- so it applies uniformly to every order type,
+            # not just algo orders (a plain LIMIT close resting for
+            # hours is just as real a "should not vanish on one miss"
+            # case as a bracket order).
+            new_count = order.dead_check_count + 1
+            if new_count < self._DEAD_CHECK_THRESHOLD:
+                logger.warning(
+                    f"[RECONCILE] {order.client_order_id} not found by broker "
+                    f"({new_count}/{self._DEAD_CHECK_THRESHOLD} consecutive misses) "
+                    f"— not yet trusted as dead, will re-check next cycle."
                 )
-                # Terminal status is required here, not just a review note --
-                # get_stale_orders() only matches PENDING_NEW/NEW, so leaving
-                # this order in either of those statuses forever means every
-                # future reconciliation cycle re-checks the same confirmed-dead
-                # order against the broker indefinitely (confirmed live: dozens
-                # of these accumulating and getting re-queried every 15s).
                 async with AsyncSessionLocal() as session:
                     repo = TradingRepository(session)
-                    await repo.update_order(
-                        order.client_order_id,
-                        status=OrderStatus.EXPIRED,
-                        dead_check_count=new_count,
-                        review_reason="stale: broker has no record of this order",
-                    )
-                continue
+                    await repo.update_order(order.client_order_id, dead_check_count=new_count)
+                return
 
-            # Positively confirmed still resting. Reset dead_check_count (a
-            # prior miss, if any, was transient) AND stamp last_checked_at
-            # so this order backs off to the slow RECONCILE_RECHECK_INTERVAL_SECONDS
-            # cadence instead of being re-verified again next cycle -- it's
-            # known-healthy right now, not ambiguous.
+            logger.critical(
+                f"[RECONCILE] {order.client_order_id} is stale and unknown to the broker "
+                f"— likely never reached the exchange. Marking EXPIRED."
+            )
+            # Terminal status is required here, not just a review note --
+            # get_stale_orders() only matches PENDING_NEW/NEW, so leaving
+            # this order in either of those statuses forever means every
+            # future reconciliation cycle re-checks the same confirmed-dead
+            # order against the broker indefinitely (confirmed live: dozens
+            # of these accumulating and getting re-queried every 15s).
             async with AsyncSessionLocal() as session:
                 repo = TradingRepository(session)
                 await repo.update_order(
-                    order.client_order_id, dead_check_count=0, last_checked_at=utcnow(),
+                    order.client_order_id,
+                    status=OrderStatus.EXPIRED,
+                    dead_check_count=new_count,
+                    review_reason="stale: broker has no record of this order",
                 )
+            return
 
-            mapped_status = _map_status(broker_state.get("status"))
-            if mapped_status and mapped_status != order.status:
-                logger.warning(
-                    f"[RECONCILE] {order.client_order_id} was {order.status.value} in DB but "
-                    f"broker reports {mapped_status.value} — applying the real status."
-                )
-                event = ExecutionReportEvent(
-                    order_id=str(broker_state.get("exchange_order_id") or broker_state.get("orderId") or order.exchange_order_id or ""),
-                    client_order_id=order.client_order_id,
-                    symbol=order.symbol,
-                    side=order.side if isinstance(order.side, OrderSide) else OrderSide(order.side),
-                    status=mapped_status,
-                    filled_quantity=float(broker_state.get("executedQty", 0) or 0),
-                    average_price=float(broker_state.get("avgPrice", 0) or 0),
-                )
-                await self.on_execution_report(event)
+        # Positively confirmed still resting. Reset dead_check_count (a
+        # prior miss, if any, was transient) AND stamp last_checked_at
+        # so this order backs off to the slow RECONCILE_RECHECK_INTERVAL_SECONDS
+        # cadence instead of being re-verified again next cycle -- it's
+        # known-healthy right now, not ambiguous.
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            await repo.update_order(
+                order.client_order_id, dead_check_count=0, last_checked_at=utcnow(),
+            )
+
+        mapped_status = _map_status(broker_state.get("status"))
+        if mapped_status and mapped_status != order.status:
+            logger.warning(
+                f"[RECONCILE] {order.client_order_id} was {order.status.value} in DB but "
+                f"broker reports {mapped_status.value} — applying the real status."
+            )
+            event = ExecutionReportEvent(
+                order_id=str(broker_state.get("exchange_order_id") or broker_state.get("orderId") or order.exchange_order_id or ""),
+                client_order_id=order.client_order_id,
+                symbol=order.symbol,
+                side=order.side if isinstance(order.side, OrderSide) else OrderSide(order.side),
+                status=mapped_status,
+                filled_quantity=float(broker_state.get("executedQty", 0) or 0),
+                average_price=float(broker_state.get("avgPrice", 0) or 0),
+            )
+            await self.on_execution_report(event)
+
+    # ------------------------------------------------------------------
+    # Bidirectional broker-vs-DB order reconciliation
+    # ------------------------------------------------------------------
+    async def reconcile_broker_state(self) -> None:
+        """
+        Bidirectional sweep of the broker's own open-order book (regular +
+        algo/conditional, see BinanceRestClient.get_open_orders) against
+        the DB. Directly targets two gaps confirmed live, both stemming
+        from the same root cause (RC-1 in ORDER_LIFECYCLE_AUDIT.md): the
+        app never asked the broker what it actually has open, so it could
+        only ever learn about drift by polling orders it already knew
+        about, on that per-order loop's own age-gated/backoff schedule.
+
+        Direction 1 -- the DB still considers an order open (PENDING_NEW/
+        NEW/PARTIALLY_FILLED) but the broker's current open-order list no
+        longer includes it: resolved immediately via the same per-order
+        logic resolve_stale_orders() uses (_reconcile_one_order), instead
+        of waiting for that loop's own recheck cadence. Confirmed live:
+        this exact gap left several positions sitting stale for 1-4+
+        minutes while repeated CRITICAL "LEDGER MISMATCH... needs manual
+        review" alerts fired for something that was already resolving
+        itself -- see _poll_position_reconciliation's grace period in
+        trading_engine.py, which this directly shortens the need for.
+        A freshly-created order (younger than _MIN_ORDER_AGE_SECONDS)
+        is excluded -- it may simply not have reached the broker yet
+        (create_pending_order writes the DB row before the broker call is
+        even made), which is not evidence of anything.
+
+        Direction 2 -- the broker has an order resting that the DB has no
+        open row for at all: NOT auto-repaired here (safely reconstructing
+        it would need to know which bot/position/leg it belongs to, which
+        an untracked order doesn't carry -- see the audit's S-1/S-2
+        distinction), just surfaced via a CRITICAL alert and the
+        `untracked_broker_orders_detected` system flag, so it's no longer
+        completely invisible to every dashboard view and every other
+        reconciliation path the way it was before this method existed.
+        Confirmed live: 8 conditional orders resting on Binance with zero
+        DB row, invisible until this method's introduction.
+        """
+        try:
+            broker_orders = await self.broker.get_open_orders()
+        except Exception as e:
+            logger.error(f"reconcile_broker_state: failed to fetch broker open orders: {e}")
+            return
+
+        broker_open_cids = {
+            o.get("clientOrderId") for o in broker_orders if o.get("clientOrderId")
+        }
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            db_open = await repo.get_open_orders()
+
+        now = utcnow()
+        for order in db_open:
+            if order.client_order_id in broker_open_cids:
+                continue
+            age_seconds = (now - order.created_at).total_seconds() if order.created_at else self._MIN_ORDER_AGE_SECONDS
+            if age_seconds < self._MIN_ORDER_AGE_SECONDS:
+                # Too fresh to judge -- the broker call for this order may
+                # simply not have completed yet (the DB row is written
+                # before place_order() is even called; see
+                # OrderManager.submit_entry/_place_exit_brackets).
+                continue
+            await self._reconcile_one_order(order)
+
+        db_open_cids = {o.client_order_id for o in db_open}
+        untracked = [o for o in broker_orders if o.get("clientOrderId") not in db_open_cids]
+
+        async with AsyncSessionLocal() as session:
+            await session.execute(text("""
+                INSERT INTO system_flags (key, value)
+                VALUES ('untracked_broker_orders_detected', :active)
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """), {"active": bool(untracked)})
+            await session.commit()
+
+        for o in untracked:
+            message = (
+                f"{o.get('symbol')} {o.get('side')} {o.get('type')} "
+                f"clientOrderId={o.get('clientOrderId')!r} status={o.get('status')} "
+                f"-- resting on the broker with no matching open order in our DB."
+            )
+            logger.critical(f"[UNTRACKED ORDER] {message}")
+            await send_alert("Untracked Broker Order Detected", message)
+
+    # Minimum age (seconds) before an order missing from the broker's open
+    # set is trusted as evidence of anything, in reconcile_broker_state's
+    # Direction 1 -- see its docstring.
+    _MIN_ORDER_AGE_SECONDS = 10
