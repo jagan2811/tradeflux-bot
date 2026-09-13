@@ -16,6 +16,7 @@ from core.models.enums import OrderSide, OrderType, OrderStatus, ExitReason, Pos
 from core.models.events import SignalEvent, ExecutionReportEvent
 from core.time_utils import utcnow
 from database.repository import TradingRepository
+from database.models.position import Position
 from execution.brokers.paper_broker import PaperBrokerClient
 from execution.oms.order_manager import OrderManager
 from execution.oms.position_store import PositionStore
@@ -25,8 +26,24 @@ from risk.kill_switch import EmergencyKillSwitch
 
 
 async def _drain(broker: PaperBrokerClient):
+    """
+    Awaits every in-flight scheduled fill/cancel task to completion.
+
+    The trailing asyncio.sleep(0) matters: awaiting an ALREADY-DONE
+    task/future resolves synchronously in this asyncio implementation
+    without yielding control back to the event loop, so a task's own
+    add_done_callback cleanup (task.add_done_callback(set.discard), which
+    is scheduled via loop.call_soon() when the task completes) may not
+    have run yet by the time gather() returns -- without a real yield
+    here, the `while` condition can keep observing the same
+    already-finished-but-not-yet-discarded task forever, spinning at full
+    CPU with no progress. Confirmed empirically: removing this sleep(0)
+    reproduces an infinite busy-loop once cancel_order's execution-report
+    emission became a deferred create_task() (see paper_broker.py).
+    """
     while broker._background_tasks:
         await asyncio.gather(*list(broker._background_tasks))
+        await asyncio.sleep(0)
 
 
 @pytest.fixture
@@ -1461,3 +1478,457 @@ async def test_get_current_equity_prefers_live_price_over_candle_close(db_sessio
         await db_session.execute(text("DELETE FROM candlesticks WHERE symbol = :symbol"), {"symbol": symbol})
         await db_session.execute(text("DELETE FROM live_prices WHERE symbol = :symbol"), {"symbol": symbol})
         await db_session.commit()
+
+
+# ======================================================================
+# D11 -- bracket-leg placement retry + naked-position guard sweep
+# ======================================================================
+
+async def _open_test_position(om, broker):
+    """Shared setup: submit one entry signal and wait for it to fully
+    open (position + both brackets), returning the resulting snapshot."""
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    return snap
+
+
+async def test_bracket_leg_retries_with_widening_trigger_after_placement_failure(om):
+    """
+    D11: a bracket leg that fails to place (e.g. Binance -2021 "would
+    immediately trigger" because price moved past the trigger between
+    fill and placement) must be retried with a widened trigger rather
+    than left unarmed forever. Confirmed live: without this, 3 of 9 open
+    positions ran with no stop-loss for hours.
+    """
+    broker = om.broker
+    real_place_order = broker.place_order
+    sl_attempts = []
+
+    async def flaky_place_order(*args, **kwargs):
+        if kwargs.get("order_type") == OrderType.STOP_MARKET.value:
+            sl_attempts.append(kwargs.get("stop_price"))
+            if len(sl_attempts) < 2:
+                raise ExecutionError("simulated -2021 would immediately trigger")
+        return await real_place_order(*args, **kwargs)
+
+    broker.place_order = flaky_place_order
+    try:
+        snap = await _open_test_position(om, broker)
+    finally:
+        broker.place_order = real_place_order
+
+    assert len(sl_attempts) == 2, "the SL leg should have been retried once after the first failure"
+    assert sl_attempts[1] != sl_attempts[0], "the retry must use a widened trigger, not repeat the same one"
+
+    sl_id = f"NXS_EXIT_{snap.id}_SL_R2"
+    assert sl_id in broker.resting_orders, "the retried SL should now actually be resting on the broker"
+
+
+async def test_bracket_leg_alerts_and_leaves_position_half_protected_after_exhausting_retries(om, monkeypatch):
+    """
+    When every retry attempt fails, the position must still open (its TP
+    leg and the position itself are fine) but a CRITICAL alert must fire
+    identifying exactly which leg is missing -- this is the "needs
+    immediate manual review" fallback for when even the widened retries
+    can't get a leg to rest.
+    """
+    broker = om.broker
+    real_place_order = broker.place_order
+
+    async def always_fail_sl(*args, **kwargs):
+        if kwargs.get("order_type") == OrderType.STOP_MARKET.value:
+            raise ExecutionError("simulated persistent rejection")
+        return await real_place_order(*args, **kwargs)
+
+    broker.place_order = always_fail_sl
+
+    alerts = []
+
+    async def fake_send_alert(title, message, level="critical"):
+        alerts.append((title, message))
+
+    monkeypatch.setattr("execution.oms.order_manager.send_alert", fake_send_alert)
+
+    try:
+        snap = await _open_test_position(om, broker)
+    finally:
+        broker.place_order = real_place_order
+
+    assert snap is not None, "the position must still open even though its SL failed to arm"
+    assert any("Missing Stop-Loss" in title for title, _ in alerts), (
+        f"expected a half-protected-position alert, got: {alerts}"
+    )
+    # No SL order of any retry generation should be resting.
+    assert not any(cid.startswith(f"NXS_EXIT_{snap.id}_SL") for cid in broker.resting_orders)
+    # But the TP leg (unaffected by the mock) must still be armed.
+    assert f"NXS_EXIT_{snap.id}_TP" in broker.resting_orders
+
+
+async def test_guard_naked_positions_rearms_a_missing_leg(om, db_session):
+    """
+    Second half of the D11 fix: a leg that was live and later ended up
+    dead for any OTHER reason (wrongly terminalized by reconciliation,
+    manually cancelled on the exchange) must also be caught -- not just a
+    leg that failed at initial placement time (covered by the test above).
+    """
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+
+    sl_id = f"NXS_EXIT_{snap.id}_SL"
+    assert sl_id in broker.resting_orders
+
+    # Simulate the SL having silently disappeared from the broker (e.g.
+    # wrongly cancelled/expired by a buggy reconciliation cycle) while the
+    # position is still open -- exactly the state a wrongly-terminalized
+    # order would be in.
+    broker.resting_orders.pop(sl_id)
+    repo = TradingRepository(db_session)
+    await repo.update_order(sl_id, status=OrderStatus.EXPIRED)
+    db_session.expire_all()
+
+    await om.guard_naked_positions()
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    open_orders = await repo.get_open_orders(symbol="BTCUSDT")
+    legs_present = {
+        OrderManager._leg_from_client_order_id(o.client_order_id)
+        for o in open_orders if o.position_id == snap.id
+    }
+    assert "SL" in legs_present, "the guard sweep should have re-armed the missing SL leg"
+    assert any(
+        o["order_type"] == OrderType.STOP_MARKET.value for o in broker.resting_orders.values()
+    ), "a STOP_MARKET order should now actually be resting on the broker again"
+
+
+async def test_guard_naked_positions_is_a_no_op_when_both_legs_are_present(om):
+    """The common case: nothing missing, nothing to do, no spurious re-arms."""
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+    resting_before = dict(broker.resting_orders)
+
+    await om.guard_naked_positions()
+    await _drain(broker)
+
+    assert broker.resting_orders.keys() == resting_before.keys()
+
+
+# ======================================================================
+# D4/D5 -- atomic place-then-cancel replace (TP/SL edit and flatten)
+# ======================================================================
+
+async def test_update_take_profit_leaves_old_order_live_when_replacement_fails(om, db_session):
+    """
+    Previously this cancelled the old TP and wrote the new price / cleared
+    the pending flag FIRST, then placed the replacement -- so a placement
+    failure left Binance with no TP at all while the DB still reported the
+    new price as live, and the already-cleared pending flag meant the next
+    poll cycle would never retry it. Now: place-then-cancel, so a failure
+    here must leave the OLD order resting and the pending request in place.
+    """
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+    old_tp_id = f"NXS_EXIT_{snap.id}_TP"
+    assert old_tp_id in broker.resting_orders
+
+    repo = TradingRepository(db_session)
+    await repo.update_position(snap.id, pending_take_profit_price=115.0)
+    db_session.expire_all()
+
+    real_place_order = broker.place_order
+
+    async def failing_place_order(*args, **kwargs):
+        if kwargs.get("order_type") == OrderType.TAKE_PROFIT_MARKET.value:
+            raise ExecutionError("simulated replacement placement failure")
+        return await real_place_order(*args, **kwargs)
+
+    broker.place_order = failing_place_order
+    try:
+        await om.update_take_profit(snap.id, 115.0)
+        await _drain(broker)
+        await asyncio.sleep(0.1)
+    finally:
+        broker.place_order = real_place_order
+
+    # Old order must still be resting, completely untouched.
+    assert old_tp_id in broker.resting_orders
+
+    position = await db_session.get(Position, snap.id)
+    db_session.expire(position)
+    position = await db_session.get(Position, snap.id)
+    assert position.take_profit_price == pytest.approx(110.0), "DB price must NOT have moved to the failed new value"
+    assert position.pending_take_profit_price == pytest.approx(115.0), (
+        "the pending request must stay set so the next poll cycle retries it -- "
+        "clearing it here would silently drop the user's edit forever"
+    )
+
+
+async def test_update_take_profit_succeeds_normally_when_replacement_placement_works(om, db_session):
+    """Sanity check the happy path still works exactly as before the D4/D5 reordering."""
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+    old_tp_id = f"NXS_EXIT_{snap.id}_TP"
+
+    await om.update_take_profit(snap.id, 120.0)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    assert old_tp_id not in broker.resting_orders
+    new_tp_id = f"NXS_EXIT_{snap.id}_TP_R2"
+    assert new_tp_id in broker.resting_orders
+
+    position = await db_session.get(Position, snap.id)
+    db_session.expire(position)
+    position = await db_session.get(Position, snap.id)
+    assert position.take_profit_price == pytest.approx(120.0)
+    assert position.pending_take_profit_price is None
+
+
+async def test_flatten_leaves_brackets_untouched_when_close_order_placement_fails(om, db_session):
+    """
+    Same D4/D5 fix applied to closing a position: if the close order
+    itself can't be placed, the existing SL/TP brackets must be left
+    exactly as they were -- never cancel real protection to make room for
+    a close order that then never actually landed.
+    """
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+    sl_id = f"NXS_EXIT_{snap.id}_SL"
+    tp_id = f"NXS_EXIT_{snap.id}_TP"
+    assert sl_id in broker.resting_orders and tp_id in broker.resting_orders
+
+    real_place_order = broker.place_order
+
+    async def failing_place_order(*args, **kwargs):
+        if kwargs.get("order_type") == OrderType.MARKET.value and kwargs.get("reduce_only"):
+            raise ExecutionError("simulated close-order placement failure")
+        return await real_place_order(*args, **kwargs)
+
+    broker.place_order = failing_place_order
+    try:
+        await om.close_position(snap.id, reason=ExitReason.MANUAL)
+        await _drain(broker)
+        await asyncio.sleep(0.1)
+    finally:
+        broker.place_order = real_place_order
+
+    assert sl_id in broker.resting_orders, "SL must still be resting -- the failed close must not have cancelled it"
+    assert tp_id in broker.resting_orders, "TP must still be resting -- the failed close must not have cancelled it"
+    assert om.position_store.get(999, "BTCUSDT") is not None, "position must still be open"
+
+
+# ======================================================================
+# Terminal-state reconciliation reopen (S-1 item 5 / D2)
+# ======================================================================
+
+async def test_reconciliation_reopens_a_wrongly_terminalized_order_still_resting_on_broker(om, db_session, monkeypatch):
+    """
+    A DB row wrongly marked EXPIRED (e.g. by a rate-limit misread) that
+    the broker proves is still genuinely resting must be reopened with an
+    audit trail, not left permanently and silently dead -- this is the
+    "terminal states become provisional, not absolute" item from S-1 in
+    ORDER_LIFECYCLE_AUDIT.md.
+    """
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+    sl_id = f"NXS_EXIT_{snap.id}_SL"
+    assert sl_id in broker.resting_orders, "SL genuinely still resting on the broker"
+
+    repo = TradingRepository(db_session)
+    await repo.update_order(sl_id, status=OrderStatus.EXPIRED, dead_check_count=3)
+    db_session.expire_all()
+
+    alerts = []
+
+    async def fake_send_alert(title, message, level="critical"):
+        alerts.append((title, message))
+
+    monkeypatch.setattr("execution.oms.order_manager.send_alert", fake_send_alert)
+
+    order = await repo.get_order_by_client_id(sl_id)
+    await om._reconcile_one_order(order)
+
+    db_session.expire_all()
+    reopened = await repo.get_order_by_client_id(sl_id)
+    assert reopened.status == OrderStatus.NEW
+    assert "reconcile-reopened" in (reopened.review_reason or "")
+    assert any("Reopened by Reconciliation" in title for title, _ in alerts)
+
+
+async def test_reconciliation_does_not_reopen_a_genuinely_rejected_order(om, db_session):
+    """
+    REJECTED is deliberately excluded from reconcile-reopen: it reflects
+    the broker's own explicit refusal, not an inference this app made, so
+    it's far less likely to be spuriously wrong (see
+    OrderStateMachine._RECONCILE_REOPEN_TRANSITIONS). Even in the
+    artificial case where the DB says REJECTED but the broker still shows
+    the order resting (never expected in practice -- constructed here
+    purely to prove the exclusion is actually enforced, not just documented),
+    reconciliation must refuse to reopen it.
+    """
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+    sl_id = f"NXS_EXIT_{snap.id}_SL"
+    assert sl_id in broker.resting_orders
+
+    repo = TradingRepository(db_session)
+    await repo.update_order(sl_id, status=OrderStatus.REJECTED, dead_check_count=0)
+    db_session.expire_all()
+
+    order = await repo.get_order_by_client_id(sl_id)
+    await om._reconcile_one_order(order)
+
+    db_session.expire_all()
+    still = await repo.get_order_by_client_id(sl_id)
+    assert still.status == OrderStatus.REJECTED, "REJECTED must never be reconcile-reopened, even if the broker shows it resting"
+
+
+# ======================================================================
+# Application restart recovery
+# ======================================================================
+
+async def test_restart_recovery_reloads_open_position_and_resumes_management(om, db_session):
+    """
+    Simulates a process restart: a fresh PositionStore/OrderManager pair
+    (same broker connection -- the exchange doesn't forget what's resting
+    just because this process did) must reload the still-open position
+    from the DB and be able to correctly manage it afterward (e.g. close
+    it), exactly as trading_engine.start() does via
+    position_store.load_from_db() before processing any new signal.
+    """
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+
+    fresh_store = PositionStore()
+    await fresh_store.load_from_db()
+    fresh_manager = OrderManager(broker, om.risk_manager, fresh_store, om.mark_prices)
+
+    recovered = fresh_store.get(999, "BTCUSDT")
+    assert recovered is not None, "restart recovery must reload the open position from the DB"
+    assert recovered.id == snap.id
+    assert recovered.avg_entry_price == pytest.approx(100.0)
+
+    await fresh_manager.close_position(recovered.id, reason=ExitReason.MANUAL)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    assert fresh_store.get(999, "BTCUSDT") is None
+    position = await db_session.get(Position, snap.id)
+    db_session.expire(position)
+    position = await db_session.get(Position, snap.id)
+    assert position.status == PositionStatus.CLOSED
+
+
+async def test_restart_recovery_resolves_an_order_left_ambiguous_by_a_crash(om, db_session):
+    """
+    A crash between recording a PENDING_NEW intent and this process
+    learning the broker's real answer must be resolved on restart by
+    resolve_stale_orders(), not left stuck forever -- the same recovery
+    sequence trading_engine.start() runs (position_store.load_from_db() +
+    resolve_stale_orders()) before processing any new signal.
+    """
+    broker = om.broker
+    repo = TradingRepository(db_session)
+
+    # Simulate an order that genuinely reached and rested on the broker,
+    # but this process crashed before ever recording that outcome (or,
+    # for a resting order type, simply hadn't triggered yet).
+    client_order_id = "NXS_restart_test_1"
+    await broker.place_order(
+        "BTCUSDT", "SELL", OrderType.STOP_MARKET.value, 1.0, client_order_id,
+        stop_price=90.0, reduce_only=True,
+    )
+    await repo.create_pending_order({
+        "client_order_id": client_order_id,
+        "bot_id": 999, "strategy_id": "TEST_STRAT", "symbol": "BTCUSDT",
+        "side": OrderSide.SELL, "order_type": OrderType.STOP_MARKET,
+        "status": OrderStatus.PENDING_NEW, "price": 90.0, "quantity": 1.0,
+        "created_at": utcnow() - timedelta(seconds=60),
+    })
+    await db_session.commit()
+
+    # "Restart": a fresh OrderManager runs the same startup recovery a
+    # real process restart does.
+    fresh_store = PositionStore()
+    await fresh_store.load_from_db()
+    fresh_manager = OrderManager(broker, om.risk_manager, fresh_store, om.mark_prices)
+    await fresh_manager.resolve_stale_orders()
+
+    db_session.expire_all()
+    order = await repo.get_order_by_client_id(client_order_id)
+    assert order.status == OrderStatus.NEW, (
+        "the order was genuinely resting on the broker the whole time -- restart "
+        "recovery must discover that via resolve_stale_orders(), not leave it "
+        "stuck PENDING_NEW forever"
+    )
+
+
+# ======================================================================
+# Concurrency -- true concurrent submit_entry calls (D8/R2)
+# ======================================================================
+
+async def test_concurrent_submit_entry_calls_do_not_create_duplicate_positions(om, db_session):
+    """
+    Two near-simultaneous signals for the same (bot_id, symbol) must never
+    both result in a live entry -- the per-key lock plus the pending-entry
+    marker (PositionStore.mark_pending) must serialize them, closing the
+    gap the plain idempotency-key dedup alone doesn't cover (a duplicate
+    landing just outside the 1s idempotency-key bucket). Uses real
+    asyncio.gather (true interleaving), not two sequential awaits.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+
+    await asyncio.gather(om.submit_entry(signal), om.submit_entry(signal))
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    repo = TradingRepository(db_session)
+    orders = await repo.get_recent_orders(limit=50)
+    buy_entries = [o for o in orders if o.bot_id == 999 and o.side == OrderSide.BUY and "EXIT" not in o.client_order_id]
+    assert len(buy_entries) == 1, f"expected exactly one entry order, got {len(buy_entries)}"
+
+    assert om.position_store.open_count() == 1
+
+
+async def test_concurrent_close_and_take_profit_update_do_not_corrupt_state(om, db_session):
+    """
+    A dashboard "Edit Take Profit" and a "Close Position" request arriving
+    at almost the same instant for the same position must be serialized,
+    not interleaved -- whichever wins, the position must end up in a
+    single, consistent state (closed, or open with a validly-updated TP),
+    never a torn mix of both attempts' side effects.
+    """
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+
+    await asyncio.gather(
+        om.update_take_profit(snap.id, 130.0),
+        om.close_position(snap.id, reason=ExitReason.MANUAL),
+    )
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    repo = TradingRepository(db_session)
+    open_orders = await repo.get_open_orders(symbol="BTCUSDT")
+    this_position_orders = [o for o in open_orders if o.position_id == snap.id]
+    # Whatever the outcome, there must not be more than one live order per
+    # leg family left resting -- no duplicate/overlapping brackets from a
+    # torn interleaving of the two requests.
+    seen_bases = set()
+    for o in this_position_orders:
+        base = o.client_order_id.split("_R")[0]
+        assert base not in seen_bases, f"duplicate live order family: {o.client_order_id}"
+        seen_bases.add(base)

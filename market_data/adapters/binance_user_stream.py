@@ -7,6 +7,7 @@ import websockets
 
 from core.logging import setup_logger
 from core.config.settings import settings
+from core.alerting import send_alert
 from core.models.enums import OrderSide, OrderStatus
 from core.models.events import ExecutionReportEvent
 from execution.brokers.base import ExecutionReportHandler
@@ -17,6 +18,28 @@ logger = setup_logger("BinanceUserStream")
 # Binance requires a listenKey keepalive within 60 minutes; we ping well
 # before that to tolerate a slow/late tick in the keepalive loop.
 _LISTEN_KEY_KEEPALIVE_INTERVAL_SECONDS = 30 * 60
+
+# Detects a half-open connection (handshake completes but the socket is
+# actually dead, or Binance simply stops sending anything) without
+# touching the ws.recv() loop itself -- see binance_ws.py's identical
+# constants and comment for why wrapping recv() in a timeout was tried
+# and abandoned elsewhere in this codebase. Re-enabling the websockets
+# library's own ping/pong liveness check (previously disabled via
+# ping_interval=None) makes a dead-but-still-"connected" user-data-stream
+# socket raise ConnectionClosed and reconnect on its own within roughly
+# ping_interval + ping_timeout seconds, instead of silently never
+# receiving another fill confirmation again -- this is the exact failure
+# mode described above (the 18-minute outage / stale listenKey incident):
+# a fresh listenKey on reconnect fixes a STALE key, but does nothing for a
+# connection that looks alive but has simply gone quiet for some other
+# reason.
+_PING_INTERVAL_SECONDS = 20
+_PING_TIMEOUT_SECONDS = 20
+
+# This stream carries fill confirmations, so a sustained outage is more
+# dangerous than on the market-data stream (missed fills, not just stale
+# prices) -- alert sooner and every repeat after that.
+_ALERT_AFTER_CONSECUTIVE_FAILURES = 3
 
 # Binance order-status strings map 1:1 onto our OrderStatus enum values
 # except NEW's synonyms used for partial-fill continuations.
@@ -49,6 +72,7 @@ class BinanceUserStreamClient:
         self._handler: Optional[ExecutionReportHandler] = None
         self._ws_task: Optional[asyncio.Task] = None
         self._keepalive_task: Optional[asyncio.Task] = None
+        self._consecutive_failures = 0
 
     def set_execution_report_handler(self, handler: ExecutionReportHandler) -> None:
         self._handler = handler
@@ -96,17 +120,42 @@ class BinanceUserStreamClient:
                 # repeatedly flipping a real position on the exchange.
                 self.listen_key = await self.rest_client.create_listen_key()
                 url = f"{settings.binance_ws_base}/{self.listen_key}"
-                async with websockets.connect(url, ping_interval=None) as ws:
+                async with websockets.connect(
+                    url, ping_interval=_PING_INTERVAL_SECONDS, ping_timeout=_PING_TIMEOUT_SECONDS
+                ) as ws:
                     logger.info("Connected to Binance user-data-stream.")
                     while self.is_running:
                         msg = await ws.recv()
+                        self._consecutive_failures = 0
                         await self._handle_message(json.loads(msg))
             except websockets.exceptions.ConnectionClosed as e:
-                logger.warning(f"User-data-stream closed: {e}. Reconnecting in 5s...")
+                self._consecutive_failures += 1
+                logger.warning(
+                    f"User-data-stream closed: {e}. Reconnecting in 5s... "
+                    f"(consecutive failures: {self._consecutive_failures})"
+                )
+                await self._maybe_alert_sustained_outage()
                 await asyncio.sleep(5)
             except Exception as e:
-                logger.error(f"Unexpected user-data-stream error: {e}. Reconnecting in 5s...")
+                self._consecutive_failures += 1
+                logger.error(
+                    f"Unexpected user-data-stream error: {e}. Reconnecting in 5s... "
+                    f"(consecutive failures: {self._consecutive_failures})"
+                )
+                await self._maybe_alert_sustained_outage()
                 await asyncio.sleep(5)
+
+    async def _maybe_alert_sustained_outage(self) -> None:
+        n = self._consecutive_failures
+        if n == _ALERT_AFTER_CONSECUTIVE_FAILURES or (
+            n > _ALERT_AFTER_CONSECUTIVE_FAILURES and n % _ALERT_AFTER_CONSECUTIVE_FAILURES == 0
+        ):
+            await send_alert(
+                "User-Data-Stream Reconnect Loop -- Fills May Be Missed",
+                f"Binance user-data-stream has failed to stay connected for {n} consecutive "
+                f"attempts (~{n * 5}s). Fill confirmations during this window will only be "
+                f"recovered by the periodic reconciliation loops, not in real time.",
+            )
 
     async def _handle_message(self, data: dict) -> None:
         if data.get("e") != "ORDER_TRADE_UPDATE" or self._handler is None:

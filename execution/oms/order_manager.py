@@ -1,5 +1,6 @@
+import re
 from datetime import date
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy import text
 
@@ -19,6 +20,7 @@ from execution.brokers.base import BrokerClient
 from execution.oms.idempotency import IdempotencyKeyGenerator
 from execution.oms.state_machine import OrderStateMachine
 from execution.oms.position_store import PositionStore, PositionSnapshot
+from execution.oms.locks import PerKeyLock
 from risk.risk_manager import RiskManager
 
 logger = setup_logger("OrderManager")
@@ -56,6 +58,21 @@ class OrderManager:
 
     flatten_all_positions() is the kill switch's hook to close every open
     position at market, independent of the strategies that opened them.
+
+    Concurrency: every method that mutates order/position state for a
+    given (bot_id, symbol) acquires that key's lock from self._locks
+    (execution/oms/locks.py) before touching the DB, the broker, or
+    PositionStore -- this is what actually prevents a strategy's entry, a
+    dashboard modify/close request, a live fill callback, and
+    reconciliation from interleaving on the same position (see
+    ORDER_LIFECYCLE_AUDIT.md's R1-R5). asyncio.Lock is not reentrant, so
+    on_execution_report (the public, lock-acquiring entry point registered
+    as the broker's callback) delegates to _apply_execution_report (no
+    locking of its own) for the actual work -- every OTHER caller that
+    needs to apply an execution report (_place_and_track's synchronous-ack
+    path, _reconcile_one_order's status-mismatch path) is already running
+    inside the relevant lock by the time it does so, and calls
+    _apply_execution_report directly to avoid deadlocking on itself.
     """
 
     def __init__(
@@ -72,6 +89,7 @@ class OrderManager:
         self.broker.set_execution_report_handler(self.on_execution_report)
         self._daily_baseline_cache: Optional[Tuple[date, float]] = None
         self._bot_leverage_cache: Dict[int, Tuple[date, float]] = {}
+        self._locks = PerKeyLock()
 
     async def _get_daily_equity_baseline(self) -> float:
         """
@@ -158,49 +176,65 @@ class OrderManager:
             logger.error(f"[{signal.strategy_id}] {symbol}: signal has no valid suggested_quantity. Signal dropped.")
             return
 
-        if not self.position_store.is_flat(bot_id, symbol):
-            logger.debug(f"[{signal.strategy_id}] {symbol}: bot {bot_id} already holds a position; entry ignored.")
-            return
-
-        try:
-            equity_baseline = await self._get_daily_equity_baseline()
-            leverage = await self._get_bot_leverage(bot_id, symbol)
-            min_notional = await self.broker.get_min_notional(symbol)
-            self.risk_manager.validate_signal(
-                symbol, price, qty, equity_baseline, leverage, min_notional,
-                open_position_count=self.position_store.open_count(),
-                current_aggregate_notional=self.position_store.aggregate_notional(self.mark_prices),
-            )
-        except RiskViolationError as e:
-            logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): {e}")
-            return
-
-        client_order_id = IdempotencyKeyGenerator.generate_client_order_id(
-            strategy_id=signal.strategy_id, symbol=symbol, side=signal.side,
-        )
-
-        async with AsyncSessionLocal() as session:
-            repo = TradingRepository(session)
-            if await repo.get_order_by_client_id(client_order_id) is not None:
-                logger.info(f"Duplicate signal suppressed (idempotency key {client_order_id} already exists).")
+        # Everything from here on mutates order/position state for this
+        # (bot_id, symbol) -- held for the whole method (through placing
+        # the order) so a second, concurrent submit_entry for the same key
+        # can't observe is_flat()==True in the gap between this check and
+        # this attempt's PENDING_NEW/mark_pending write. See D8/R2 in
+        # ORDER_LIFECYCLE_AUDIT.md and PositionStore.mark_pending's docstring.
+        async with self._locks.get(bot_id, symbol):
+            if not self.position_store.is_flat(bot_id, symbol):
+                logger.debug(f"[{signal.strategy_id}] {symbol}: bot {bot_id} already holds a position; entry ignored.")
                 return
 
-            await repo.create_pending_order({
-                "client_order_id": client_order_id,
-                "bot_id": bot_id,
-                "strategy_id": signal.strategy_id,
-                "symbol": symbol,
-                "side": signal.side,
-                "order_type": signal.order_type,
-                "status": OrderStatus.PENDING_NEW,
-                "price": price,
-                "quantity": qty,
-                "override_take_profit_price": signal.take_profit_price,
-                "override_stop_loss_price": signal.stop_loss_price,
-            })
+            try:
+                equity_baseline = await self._get_daily_equity_baseline()
+                leverage = await self._get_bot_leverage(bot_id, symbol)
+                min_notional = await self.broker.get_min_notional(symbol)
+                self.risk_manager.validate_signal(
+                    symbol, price, qty, equity_baseline, leverage, min_notional,
+                    open_position_count=self.position_store.open_count(),
+                    current_aggregate_notional=self.position_store.aggregate_notional(self.mark_prices),
+                )
+            except RiskViolationError as e:
+                logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): {e}")
+                return
 
-        logger.info(f"[SIGNAL] {symbol} {signal.side.value} qty={qty} strategy={signal.strategy_id} client_order_id={client_order_id}")
-        await self._place_and_track(client_order_id, symbol, signal.side.value, signal.order_type.value, qty)
+            client_order_id = IdempotencyKeyGenerator.generate_client_order_id(
+                strategy_id=signal.strategy_id, symbol=symbol, side=signal.side,
+            )
+
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                if await repo.get_order_by_client_id(client_order_id) is not None:
+                    logger.info(f"Duplicate signal suppressed (idempotency key {client_order_id} already exists).")
+                    return
+
+                await repo.create_pending_order({
+                    "client_order_id": client_order_id,
+                    "bot_id": bot_id,
+                    "strategy_id": signal.strategy_id,
+                    "symbol": symbol,
+                    "side": signal.side,
+                    "order_type": signal.order_type,
+                    "status": OrderStatus.PENDING_NEW,
+                    "price": price,
+                    "quantity": qty,
+                    "override_take_profit_price": signal.take_profit_price,
+                    "override_stop_loss_price": signal.stop_loss_price,
+                })
+
+            # Marked only now that the intent is durably written -- if the
+            # DB write above had thrown, we'd never reach here and is_flat()
+            # would correctly stay accurate. Cleared by _apply_execution_report
+            # (fill, reject, or expire) or by _reconcile_one_order's direct
+            # EXPIRE path for an entry order that never made it to the broker
+            # at all; see PositionStore.is_flat's safety-valve fallback if
+            # neither ever fires.
+            self.position_store.mark_pending(bot_id, symbol, client_order_id)
+
+            logger.info(f"[SIGNAL] {symbol} {signal.side.value} qty={qty} strategy={signal.strategy_id} client_order_id={client_order_id}")
+            await self._place_and_track(client_order_id, symbol, signal.side.value, signal.order_type.value, qty)
 
     # ------------------------------------------------------------------
     # Broker call + ack handling
@@ -216,7 +250,25 @@ class OrderManager:
         stop_price: Optional[float] = None,
         reduce_only: bool = False,
         oco_group: Optional[str] = None,
-    ) -> None:
+    ) -> bool:
+        """
+        Places one order and durably records the outcome. Returns True
+        only if the broker actually accepted the order (still resting, or
+        already filled) -- False for a broker-call failure, a reduce-only
+        rejection, or an ack that itself reports a terminal
+        REJECTED/EXPIRED/CANCELED outcome. Callers that need to know
+        whether an order genuinely made it onto the exchange before doing
+        anything else (bracket-leg retry in _place_exit_brackets, the
+        place-then-cancel replace in _update_exit_bracket/_flatten_position)
+        rely on this return value rather than assuming success.
+
+        Every caller of this method already holds self._locks.get(bot_id,
+        symbol) for the position this order belongs to -- so the
+        synchronous-ack dispatch below calls _apply_execution_report
+        directly rather than the public, lock-acquiring on_execution_report,
+        which would deadlock re-entering a lock this same call stack
+        already holds (asyncio.Lock is not reentrant).
+        """
         try:
             extra = {"oco_group": oco_group} if oco_group else {}
             ack = await self.broker.place_order(
@@ -232,7 +284,7 @@ class OrderManager:
             # position record is stale, not a transient failure worth
             # blindly retrying. See _reconcile_reduce_only_rejection.
             await self._reconcile_reduce_only_rejection(client_order_id, symbol, e)
-            return
+            return False
         except Exception as e:
             # Ambiguous outcome (timeout / network error / unexpected
             # exchange error): the order intent stays PENDING_NEW rather
@@ -244,7 +296,7 @@ class OrderManager:
             async with AsyncSessionLocal() as session:
                 repo = TradingRepository(session)
                 await repo.update_order(client_order_id, review_reason=f"broker call failed: {e}")
-            return
+            return False
 
         exchange_order_id = ack.get("exchange_order_id") or ack.get("orderId")
         async with AsyncSessionLocal() as session:
@@ -271,11 +323,14 @@ class OrderManager:
 
         # Defensive: some acks (e.g. a real market order fill) can already
         # report a terminal status synchronously. Route it through the same
-        # funnel as an async fill notification — on_execution_report's
+        # funnel as an async fill notification -- _apply_execution_report's
         # "status already applied" guard makes this safe even if the
         # broker later re-delivers the same status over a WS stream, as
         # long as the status write above didn't regress it first (see the
-        # comment there).
+        # comment there). Calls _apply_execution_report directly, not the
+        # public on_execution_report, since every caller of this method
+        # already holds this (bot_id, symbol)'s lock -- see this method's
+        # own docstring.
         ack_status = _map_status(ack.get("status"))
         if ack_status and ack_status not in (OrderStatus.NEW, OrderStatus.PENDING_NEW):
             event = ExecutionReportEvent(
@@ -287,7 +342,10 @@ class OrderManager:
                 filled_quantity=float(ack.get("executedQty", 0) or 0),
                 average_price=float(ack.get("avgPrice", 0) or 0),
             )
-            await self.on_execution_report(event)
+            await self._apply_execution_report(event)
+            return ack_status not in (OrderStatus.REJECTED, OrderStatus.EXPIRED, OrderStatus.CANCELED)
+
+        return True
 
     async def _reconcile_reduce_only_rejection(self, client_order_id: str, symbol: str, error: Exception) -> None:
         """
@@ -409,6 +467,58 @@ class OrderManager:
     # Fill / cancel / reject handling — the ONLY place position state changes
     # ------------------------------------------------------------------
     async def on_execution_report(self, event: ExecutionReportEvent) -> None:
+        """
+        Public entry point -- this is what's registered as the broker's
+        fill callback (self.broker.set_execution_report_handler, __init__)
+        and what every test/external caller should use. Learns which
+        (bot_id, symbol) this event belongs to with a cheap unlocked peek
+        (the actual application below re-fetches the order again once the
+        lock is held, since state may have moved between the peek and the
+        lock -- e.g. a concurrent reconciliation cycle already resolved
+        it), then serializes the real work behind that key's lock so it
+        can never interleave with a concurrent submit_entry, modify,
+        close, or reconciliation pass for the same position. See the class
+        docstring and _place_and_track's docstring for why internal
+        callers that are already inside that lock call
+        _apply_execution_report directly instead of this method.
+        """
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            peek = await repo.get_order_by_client_id(event.client_order_id)
+        if peek is None:
+            logger.warning(f"Execution report for unknown client_order_id={event.client_order_id} — ignored.")
+            return
+
+        async with self._locks.get(peek.bot_id, peek.symbol):
+            await self._apply_execution_report(event)
+
+    async def _apply_execution_report(
+        self, event: ExecutionReportEvent, *, allow_reconcile_reopen: bool = False
+    ) -> None:
+        """
+        The actual execution-report application, factored out of
+        on_execution_report so it can be called both by that lock-acquiring
+        public entry point AND by callers that are already holding the
+        relevant (bot_id, symbol) lock (_place_and_track's synchronous-ack
+        path, _reconcile_one_order's status-mismatch path) without
+        deadlocking on a non-reentrant asyncio.Lock. Never call this
+        directly unless you already hold that lock.
+
+        allow_reconcile_reopen=True (set only by _reconcile_one_order,
+        which has just positively confirmed the broker's real state via a
+        direct get_order() call -- never by the WS/ack event path) permits
+        moving a terminal EXPIRED/CANCELED row back to NEW/PARTIALLY_FILLED/
+        FILLED when the broker proves it's actually still alive. This is
+        the fix for the remaining open item in S-1 of
+        ORDER_LIFECYCLE_AUDIT.md ("terminal states become provisional, not
+        absolute"): previously ANY wrongly-terminalized order was
+        permanently unrecoverable, because OrderStateMachine.transition
+        has no outgoing transitions from a terminal state and this method
+        would just reject the event and return. REJECTED is deliberately
+        excluded -- it came from the broker's own explicit refusal, not
+        from an inference this app made, so it's far less likely to be
+        spuriously wrong and reopening it is not supported.
+        """
         order_snapshot = None
         new_status = None
 
@@ -446,11 +556,35 @@ class OrderManager:
                     logger.debug(f"Execution report for {event.client_order_id} repeats {current_status.value}; no-op.")
                 return
 
-            try:
-                new_status = OrderStateMachine.transition(current_status, event.status)
-            except ExecutionError as e:
-                logger.error(f"Rejected out-of-order execution report for {event.client_order_id}: {e}")
-                return
+            reconcile_reopened = False
+            if allow_reconcile_reopen and OrderStateMachine.is_terminal(current_status):
+                if not OrderStateMachine.can_reconcile_reopen(current_status, event.status):
+                    logger.error(
+                        f"Reconciliation cannot reopen {event.client_order_id} from "
+                        f"{current_status.value} to {event.status.value} -- unsupported "
+                        f"transition, leaving it as-is."
+                    )
+                    return
+                new_status = event.status
+                reconcile_reopened = True
+                logger.critical(
+                    f"[RECONCILE REOPEN] {event.client_order_id} was wrongly marked "
+                    f"{current_status.value} in the DB -- the broker proves it is actually "
+                    f"{new_status.value}. Reopening with an audit trail."
+                )
+                await send_alert(
+                    "Order Wrongly Terminalized -- Reopened by Reconciliation",
+                    f"{event.client_order_id} ({order.symbol}) was recorded as "
+                    f"{current_status.value} but the broker proves it is actually "
+                    f"{new_status.value}. This has now self-healed, but indicates a bug in "
+                    f"whatever terminalized it in the first place -- worth investigating.",
+                )
+            else:
+                try:
+                    new_status = OrderStateMachine.transition(current_status, event.status)
+                except ExecutionError as e:
+                    logger.error(f"Rejected out-of-order execution report for {event.client_order_id}: {e}")
+                    return
 
             await repo.update_order(
                 event.client_order_id,
@@ -461,6 +595,10 @@ class OrderManager:
                 commission_paid=(order.commission_paid or 0.0) + (event.commission_paid or 0.0),
                 commission_asset=event.commission_asset or order.commission_asset,
                 rejection_reason=f"broker status {event.status.value}" if new_status == OrderStatus.REJECTED else order.rejection_reason,
+                review_reason=(
+                    f"reconcile-reopened from {current_status.value}: broker proves {new_status.value}"
+                    if reconcile_reopened else order.review_reason
+                ),
             )
             order_snapshot = order
 
@@ -469,11 +607,17 @@ class OrderManager:
                 await self._handle_entry_fill(order_snapshot, event)
             else:
                 await self._handle_exit_fill(order_snapshot, event)
-        elif new_status in (OrderStatus.REJECTED, OrderStatus.EXPIRED):
+        elif new_status in (OrderStatus.REJECTED, OrderStatus.EXPIRED, OrderStatus.CANCELED):
             logger.warning(
                 f"Order {event.client_order_id} ended in {new_status.value} — "
                 f"no position change (nothing marks a position open except a confirmed FILL)."
             )
+            if order_snapshot.position_id is None:
+                # An entry order died without ever filling -- clear its
+                # pending-entry marker so is_flat() is accurate again and
+                # the next signal for this bot/symbol isn't blocked. See
+                # PositionStore.mark_pending/D8 in ORDER_LIFECYCLE_AUDIT.md.
+                self.position_store.clear_pending(order_snapshot.bot_id, order_snapshot.symbol, order_snapshot.client_order_id)
 
     async def _handle_entry_fill(self, order, event: ExecutionReportEvent) -> None:
         side = order.side if isinstance(order.side, OrderSide) else OrderSide(order.side)
@@ -495,6 +639,11 @@ class OrderManager:
             await repo.update_order(order.client_order_id, position_id=position.id)
 
         self.position_store.upsert(position)
+        # The entry order resolved (successfully) -- clear its pending
+        # marker. is_flat() would already report False via the cache entry
+        # upsert() just wrote regardless, but this keeps _pending from
+        # accumulating a stale, unreachable entry for this key.
+        self.position_store.clear_pending(order.bot_id, order.symbol, order.client_order_id)
         logger.info(
             f"[POSITION OPEN] bot={position.bot_id} {position.symbol} "
             f"{position.side.value} size={position.size} @ {position.avg_entry_price}"
@@ -553,31 +702,268 @@ class OrderManager:
         self.position_store.upsert(position)
 
         oco_group = f"pos-{position.id}"
+        failed_legs = []
         for leg, order_type, trigger in (
             ("SL", OrderType.STOP_MARKET, stop_loss_price),
             ("TP", OrderType.TAKE_PROFIT_MARKET, take_profit_price),
         ):
-            exit_client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(position.id, leg)
+            # A reduce-only rejection on an earlier leg this call (or a
+            # concurrent path -- though nothing else touches this fresh
+            # position yet) can auto-close the position via
+            # _reconcile_reduce_only_rejection; skip placing a now-pointless
+            # bracket for a position that's no longer open.
+            still_open = self.position_store.get(position.bot_id, position.symbol)
+            if still_open is None or still_open.id != position.id:
+                logger.warning(
+                    f"[BRACKET SKIPPED] pos={position.id} {position.symbol} {leg}: "
+                    f"position no longer open, not arming a bracket for it."
+                )
+                continue
+
+            ok = await self._place_bracket_leg_with_retry(
+                position, leg, order_type, exit_side, trigger, oco_group,
+            )
+            if not ok:
+                failed_legs.append(leg)
+
+        if failed_legs:
+            message = (
+                f"pos={position.id} {position.symbol} bot={position.bot_id}: failed to arm "
+                f"{'/'.join(failed_legs)} after {self._BRACKET_LEG_MAX_ATTEMPTS} attempts each -- "
+                f"position is now running with NO automatic protection on that side. "
+                f"Needs immediate manual review (or wait for the naked-position guard sweep, "
+                f"see OrderManager.guard_naked_positions, to retry)."
+            )
+            logger.critical(f"[HALF-PROTECTED POSITION] {message}")
+            await send_alert("Position Missing Stop-Loss/Take-Profit", message)
+        else:
+            logger.info(f"[BRACKET PLACED] pos={position.id} {position.symbol} SL={stop_loss_price:.4f} TP={take_profit_price:.4f}")
+
+    # Number of attempts (including the first) to get one bracket leg
+    # resting on the broker before giving up and alerting -- see
+    # _place_bracket_leg_with_retry. This directly fixes D11 in
+    # ORDER_LIFECYCLE_AUDIT.md: previously a failed leg (e.g. Binance
+    # -2021 "would immediately trigger" because price moved past the
+    # trigger between fill and placement) was never retried at all.
+    # Confirmed live: 3 of 9 open positions ran with no stop-loss for
+    # hours because of exactly this.
+    _BRACKET_LEG_MAX_ATTEMPTS = 4
+
+    # Fraction of the original entry-to-trigger distance added to the
+    # trigger's distance from entry on each retry (attempt 2 adds 0.5x,
+    # attempt 3 adds 1.0x, attempt 4 adds 1.5x) -- always widening further
+    # AWAY from entry on the same side, which is also further away from
+    # wherever price has already moved to (the actual cause of an
+    # immediate-trigger rejection), without ever flipping the level to the
+    # wrong side of entry.
+    _BRACKET_LEG_WIDEN_STEP = 0.5
+
+    async def _place_bracket_leg_with_retry(
+        self,
+        position: Position,
+        leg: str,
+        order_type: OrderType,
+        exit_side: OrderSide,
+        trigger: float,
+        oco_group: str,
+    ) -> bool:
+        """
+        Places one SL/TP bracket leg, retrying up to _BRACKET_LEG_MAX_ATTEMPTS
+        times with the trigger progressively widened away from entry if
+        the broker rejects it or the call fails outright (see
+        _BRACKET_LEG_WIDEN_STEP). Each attempt places under a fresh id
+        (base, then _R2, _R3, ...) -- the same numbered-id-family
+        convention _update_exit_bracket/_flatten_position already use --
+        so a dead prior attempt's DB row never blocks the next one.
+
+        Returns True once a leg is confirmed resting (or already filled);
+        False if every attempt failed, in which case the caller
+        (_place_exit_brackets) is responsible for alerting -- a position
+        left with a leg unarmed after this returns False has no other
+        automatic recovery except the periodic naked-position guard sweep
+        (guard_naked_positions).
+        """
+        entry = position.avg_entry_price
+        is_long = position.side == PositionSide.LONG
+        original_distance = abs(entry - trigger)
+        current_trigger = trigger
+
+        for attempt in range(1, self._BRACKET_LEG_MAX_ATTEMPTS + 1):
+            # Re-queried each attempt (not just incremented locally) so
+            # this is correct whether this is a fresh position's first-ever
+            # attempt (no existing rows) or a later re-arm by
+            # guard_naked_positions on a position that already has one or
+            # more dead attempts for this leg on file.
+            client_order_id = await self._next_free_exit_order_id(position.id, leg)
             async with AsyncSessionLocal() as session:
                 repo = TradingRepository(session)
                 await repo.create_pending_order({
-                    "client_order_id": exit_client_order_id,
+                    "client_order_id": client_order_id,
                     "bot_id": position.bot_id,
                     "strategy_id": position.strategy_id,
                     "symbol": position.symbol,
                     "side": exit_side,
                     "order_type": order_type,
                     "status": OrderStatus.PENDING_NEW,
-                    "price": trigger,
+                    "price": current_trigger,
                     "quantity": position.size,
                     "position_id": position.id,
                 })
-            await self._place_and_track(
-                exit_client_order_id, position.symbol, exit_side.value, order_type.value,
-                position.size, stop_price=trigger, reduce_only=True, oco_group=oco_group,
-            )
 
-        logger.info(f"[BRACKET PLACED] pos={position.id} {position.symbol} SL={stop_loss_price:.4f} TP={take_profit_price:.4f}")
+            placed = await self._place_and_track(
+                client_order_id, position.symbol, exit_side.value, order_type.value,
+                position.size, stop_price=current_trigger, reduce_only=True, oco_group=oco_group,
+            )
+            if placed:
+                if attempt > 1:
+                    logger.warning(
+                        f"[BRACKET RETRY OK] pos={position.id} {position.symbol} {leg} "
+                        f"resting on attempt {attempt} @ {current_trigger:.6f}"
+                    )
+                return True
+
+            # A reduce-only rejection on this attempt may have already
+            # closed the position (_reconcile_reduce_only_rejection) --
+            # nothing left to protect, stop retrying.
+            still_open = self.position_store.get(position.bot_id, position.symbol)
+            if still_open is None or still_open.id != position.id:
+                logger.warning(
+                    f"[BRACKET RETRY ABORTED] pos={position.id} {position.symbol} {leg}: "
+                    f"position no longer open."
+                )
+                return False
+
+            if attempt < self._BRACKET_LEG_MAX_ATTEMPTS:
+                step = original_distance * self._BRACKET_LEG_WIDEN_STEP * attempt
+                if leg == "SL":
+                    current_trigger = (entry - step) if is_long else (entry + step)
+                else:
+                    current_trigger = (entry + step) if is_long else (entry - step)
+                logger.warning(
+                    f"[BRACKET RETRY] pos={position.id} {position.symbol} {leg} attempt {attempt} "
+                    f"failed to rest -- retrying at widened trigger {current_trigger:.6f}"
+                )
+
+        return False
+
+    @staticmethod
+    async def _next_free_exit_order_id(position_id: int, leg: str) -> str:
+        """
+        The next unused client_order_id in this leg's numbered id family
+        (base NXS_EXIT_{position_id}_{leg}, then _R2, _R3, ...) -- shared
+        by every path that places a BRAND NEW attempt at a leg (initial
+        placement, bracket-leg retry, the naked-position guard sweep), as
+        opposed to _update_exit_bracket/_flatten_position's own similar
+        walk, which also inspects the latest attempt's status to decide
+        whether to reuse or replace it rather than always creating a new one.
+        """
+        base_client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(position_id, leg)
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            attempt = 1
+            client_order_id = base_client_order_id
+            while await repo.get_order_by_client_id(client_order_id) is not None:
+                attempt += 1
+                client_order_id = f"{base_client_order_id}_R{attempt}"
+        return client_order_id
+
+    # Matches NXS_EXIT_{position_id}_{SL|TP} with an optional _R{n} retry
+    # suffix -- used by guard_naked_positions to tell which leg an open
+    # exit order belongs to without matching a manual-close/timeout/
+    # kill-switch exit order (NXS_EXIT_{id}_{reason}), whose reason strings
+    # never end in exactly "_SL" or "_TP".
+    _EXIT_LEG_PATTERN = re.compile(r"^NXS_EXIT_\d+_(SL|TP)(?:_R\d+)?$")
+
+    @classmethod
+    def _leg_from_client_order_id(cls, client_order_id: str) -> Optional[str]:
+        match = cls._EXIT_LEG_PATTERN.match(client_order_id)
+        return match.group(1) if match else None
+
+    async def guard_naked_positions(self) -> None:
+        """
+        Periodic sweep (see trading_engine.py's _periodic_naked_position_guard,
+        run every 60s) that checks every position this process believes is
+        open has a live (non-terminal) SL AND TP order on file, and
+        attempts to re-arm whichever leg is missing.
+
+        This is the second half of the D11 fix in ORDER_LIFECYCLE_AUDIT.md:
+        _place_exit_brackets's retry-with-widening (via
+        _place_bracket_leg_with_retry) only covers a leg that fails at
+        INITIAL placement time. This sweep additionally catches a leg that
+        was live and later ended up dead for any other reason (wrongly
+        terminalized by reconciliation, manually cancelled on the exchange,
+        an un-anticipated bug in a future change) -- closing the loop so a
+        half-protected position can never sit undetected indefinitely, not
+        just at the moment of entry.
+        """
+        for snap in self.position_store.all_open():
+            async with self._locks.get(snap.bot_id, snap.symbol):
+                # Re-check under the lock -- the position may have closed
+                # (or a race elsewhere already re-armed the leg) between
+                # building this snapshot list and acquiring the lock.
+                current = self.position_store.get(snap.bot_id, snap.symbol)
+                if current is None or current.id != snap.id:
+                    continue
+
+                async with AsyncSessionLocal() as session:
+                    repo = TradingRepository(session)
+                    open_orders = await repo.get_open_orders(symbol=snap.symbol)
+                    config = await repo.get_bot_config(snap.bot_id)
+                    position_row = await session.get(Position, snap.id)
+
+                if position_row is None or position_row.status != PositionStatus.OPEN:
+                    continue
+
+                legs_present = {
+                    leg for leg in (
+                        self._leg_from_client_order_id(o.client_order_id)
+                        for o in open_orders
+                        if o.position_id == snap.id
+                    ) if leg is not None
+                }
+                missing = [leg for leg in ("SL", "TP") if leg not in legs_present]
+                if not missing:
+                    continue
+
+                exit_side = OrderSide.SELL if snap.side == PositionSide.LONG.value else OrderSide.BUY
+                oco_group = f"pos-{snap.id}"
+                is_long = position_row.side == PositionSide.LONG
+                entry = position_row.avg_entry_price
+
+                for leg in missing:
+                    trigger = position_row.stop_loss_price if leg == "SL" else position_row.take_profit_price
+                    order_type = OrderType.STOP_MARKET if leg == "SL" else OrderType.TAKE_PROFIT_MARKET
+                    if trigger is None:
+                        # No known price on file for this leg at all
+                        # (shouldn't happen -- _place_exit_brackets always
+                        # sets both before placing either) -- fall back to
+                        # recomputing from the bot's configured percentage.
+                        sl_pct = float(config.get("stop_loss_pct") or 5.0) / 100.0
+                        tp_pct = float(config.get("take_profit_pct") or 10.0) / 100.0
+                        if leg == "SL":
+                            trigger = entry * (1 - sl_pct) if is_long else entry * (1 + sl_pct)
+                        else:
+                            trigger = entry * (1 + tp_pct) if is_long else entry * (1 - tp_pct)
+
+                    logger.critical(
+                        f"[NAKED POSITION GUARD] pos={snap.id} {snap.symbol} bot={snap.bot_id} "
+                        f"missing {leg} -- attempting to re-arm."
+                    )
+                    ok = await self._place_bracket_leg_with_retry(
+                        position_row, leg, order_type, exit_side, trigger, oco_group,
+                    )
+                    if ok:
+                        await send_alert(
+                            "Naked Position Re-Armed",
+                            f"pos={snap.id} {snap.symbol} bot={snap.bot_id}: {leg} was missing "
+                            f"and has been automatically re-armed by the naked-position guard.",
+                        )
+                    else:
+                        await send_alert(
+                            "Naked Position Guard FAILED to Re-Arm",
+                            f"pos={snap.id} {snap.symbol} bot={snap.bot_id}: {leg} is STILL missing "
+                            f"after retry -- needs immediate manual review.",
+                        )
 
     async def update_take_profit(self, position_id: int, new_price: float) -> None:
         """
@@ -629,85 +1015,120 @@ class OrderManager:
         doesn't collide with the still-live previous attempt's id. Never
         touches the sibling leg -- each is tracked under its own
         `NXS_EXIT_{position_id}_{leg}` id family.
+
+        Place-then-cancel (fixes D4/D5 in ORDER_LIFECYCLE_AUDIT.md): the
+        replacement is placed and confirmed resting BEFORE the old order
+        is cancelled, and the DB's desired price / pending-request flag
+        are only updated once that's confirmed. This used to cancel the
+        old order and write the new price / clear the pending flag FIRST,
+        then place the replacement -- so a placement failure left Binance
+        with no order for this leg at all while the DB still reported the
+        new price as live, and the flag being already cleared meant the
+        next poll cycle would never retry it. Now a failed replacement
+        leaves the old order (if any) untouched, the DB's price field
+        unchanged, and the pending flag still set so the next 5s poll
+        retries it.
         """
         snap = next((p for p in self.position_store.all_open() if p.id == position_id), None)
         if snap is None:
             logger.warning(f"update_exit_bracket[{leg}]: no open position found with id={position_id} (already closed?).")
             return
 
-        exit_side = OrderSide.SELL if snap.side == PositionSide.LONG.value else OrderSide.BUY
-        base_client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(position_id, leg)
+        async with self._locks.get(snap.bot_id, snap.symbol):
+            # Re-check under the lock -- the position may have closed in
+            # the gap between the lookup above and acquiring this key's lock.
+            snap = next((p for p in self.position_store.all_open() if p.id == position_id), None)
+            if snap is None:
+                logger.warning(f"update_exit_bracket[{leg}]: position {position_id} closed before the lock was acquired.")
+                return
 
-        async with AsyncSessionLocal() as session:
-            repo = TradingRepository(session)
-            attempt = 1
-            client_order_id = base_client_order_id
-            existing = await repo.get_order_by_client_id(client_order_id)
-            while True:
-                next_attempt = attempt + 1
-                next_id = f"{base_client_order_id}_R{next_attempt}"
-                next_existing = await repo.get_order_by_client_id(next_id)
-                if next_existing is None:
-                    break
-                attempt, client_order_id, existing = next_attempt, next_id, next_existing
+            exit_side = OrderSide.SELL if snap.side == PositionSide.LONG.value else OrderSide.BUY
+            base_client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(position_id, leg)
 
-        outdated_order_id = None
-        if existing is not None and existing.status == OrderStatus.FILLED:
-            # Already filled -- the position should already be closing via
-            # _handle_exit_fill; nothing sensible left to replace.
-            logger.warning(f"update_exit_bracket[{leg}]: {leg} for position {position_id} already filled -- skipping replace.")
             async with AsyncSessionLocal() as session:
                 repo = TradingRepository(session)
-                await repo.update_position(position_id, **{pending_field: None})
-            return
-        elif existing is not None and existing.status in self._DEAD_ORDER_STATUSES:
-            # Latest attempt is dead -- safe to place fresh under a new id.
-            attempt += 1
-            client_order_id = f"{base_client_order_id}_R{attempt}"
-        elif existing is not None:
-            # Still live (PENDING_NEW/NEW/PARTIALLY_FILLED). Already resting
-            # at the requested price -- same no-op check _flatten_position
-            # uses for a re-priced limit close at an unchanged price.
-            if existing.price is not None and abs(existing.price - new_price) < 1e-9:
+                attempt = 1
+                client_order_id = base_client_order_id
+                existing = await repo.get_order_by_client_id(client_order_id)
+                while True:
+                    next_attempt = attempt + 1
+                    next_id = f"{base_client_order_id}_R{next_attempt}"
+                    next_existing = await repo.get_order_by_client_id(next_id)
+                    if next_existing is None:
+                        break
+                    attempt, client_order_id, existing = next_attempt, next_id, next_existing
+
+            if existing is not None and existing.status == OrderStatus.FILLED:
+                # Already filled -- the position should already be closing via
+                # _handle_exit_fill; nothing sensible left to replace.
+                logger.warning(f"update_exit_bracket[{leg}]: {leg} for position {position_id} already filled -- skipping replace.")
                 async with AsyncSessionLocal() as session:
                     repo = TradingRepository(session)
                     await repo.update_position(position_id, **{pending_field: None})
                 return
-            outdated_order_id = existing.client_order_id
-            attempt += 1
-            client_order_id = f"{base_client_order_id}_R{attempt}"
 
-        if outdated_order_id is not None:
-            await self._cancel_and_mark(snap.symbol, outdated_order_id, f"{leg} order (replaced)")
+            outdated_order_id = None
+            if existing is not None and existing.status in self._DEAD_ORDER_STATUSES:
+                # Latest attempt is dead -- safe to place fresh under a new id.
+                attempt += 1
+                new_client_order_id = f"{base_client_order_id}_R{attempt}"
+            elif existing is not None:
+                # Still live (PENDING_NEW/NEW/PARTIALLY_FILLED). Already resting
+                # at the requested price -- same no-op check _flatten_position
+                # uses for a re-priced limit close at an unchanged price.
+                if existing.price is not None and abs(existing.price - new_price) < 1e-9:
+                    async with AsyncSessionLocal() as session:
+                        repo = TradingRepository(session)
+                        await repo.update_position(position_id, **{pending_field: None})
+                    return
+                outdated_order_id = existing.client_order_id
+                attempt += 1
+                new_client_order_id = f"{base_client_order_id}_R{attempt}"
+            else:
+                new_client_order_id = client_order_id
 
-        async with AsyncSessionLocal() as session:
-            repo = TradingRepository(session)
-            await repo.create_pending_order({
-                "client_order_id": client_order_id,
-                "bot_id": snap.bot_id,
-                "strategy_id": snap.strategy_id,
-                "symbol": snap.symbol,
-                "side": exit_side,
-                "order_type": order_type,
-                "status": OrderStatus.PENDING_NEW,
-                "price": new_price,
-                "quantity": abs(snap.size),
-                "position_id": position_id,
-            })
-            await repo.update_position(position_id, **{price_field: new_price, pending_field: None})
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                await repo.create_pending_order({
+                    "client_order_id": new_client_order_id,
+                    "bot_id": snap.bot_id,
+                    "strategy_id": snap.strategy_id,
+                    "symbol": snap.symbol,
+                    "side": exit_side,
+                    "order_type": order_type,
+                    "status": OrderStatus.PENDING_NEW,
+                    "price": new_price,
+                    "quantity": abs(snap.size),
+                    "position_id": position_id,
+                })
 
-        # Keep the PositionStore cache in sync immediately -- the same
-        # reason _place_exit_brackets updates its Position object's
-        # bracket prices right after its own DB write, rather than
-        # leaving this snapshot (what strategies and the dashboard read)
-        # serving the old price until the next full reload.
-        setattr(snap, price_field, new_price)
+            placed = await self._place_and_track(
+                new_client_order_id, snap.symbol, exit_side.value, order_type.value,
+                abs(snap.size), stop_price=new_price, reduce_only=True, oco_group=f"pos-{position_id}",
+            )
 
-        await self._place_and_track(
-            client_order_id, snap.symbol, exit_side.value, order_type.value,
-            abs(snap.size), stop_price=new_price, reduce_only=True, oco_group=f"pos-{position_id}",
-        )
-        logger.info(f"[{leg} UPDATED] pos={position_id} {snap.symbol} new_{leg}={new_price:.4f}")
+            if not placed:
+                logger.error(
+                    f"update_exit_bracket[{leg}]: failed to place replacement for position {position_id} "
+                    f"@ {new_price} -- leaving the existing {leg} order (if any) untouched; the pending "
+                    f"request stays set for the next poll cycle to retry."
+                )
+                return
+
+            if outdated_order_id is not None:
+                await self._cancel_and_mark(snap.symbol, outdated_order_id, f"{leg} order (replaced)")
+
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                await repo.update_position(position_id, **{price_field: new_price, pending_field: None})
+
+            # Keep the PositionStore cache in sync immediately -- the same
+            # reason _place_exit_brackets updates its Position object's
+            # bracket prices right after its own DB write, rather than
+            # leaving this snapshot (what strategies and the dashboard read)
+            # serving the old price until the next full reload.
+            setattr(snap, price_field, new_price)
+            logger.info(f"[{leg} UPDATED] pos={position_id} {snap.symbol} new_{leg}={new_price:.4f}")
 
     async def _handle_exit_fill(self, order, event: ExecutionReportEvent) -> None:
         realized_delta = 0.0
@@ -800,110 +1221,144 @@ class OrderManager:
         reason: ExitReason,
         limit_price: Optional[float] = None,
     ) -> None:
-        exit_side = OrderSide.SELL if snap.side == PositionSide.LONG.value else OrderSide.BUY
-        order_type = OrderType.LIMIT if limit_price is not None else OrderType.MARKET
-        # A distinct leg suffix for the limit variant so a market-close and
-        # a later limit-close request for the same position never collide
-        # on the same idempotency key -- each is independently retryable.
-        leg = f"{reason.value[:6]}_LMT" if limit_price is not None else reason.value[:10]
-        base_client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(snap.id, leg)
+        """
+        Place-then-cancel (fixes D4/D5 in ORDER_LIFECYCLE_AUDIT.md): the
+        close order is placed and confirmed resting BEFORE any existing
+        bracket or outdated same-leg order is cancelled. Previously
+        brackets (and an outdated re-price attempt) were cancelled FIRST
+        and the close order placed after -- so a placement failure left
+        the position with no protection and no close order either. All of
+        these orders are reduce_only, so briefly having the new close
+        order and the still-live old ones resting together is harmless:
+        Binance will not jointly reduce more than the position's actual
+        size, and any resulting reduce-only rejection is already handled
+        by _reconcile_reduce_only_rejection.
+        """
+        async with self._locks.get(snap.bot_id, snap.symbol):
+            # Re-check under the lock -- the position may have already
+            # closed (e.g. a bracket fill landed) between building this
+            # snapshot and acquiring the lock.
+            current = self.position_store.get(snap.bot_id, snap.symbol)
+            if current is None or current.id != snap.id:
+                logger.warning(f"_flatten_position: position {snap.id} ({snap.symbol}) already closed before the lock was acquired.")
+                return
+            snap = current
 
-        # Resolve which id this attempt actually places under *before*
-        # touching brackets or the broker. Previously this check ran only
-        # after cancelling brackets, and matched a bracket order to cancel
-        # purely by position_id -- which included this exit order's own
-        # still-open row on every later re-poll of the same close request,
-        # so it cancelled its own just-placed resting order a few seconds
-        # after creating it, then could never retry (the id stayed
-        # "already exists" forever, even once dead on the exchange).
-        # Confirmed live: position 175's LIMIT close order was placed, then
-        # self-cancelled next poll, then every poll after that (for hours)
-        # failed to re-cancel the now-nonexistent order and gave up before
-        # ever re-attempting placement -- close_requested never resolved.
-        outdated_order_id = None
-        async with AsyncSessionLocal() as session:
-            repo = TradingRepository(session)
-            # Walk forward through this leg's numbered id variants
-            # (base, _R2, _R3, ...) to find the MOST RECENT attempt --
-            # dead or alive -- not just the first one found. A prior bug
-            # here always re-checked the base id specifically: since a
-            # cancelled-but-unconfirmed base order never gets its DB
-            # status updated to a terminal one on its own, every poll
-            # re-detected "price mismatch" against that same permanently
-            # NEW base row and placed ANOTHER replacement order, while the
-            # bracket-cleanup step below (excluding only the base id)
-            # cancelled the PREVIOUS cycle's replacement as if it were an
-            # unrelated bracket -- churning a new real order onto the
-            # exchange every ~5s. Confirmed live: 15 LIMIT orders placed
-            # and cancelled for position 175 in under two minutes.
-            attempt = 1
-            client_order_id = base_client_order_id
-            existing = await repo.get_order_by_client_id(client_order_id)
-            while True:
-                next_attempt = attempt + 1
-                next_id = f"{base_client_order_id}_R{next_attempt}"
-                next_existing = await repo.get_order_by_client_id(next_id)
-                if next_existing is None:
-                    break
-                attempt, client_order_id, existing = next_attempt, next_id, next_existing
+            exit_side = OrderSide.SELL if snap.side == PositionSide.LONG.value else OrderSide.BUY
+            order_type = OrderType.LIMIT if limit_price is not None else OrderType.MARKET
+            # A distinct leg suffix for the limit variant so a market-close and
+            # a later limit-close request for the same position never collide
+            # on the same idempotency key -- each is independently retryable.
+            leg = f"{reason.value[:6]}_LMT" if limit_price is not None else reason.value[:10]
+            base_client_order_id = IdempotencyKeyGenerator.generate_exit_order_id(snap.id, leg)
 
-            if existing is not None and existing.status in self._DEAD_ORDER_STATUSES:
-                # Latest attempt is dead -- safe to retry under a fresh id.
-                attempt += 1
-                client_order_id = f"{base_client_order_id}_R{attempt}"
-            elif existing is not None:
-                # Latest attempt is still alive (PENDING_NEW/NEW/
-                # PARTIALLY_FILLED). A MARKET close, or a LIMIT close at
-                # the SAME price, is already covered -- nothing to do. A
-                # LIMIT close at a DIFFERENT price means the user re-priced
-                # the request after this order was already placed and is
-                # still resting -- it needs to be replaced, not silently
-                # left alone (or, as above, replaced every single poll).
-                same_price = limit_price is None or (
-                    existing.price is not None and abs(existing.price - limit_price) < 1e-9
+            # Resolve which id this attempt actually places under *before*
+            # touching brackets or the broker. Previously this check ran only
+            # after cancelling brackets, and matched a bracket order to cancel
+            # purely by position_id -- which included this exit order's own
+            # still-open row on every later re-poll of the same close request,
+            # so it cancelled its own just-placed resting order a few seconds
+            # after creating it, then could never retry (the id stayed
+            # "already exists" forever, even once dead on the exchange).
+            # Confirmed live: position 175's LIMIT close order was placed, then
+            # self-cancelled next poll, then every poll after that (for hours)
+            # failed to re-cancel the now-nonexistent order and gave up before
+            # ever re-attempting placement -- close_requested never resolved.
+            outdated_order_id = None
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                # Walk forward through this leg's numbered id variants
+                # (base, _R2, _R3, ...) to find the MOST RECENT attempt --
+                # dead or alive -- not just the first one found. A prior bug
+                # here always re-checked the base id specifically: since a
+                # cancelled-but-unconfirmed base order never gets its DB
+                # status updated to a terminal one on its own, every poll
+                # re-detected "price mismatch" against that same permanently
+                # NEW base row and placed ANOTHER replacement order, while the
+                # bracket-cleanup step below (excluding only the base id)
+                # cancelled the PREVIOUS cycle's replacement as if it were an
+                # unrelated bracket -- churning a new real order onto the
+                # exchange every ~5s. Confirmed live: 15 LIMIT orders placed
+                # and cancelled for position 175 in under two minutes.
+                attempt = 1
+                client_order_id = base_client_order_id
+                existing = await repo.get_order_by_client_id(client_order_id)
+                while True:
+                    next_attempt = attempt + 1
+                    next_id = f"{base_client_order_id}_R{next_attempt}"
+                    next_existing = await repo.get_order_by_client_id(next_id)
+                    if next_existing is None:
+                        break
+                    attempt, client_order_id, existing = next_attempt, next_id, next_existing
+
+                if existing is not None and existing.status in self._DEAD_ORDER_STATUSES:
+                    # Latest attempt is dead -- safe to retry under a fresh id.
+                    attempt += 1
+                    client_order_id = f"{base_client_order_id}_R{attempt}"
+                elif existing is not None:
+                    # Latest attempt is still alive (PENDING_NEW/NEW/
+                    # PARTIALLY_FILLED). A MARKET close, or a LIMIT close at
+                    # the SAME price, is already covered -- nothing to do. A
+                    # LIMIT close at a DIFFERENT price means the user re-priced
+                    # the request after this order was already placed and is
+                    # still resting -- it needs to be replaced, not silently
+                    # left alone (or, as above, replaced every single poll).
+                    same_price = limit_price is None or (
+                        existing.price is not None and abs(existing.price - limit_price) < 1e-9
+                    )
+                    if same_price:
+                        return
+                    outdated_order_id = existing.client_order_id
+                    attempt += 1
+                    client_order_id = f"{base_client_order_id}_R{attempt}"
+
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                await repo.create_pending_order({
+                    "client_order_id": client_order_id,
+                    "bot_id": snap.bot_id,
+                    "strategy_id": snap.strategy_id,
+                    "symbol": snap.symbol,
+                    "side": exit_side,
+                    "order_type": order_type,
+                    "status": OrderStatus.PENDING_NEW,
+                    "price": limit_price if limit_price is not None else snap.avg_entry_price,
+                    "quantity": abs(snap.size),
+                    "position_id": snap.id,
+                })
+
+            placed = await self._place_and_track(
+                client_order_id, snap.symbol, exit_side.value, order_type.value,
+                abs(snap.size), price=limit_price, reduce_only=True,
+            )
+
+            if not placed:
+                logger.error(
+                    f"_flatten_position: failed to place the close order for position {snap.id} "
+                    f"({snap.symbol}) -- leaving existing brackets/outdated order untouched; "
+                    f"the close request stays pending for the next poll cycle to retry."
                 )
-                if same_price:
-                    return
-                outdated_order_id = existing.client_order_id
-                attempt += 1
-                client_order_id = f"{base_client_order_id}_R{attempt}"
+                return
 
-        if outdated_order_id is not None:
-            await self._cancel_and_mark(snap.symbol, outdated_order_id, "outdated close order (re-price)")
+            if outdated_order_id is not None:
+                await self._cancel_and_mark(snap.symbol, outdated_order_id, "outdated close order (re-price)")
 
-        async with AsyncSessionLocal() as session:
-            repo = TradingRepository(session)
-            open_orders = await repo.get_open_orders(symbol=snap.symbol)
-            bracket_orders = [
-                o for o in open_orders if o.position_id == snap.id and o.client_order_id != outdated_order_id
-            ]
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                open_orders = await repo.get_open_orders(symbol=snap.symbol)
+                bracket_orders = [
+                    o for o in open_orders
+                    if o.position_id == snap.id
+                    and o.client_order_id not in (outdated_order_id, client_order_id)
+                ]
 
-        for order in bracket_orders:
-            await self._cancel_and_mark(snap.symbol, order.client_order_id, "bracket order during flatten")
+            for order in bracket_orders:
+                await self._cancel_and_mark(snap.symbol, order.client_order_id, "bracket order during flatten")
 
-        async with AsyncSessionLocal() as session:
-            repo = TradingRepository(session)
-            await repo.create_pending_order({
-                "client_order_id": client_order_id,
-                "bot_id": snap.bot_id,
-                "strategy_id": snap.strategy_id,
-                "symbol": snap.symbol,
-                "side": exit_side,
-                "order_type": order_type,
-                "status": OrderStatus.PENDING_NEW,
-                "price": limit_price if limit_price is not None else snap.avg_entry_price,
-                "quantity": abs(snap.size),
-                "position_id": snap.id,
-            })
-
-        await self._place_and_track(
-            client_order_id, snap.symbol, exit_side.value, order_type.value,
-            abs(snap.size), price=limit_price, reduce_only=True,
-        )
-        if limit_price is not None:
-            logger.critical(f"[FLATTEN] pos={snap.id} {snap.symbol} closing with LIMIT @ {limit_price} due to {reason.value}")
-        else:
-            logger.critical(f"[FLATTEN] pos={snap.id} {snap.symbol} closing at market due to {reason.value}")
+            if limit_price is not None:
+                logger.critical(f"[FLATTEN] pos={snap.id} {snap.symbol} closing with LIMIT @ {limit_price} due to {reason.value}")
+            else:
+                logger.critical(f"[FLATTEN] pos={snap.id} {snap.symbol} closing at market due to {reason.value}")
 
     # ------------------------------------------------------------------
     # Reconciliation — resolves orders left ambiguous by a timeout/crash
@@ -944,7 +1399,20 @@ class OrderManager:
         Extracted out of resolve_stale_orders() unchanged so both callers
         share one tested state-machine path rather than two that could
         drift apart.
+
+        Runs under this order's (bot_id, symbol) lock for its entire body
+        -- every DB mutation here (dead_check_count bumps, the EXPIRE
+        write, and the eventual _apply_execution_report call) needs to be
+        serialized against a concurrent submit_entry/modify/close/fill for
+        the same position exactly like every other OrderManager mutation
+        path (see the class docstring). Calls _apply_execution_report
+        directly (not the public on_execution_report) since the lock is
+        already held here.
         """
+        async with self._locks.get(order.bot_id, order.symbol):
+            await self._reconcile_one_order_locked(order)
+
+    async def _reconcile_one_order_locked(self, order) -> None:
         try:
             broker_state = await self.broker.get_order(order.symbol, order.client_order_id)
         except Exception as e:
@@ -1007,6 +1475,13 @@ class OrderManager:
                     dead_check_count=new_count,
                     review_reason="stale: broker has no record of this order",
                 )
+            if order.position_id is None:
+                # An entry order that never reached the broker at all --
+                # clear its pending-entry marker so is_flat() is accurate
+                # again. This direct EXPIRE write bypasses
+                # _apply_execution_report entirely, so it needs its own
+                # clear_pending call (see D8 in ORDER_LIFECYCLE_AUDIT.md).
+                self.position_store.clear_pending(order.bot_id, order.symbol, order.client_order_id)
             return
 
         # Positively confirmed still resting. Reset dead_check_count (a
@@ -1035,7 +1510,17 @@ class OrderManager:
                 filled_quantity=float(broker_state.get("executedQty", 0) or 0),
                 average_price=float(broker_state.get("avgPrice", 0) or 0),
             )
-            await self.on_execution_report(event)
+            # allow_reconcile_reopen=True: this call has just positively
+            # confirmed the broker's real state via get_order() above, so
+            # if `order.status` was already terminal (a wrongly-EXPIRED/
+            # CANCELED row) this may reopen it with an audit trail rather
+            # than silently rejecting the transition -- see
+            # _apply_execution_report's docstring and D2/S-1 in
+            # ORDER_LIFECYCLE_AUDIT.md. Calls _apply_execution_report
+            # directly (not the public on_execution_report), since this
+            # method already runs under order.bot_id/order.symbol's lock
+            # (see _reconcile_one_order).
+            await self._apply_execution_report(event, allow_reconcile_reopen=True)
 
     # ------------------------------------------------------------------
     # Bidirectional broker-vs-DB order reconciliation

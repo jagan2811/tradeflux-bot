@@ -7,9 +7,24 @@ from execution.brokers.paper_broker import PaperBrokerClient
 
 
 async def _drain(broker: PaperBrokerClient):
-    """Awaits every in-flight scheduled fill/cancel task to completion."""
+    """
+    Awaits every in-flight scheduled fill/cancel task to completion.
+
+    The trailing asyncio.sleep(0) matters: awaiting an ALREADY-DONE
+    task/future resolves synchronously in this asyncio implementation
+    without yielding control back to the event loop, so a task's own
+    add_done_callback cleanup (task.add_done_callback(set.discard), which
+    is scheduled via loop.call_soon() when the task completes) may not
+    have run yet by the time gather() returns -- without a real yield
+    here, the `while` condition can keep observing the same
+    already-finished-but-not-yet-discarded task forever, spinning at full
+    CPU with no progress. Confirmed empirically: removing this sleep(0)
+    reproduces an infinite busy-loop once cancel_order's execution-report
+    emission became a deferred create_task() (see paper_broker.py).
+    """
     while broker._background_tasks:
         await asyncio.gather(*list(broker._background_tasks))
+        await asyncio.sleep(0)
 
 
 @pytest.fixture

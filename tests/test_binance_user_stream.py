@@ -11,7 +11,12 @@ import asyncio
 import pytest
 import websockets
 
-from market_data.adapters.binance_user_stream import BinanceUserStreamClient
+from market_data.adapters.binance_user_stream import (
+    BinanceUserStreamClient,
+    _PING_INTERVAL_SECONDS,
+    _PING_TIMEOUT_SECONDS,
+    _ALERT_AFTER_CONSECUTIVE_FAILURES,
+)
 
 
 class _FakeRestClient:
@@ -60,6 +65,96 @@ async def test_reconnect_fetches_a_fresh_listen_key_every_attempt(monkeypatch):
     # the start -- this is the actual fix: a stale key from before an
     # outage must never be reused on reconnect.
     assert rest_client.create_listen_key_calls >= 3
+
+
+async def test_run_passes_ping_interval_and_timeout_not_none(monkeypatch):
+    """
+    The fix: re-enable the websockets library's own ping/pong liveness
+    check instead of ping_interval=None -- this is the CRITICAL stream
+    (fill confirmations), where a socket that looks connected but has
+    gone silent for any reason other than a stale listenKey (already
+    fixed by fetching a fresh key every reconnect) previously had no
+    detection mechanism at all.
+    """
+    rest_client = _FakeRestClient()
+    client = BinanceUserStreamClient(rest_client)
+    client.is_running = True
+    captured_kwargs = {}
+
+    def fake_connect(url, **kwargs):
+        captured_kwargs.update(kwargs)
+        client.is_running = False
+        return _ImmediatelyClosingWS()
+
+    monkeypatch.setattr(websockets, "connect", fake_connect)
+
+    async def fast_sleep(_seconds):
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    await client._run()
+
+    assert captured_kwargs.get("ping_interval") == _PING_INTERVAL_SECONDS
+    assert captured_kwargs.get("ping_timeout") == _PING_TIMEOUT_SECONDS
+    assert captured_kwargs.get("ping_interval") is not None
+
+
+async def test_sends_alert_after_sustained_reconnect_failures(monkeypatch):
+    rest_client = _FakeRestClient()
+    client = BinanceUserStreamClient(rest_client)
+    client.is_running = True
+
+    monkeypatch.setattr(websockets, "connect", lambda *a, **k: _ImmediatelyClosingWS())
+
+    alerts = []
+
+    async def fake_send_alert(title, message, level="critical"):
+        alerts.append((title, message))
+
+    monkeypatch.setattr("market_data.adapters.binance_user_stream.send_alert", fake_send_alert)
+
+    call_count = {"n": 0}
+
+    async def fast_sleep(_seconds):
+        call_count["n"] += 1
+        if call_count["n"] >= _ALERT_AFTER_CONSECUTIVE_FAILURES:
+            client.is_running = False
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    await client._run()
+
+    assert len(alerts) == 1
+    assert "Fills May Be Missed" in alerts[0][0]
+
+
+async def test_does_not_alert_before_the_failure_threshold(monkeypatch):
+    rest_client = _FakeRestClient()
+    client = BinanceUserStreamClient(rest_client)
+    client.is_running = True
+
+    monkeypatch.setattr(websockets, "connect", lambda *a, **k: _ImmediatelyClosingWS())
+
+    alerts = []
+
+    async def fake_send_alert(title, message, level="critical"):
+        alerts.append((title, message))
+
+    monkeypatch.setattr("market_data.adapters.binance_user_stream.send_alert", fake_send_alert)
+
+    call_count = {"n": 0}
+
+    async def fast_sleep(_seconds):
+        call_count["n"] += 1
+        if call_count["n"] >= _ALERT_AFTER_CONSECUTIVE_FAILURES - 1:
+            client.is_running = False
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    await client._run()
+
+    assert alerts == []
 
 
 async def test_handle_message_ignores_non_order_events():

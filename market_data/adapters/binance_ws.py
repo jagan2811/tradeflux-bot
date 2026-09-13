@@ -5,9 +5,32 @@ from typing import Callable, Awaitable, Any
 
 from core.logging import setup_logger
 from core.config.settings import settings
+from core.alerting import send_alert
 from market_data.adapters.exchange_interface import WebSocketAdapter
 
 logger = setup_logger("BinanceWS")
+
+# Detects a half-open connection (TCP dead but no clean close frame ever
+# arrives, so ws.recv() would otherwise hang indefinitely) without
+# touching the ws.recv() loop itself. A prior attempt to add a read
+# timeout by wrapping recv() in asyncio.wait_for (see update_symbols's
+# docstring below) left the connection's implicit close() hanging
+# afterward for reasons that didn't reproduce in isolation -- abandoned.
+# Re-enabling the websockets library's OWN ping/pong liveness check
+# (previously disabled via ping_interval=None, to avoid this client
+# pinging Binance) achieves the same goal through a well-tested path
+# instead: if no pong arrives within ping_timeout of a ping being sent,
+# the library itself raises ConnectionClosed, which the existing except
+# clause in connect() below already handles by reconnecting.
+_PING_INTERVAL_SECONDS = 20
+_PING_TIMEOUT_SECONDS = 20
+
+# After this many consecutive failed connection attempts (~5s apart), and
+# every _ALERT_AFTER_CONSECUTIVE_FAILURES more after that, send an alert --
+# previously a reconnect loop could run for hours with nothing but a
+# WARNING/ERROR log line, invisible unless someone was actively watching logs.
+_ALERT_AFTER_CONSECUTIVE_FAILURES = 5
+
 
 class BinanceWebSocketAdapter(WebSocketAdapter):
     """Binance-specific WebSocket implementation handling tickers and klines."""
@@ -18,6 +41,7 @@ class BinanceWebSocketAdapter(WebSocketAdapter):
         self.base_url = settings.binance_ws_base
         self.is_running = False
         self._symbols_changed = False
+        self._consecutive_failures = 0
 
     def _build_stream_url(self) -> str:
         """
@@ -72,23 +96,45 @@ class BinanceWebSocketAdapter(WebSocketAdapter):
             url = self._build_stream_url()
             self._symbols_changed = False
             try:
-                # Set ping_interval=None so we don't ping Binance.
-                # The websockets library will still automatically answer pings sent BY Binance.
-                async with websockets.connect(url, ping_interval=None) as ws:
+                async with websockets.connect(
+                    url, ping_interval=_PING_INTERVAL_SECONDS, ping_timeout=_PING_TIMEOUT_SECONDS
+                ) as ws:
                     logger.info(f"Connected to Binance WS: {url}")
                     while self.is_running:
                         msg = await ws.recv()
+                        self._consecutive_failures = 0
                         data = json.loads(msg)
                         await on_message_callback(data)
                         if self._symbols_changed:
                             logger.info("Reconnecting now to pick up the updated watchlist...")
                             break
             except websockets.exceptions.ConnectionClosed as e:
-                logger.warning(f"WebSocket closed: {e}. Reconnecting in 5s...")
+                self._consecutive_failures += 1
+                logger.warning(
+                    f"WebSocket closed: {e}. Reconnecting in 5s... "
+                    f"(consecutive failures: {self._consecutive_failures})"
+                )
+                await self._maybe_alert_sustained_outage()
                 await asyncio.sleep(5)
             except Exception as e:
-                logger.error(f"Unexpected WebSocket error: {e}. Reconnecting in 5s...")
+                self._consecutive_failures += 1
+                logger.error(
+                    f"Unexpected WebSocket error: {e}. Reconnecting in 5s... "
+                    f"(consecutive failures: {self._consecutive_failures})"
+                )
+                await self._maybe_alert_sustained_outage()
                 await asyncio.sleep(5)
+
+    async def _maybe_alert_sustained_outage(self) -> None:
+        n = self._consecutive_failures
+        if n == _ALERT_AFTER_CONSECUTIVE_FAILURES or (
+            n > _ALERT_AFTER_CONSECUTIVE_FAILURES and n % _ALERT_AFTER_CONSECUTIVE_FAILURES == 0
+        ):
+            await send_alert(
+                "Market Data WebSocket Reconnect Loop",
+                f"Binance market-data WS has failed to stay connected for {n} consecutive "
+                f"attempts (~{n * 5}s). Prices may be stale until this recovers.",
+            )
 
     def stop(self):
         logger.info("Stopping Binance WebSocket Adapter...")

@@ -512,6 +512,27 @@ class TradingEngine:
             except Exception as e:
                 logger.error(f"Periodic reconciliation failed: {e}")
 
+    async def _periodic_naked_position_guard(self):
+        """
+        Every 60s, checks every position this process believes is open
+        still has a live SL AND TP order on file and re-arms whichever leg
+        is missing -- see OrderManager.guard_naked_positions's docstring.
+        This is the second half of the D11 fix in ORDER_LIFECYCLE_AUDIT.md:
+        the first half (retry-with-widening in
+        OrderManager._place_exit_brackets) only covers a leg failing at
+        initial placement time; this sweep additionally catches a leg that
+        was live and later ended up dead for any other reason. Confirmed
+        live: without either fix, 3 of 9 open positions ran with no
+        stop-loss for hours because a failed placement was never retried
+        and nothing else ever checked back.
+        """
+        while self.is_running:
+            await asyncio.sleep(60)
+            try:
+                await self.order_manager.guard_naked_positions()
+            except Exception as e:
+                logger.error(f"Naked-position guard sweep failed: {e}")
+
     async def _periodic_broker_reconciliation(self):
         """
         Bidirectional broker-vs-DB order sweep -- see
@@ -754,6 +775,7 @@ class TradingEngine:
         asyncio.create_task(self._poll_position_timeouts())      # ← force-closes past a bot's max_hold_minutes
         asyncio.create_task(self._periodic_reconciliation())
         asyncio.create_task(self._periodic_broker_reconciliation())  # ← bidirectional broker-vs-DB order sweep
+        asyncio.create_task(self._periodic_naked_position_guard())  # ← re-arms a missing SL/TP leg (D11)
         asyncio.create_task(self._poll_custom_watchlist())   # ← bridges dashboard-added watchlist coins
 
         await self.ws_adapter.connect(self.handle_message)

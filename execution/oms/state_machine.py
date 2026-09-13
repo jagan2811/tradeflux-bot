@@ -45,6 +45,28 @@ class OrderStateMachine:
         OrderStatus.EXPIRED,
     }
 
+    # Reconciliation-only transitions: a terminal DB status can be proven
+    # wrong by the broker's own authoritative state -- e.g. an order this
+    # app wrongly marked EXPIRED off a rate-limited/stale lookup while it
+    # was still genuinely resting (or had already filled) on Binance the
+    # whole time. Never used by the normal WS/ack event path -- only
+    # OrderManager._reconcile_one_order, which has just positively
+    # confirmed the broker's real state via a direct get_order() call, may
+    # reopen a terminal row this way (see
+    # OrderManager._apply_execution_report's allow_reconcile_reopen).
+    # REJECTED is deliberately excluded: it reflects the broker's own
+    # explicit refusal, not an inference this app made, so it is far less
+    # likely to be spuriously wrong and is not supported for reopening.
+    _RECONCILE_REOPEN_TRANSITIONS = {
+        OrderStatus.EXPIRED: [OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED],
+        OrderStatus.CANCELED: [OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED],
+    }
+
+    @classmethod
+    def can_reconcile_reopen(cls, current: OrderStatus, next_state: OrderStatus) -> bool:
+        """True if reconciliation (only) may move `current` back to `next_state`."""
+        return next_state in cls._RECONCILE_REOPEN_TRANSITIONS.get(current, [])
+
     @classmethod
     def can_transition(cls, current: OrderStatus, next_state: OrderStatus) -> bool:
         """Returns True if moving from current → next_state is a valid transition."""

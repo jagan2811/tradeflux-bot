@@ -1,12 +1,24 @@
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
 from database.models.position import Position
 from core.logging import setup_logger
+from core.time_utils import utcnow
 
 logger = setup_logger("PositionStore")
+
+# Safety valve for the pending-entry marker (see mark_pending/is_flat
+# below): if nothing ever clears it -- which should never happen, since
+# every code path that can end an entry order's life (fill, reject,
+# expire, or the reconciliation loop's own direct EXPIRE write) clears it
+# -- treat the bot/symbol as flat again after this long rather than
+# blocking new entries forever on a bug elsewhere. Comfortably above
+# STALE_ORDER_TIMEOUT_SECONDS + one reconciliation cycle so it never fires
+# during the normal PENDING_NEW -> terminal resolution window.
+_PENDING_ENTRY_MAX_AGE_SECONDS = 120.0
 
 
 @dataclass
@@ -54,6 +66,16 @@ class PositionStore:
     def __init__(self):
         self._cache: Dict[Tuple[int, str], PositionSnapshot] = {}
 
+        # (bot_id, symbol) -> (client_order_id, marked_at) for an entry
+        # order that has been submitted but not yet resolved (filled,
+        # rejected, expired). Without this, is_flat() only ever reflects
+        # a *confirmed fill* (by design -- see the class docstring), which
+        # leaves a real gap: a signal on candle N submits an entry that
+        # hasn't filled yet, and a signal on candle N+1 (or a concurrent
+        # signal from another path) still sees is_flat()==True and submits
+        # a second, duplicate entry. See ORDER_LIFECYCLE_AUDIT.md's D8/R2.
+        self._pending: Dict[Tuple[int, str], Tuple[str, datetime]] = {}
+
     async def load_from_db(self) -> None:
         """Seeds the cache from the DB — call once at engine startup (restart recovery)."""
         async with AsyncSessionLocal() as session:
@@ -64,8 +86,52 @@ class PositionStore:
             }
         logger.info(f"PositionStore loaded {len(self._cache)} open position(s) from DB.")
 
+    def mark_pending(self, bot_id: int, symbol: str, client_order_id: str) -> None:
+        """
+        Records that an entry order is in flight for (bot_id, symbol) --
+        called by OrderManager.submit_entry right after the PENDING_NEW
+        intent is durably written, under that key's per-(bot,symbol) lock
+        so no other submit_entry can observe a stale is_flat() in between.
+        Must be paired with a later clear_pending() once the order's fate
+        is known one way or another (see is_flat()'s docstring for what
+        happens if that never occurs).
+        """
+        self._pending[(bot_id, symbol)] = (client_order_id, utcnow())
+
+    def clear_pending(self, bot_id: int, symbol: str, client_order_id: Optional[str] = None) -> None:
+        """
+        Clears a pending-entry marker. If client_order_id is given, only
+        clears it when it still matches the currently-pending order for
+        this key -- guards against a late/duplicate terminal event for an
+        *old* attempt clearing a marker a newer attempt has since set
+        (shouldn't happen given the per-key lock, but cheap to make safe).
+        """
+        key = (bot_id, symbol)
+        if client_order_id is None or self._pending.get(key, (None, None))[0] == client_order_id:
+            self._pending.pop(key, None)
+
     def is_flat(self, bot_id: int, symbol: str) -> bool:
-        return (bot_id, symbol) not in self._cache
+        key = (bot_id, symbol)
+        if key in self._cache:
+            return False
+
+        pending = self._pending.get(key)
+        if pending is None:
+            return True
+
+        _, marked_at = pending
+        if (utcnow() - marked_at).total_seconds() > _PENDING_ENTRY_MAX_AGE_SECONDS:
+            # Safety valve -- see _PENDING_ENTRY_MAX_AGE_SECONDS. Whatever
+            # became of the old order is now reconciliation's problem, not
+            # a reason to block every future entry for this bot/symbol.
+            logger.warning(
+                f"Pending-entry marker for bot={bot_id} {symbol} is older than "
+                f"{_PENDING_ENTRY_MAX_AGE_SECONDS:.0f}s with no resolution -- "
+                f"clearing it and treating the bot as flat again."
+            )
+            self._pending.pop(key, None)
+            return True
+        return False
 
     def get(self, bot_id: int, symbol: str) -> Optional[PositionSnapshot]:
         return self._cache.get((bot_id, symbol))

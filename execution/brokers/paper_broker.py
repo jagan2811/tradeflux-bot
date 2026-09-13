@@ -237,7 +237,22 @@ class PaperBrokerClient(BrokerClient):
             filled_quantity=0.0,
             average_price=0.0,
         )
-        await self._emit_execution_report(event)
+        # Scheduled via asyncio.create_task rather than awaited inline --
+        # two reasons: (1) it mirrors how a real cancel confirmation always
+        # arrives later over a separate channel (the live user-data-stream),
+        # never synchronously within the REST cancel call itself, same
+        # principle _settle_fill already follows for fills; (2) critically,
+        # every OrderManager call site that cancels an order
+        # (_cancel_and_mark) is itself always invoked while already holding
+        # that order's (bot_id, symbol) lock (see
+        # execution/oms/order_manager.py's class docstring on concurrency).
+        # Awaiting the execution-report handler inline here would call back
+        # into OrderManager.on_execution_report, which tries to acquire
+        # that same non-reentrant lock -- deadlocking the paper broker (and
+        # every test that exercises a cancel path) instantly.
+        task = asyncio.create_task(self._emit_execution_report(event))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
         return canceled
 
     async def cancel_all_orders(self, symbol: str) -> List[Dict[str, Any]]:
