@@ -139,10 +139,13 @@ class RiskLimitsPayload(BaseModel):
     # How many positions may be open across ALL bots at once
     # (RiskEngine.validate_portfolio_exposure) -- a new entry is blocked
     # once this many are already open, regardless of which bot/strategy
-    # generated the signal. Bounded so a fat-fingered value can't disable
-    # the check entirely (0/negative) or let every bot pile in at once
-    # (an unbounded value defeats the point of a concurrency cap).
-    max_concurrent_positions: int = Field(ge=1, le=200)
+    # generated the signal. Capped at 20 to match the Risk tab's dial
+    # (deliberately tightened from an earlier, much larger cap) -- note
+    # this sits below core/config/settings.py's own MAX_CONCURRENT_POSITIONS
+    # fallback default (40, raised historically for a much larger bot
+    # roster), so the first save from this dashboard control will lower
+    # the live limit the next time trading_engine.py polls it.
+    max_concurrent_positions: int = Field(ge=1, le=20)
     # Fraction 0-1 (e.g. 0.50 = 50%) of tradeable capacity (equity_baseline
     # x leverage) that may be committed across all open positions combined
     # -- "how much margin to use" as a portfolio-wide ceiling, independent
