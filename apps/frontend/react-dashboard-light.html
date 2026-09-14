@@ -3498,6 +3498,13 @@
             const [isRiskLimitsLoading, setIsRiskLimitsLoading] = useState(true);
             const [isRiskLimitsSaving, setIsRiskLimitsSaving] = useState(false);
 
+            // Global long-only/long+short gate -- see /api/settings/allow-short-positions
+            // and trading_engine.py's _poll_allow_short_positions.
+            const [allowShort, setAllowShort] = useState(false);
+            const [savedAllowShort, setSavedAllowShort] = useState(false);
+            const [isShortLoading, setIsShortLoading] = useState(true);
+            const [isShortSaving, setIsShortSaving] = useState(false);
+
             useEffect(() => {
                 const fetchConfidence = async () => {
                     try {
@@ -3539,6 +3546,22 @@
                     }
                 };
                 fetchRiskLimits();
+
+                const fetchAllowShort = async () => {
+                    try {
+                        const res = await fetch('http://localhost:8000/api/settings/allow-short-positions');
+                        if (res.ok) {
+                            const data = await res.json();
+                            setAllowShort(data.enabled);
+                            setSavedAllowShort(data.enabled);
+                        }
+                    } catch (err) {
+                        console.error("Allow-short-positions API error:", err);
+                    } finally {
+                        setIsShortLoading(false);
+                    }
+                };
+                fetchAllowShort();
             }, []);
 
             const saveRiskLimits = async (trades, marginPct) => {
@@ -3572,6 +3595,35 @@
                     setMaxMarginPct(savedMaxMarginPct);
                 } finally {
                     setIsRiskLimitsSaving(false);
+                }
+            };
+
+            const saveAllowShort = async (next) => {
+                setAllowShort(next);
+                setIsShortSaving(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/settings/allow-short-positions', {
+                        method: 'POST',
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ enabled: next }),
+                    });
+                    if (res.ok) {
+                        setSavedAllowShort(next);
+                        showToast(next
+                            ? 'Short positions enabled — bots may open shorts within 5s'
+                            : 'Short positions disabled — long-only within 5s');
+                    } else if (res.status === 401 || res.status === 403) {
+                        showToast('Failed to save: set the Internal API Key first (top-right key icon).');
+                        setAllowShort(savedAllowShort);
+                    } else {
+                        showToast('Failed to save short-position setting');
+                        setAllowShort(savedAllowShort);
+                    }
+                } catch (err) {
+                    showToast('Error connecting to API');
+                    setAllowShort(savedAllowShort);
+                } finally {
+                    setIsShortSaving(false);
                 }
             };
 
@@ -3660,6 +3712,39 @@
                                 <span>60% · risky</span><span>70%</span><span>80%</span><span>90%</span><span>100% · strict</span>
                             </div>
                         </div>
+                    </div>
+
+                    <div className="panel rounded-xl p-5 space-y-4 mt-0!">
+                        <h2 className="text-sm font-bold text-slate-900 dark:text-white border-b border-slate-200 dark:border-zinc-800 pb-3">Trade Direction</h2>
+                        <div className="flex items-center justify-between gap-4">
+                            <div>
+                                <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300">Allow Short Positions</h3>
+                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5">
+                                    {isShortLoading ? 'Loading…' : allowShort
+                                        ? 'Bots may open both long and short positions.'
+                                        : 'Long-only — SELL signals are logged but never opened as a position.'}
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                role="switch"
+                                aria-checked={allowShort}
+                                aria-label="Allow short positions"
+                                disabled={isShortLoading || isShortSaving}
+                                onClick={() => saveAllowShort(!allowShort)}
+                                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors duration-200 disabled:opacity-50 disabled:cursor-not-allowed ${allowShort ? 'bg-red-500' : 'bg-slate-300 dark:bg-zinc-700'}`}
+                            >
+                                <span
+                                    className="inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform duration-200"
+                                    style={{ transform: allowShort ? 'translateX(22px)' : 'translateX(3px)' }}
+                                ></span>
+                            </button>
+                        </div>
+                        {allowShort && (
+                            <p className="text-[11px] text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40 rounded-lg px-3 py-2">
+                                Shorts share the same cross-margin wallet as longs — a market move against your combined net exposure now affects liquidation risk across every open position at once, not just one direction.
+                            </p>
+                        )}
                     </div>
 
                     <div className="panel rounded-xl p-5 space-y-5 mt-0!">

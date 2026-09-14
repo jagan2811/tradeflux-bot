@@ -11,7 +11,7 @@ from core.time_utils import utcnow, utcfromtimestamp
 from core.logging import setup_logger, enable_dashboard_notifications
 from core.exceptions import DataQualityError
 from core.models.events import CandleEvent, SignalEvent
-from core.models.enums import ExitReason
+from core.models.enums import ExitReason, OrderSide
 from core.singleton_lock import claim_singleton, heartbeat_loop
 from core.alerting import send_alert
 
@@ -239,6 +239,11 @@ class TradingEngine:
         # the .env default until the first successful poll.
         self.min_signal_confidence = settings.MIN_SIGNAL_CONFIDENCE
 
+        # Global long-only/long+short gate, polled from system_flags (see
+        # _poll_allow_short_positions) -- long-only (False) until the
+        # dashboard's Risk tab toggle turns it on.
+        self.allow_short_positions = settings.ALLOW_SHORT_POSITIONS
+
     # ------------------------------------------------------------------
     # Internal dashboard notifications (best-effort, never blocks trading)
     # ------------------------------------------------------------------
@@ -322,6 +327,29 @@ class TradingEngine:
                             self.kill_switch.reset()
             except Exception as e:
                 logger.error(f"Kill switch poll failed: {e}")
+            await asyncio.sleep(5)
+
+    # ------------------------------------------------------------------
+    # ALLOW SHORT POSITIONS POLLING  (bridges dashboard Risk-tab toggle ↔ engine)
+    # ------------------------------------------------------------------
+    async def _poll_allow_short_positions(self):
+        """Reads system_flags every 5 s so the Risk tab's short-positions toggle takes effect live."""
+        while self.is_running:
+            try:
+                async with AsyncSessionLocal() as session:
+                    result = await session.execute(
+                        text("SELECT value FROM system_flags WHERE key = 'allow_short_positions'")
+                    )
+                    row = result.fetchone()
+                    if row is not None:
+                        new_val = bool(row[0])
+                        if new_val != self.allow_short_positions:
+                            logger.info(
+                                f"[SHORT POSITIONS] {'Enabled' if new_val else 'Disabled'} via dashboard."
+                            )
+                            self.allow_short_positions = new_val
+            except Exception as e:
+                logger.error(f"Allow-short-positions poll failed: {e}")
             await asyncio.sleep(5)
 
     # ------------------------------------------------------------------
@@ -768,13 +796,24 @@ class TradingEngine:
                         # live-adjustable from the dashboard's Risk tab --
                         # see _poll_min_signal_confidence.
                         traded = signal.confidence >= self.min_signal_confidence
+                        skip_reason = None
+                        if traded and signal.side == OrderSide.SELL and not self.allow_short_positions:
+                            # A SELL signal here always means "open a short"
+                            # -- submit_entry is only ever called for new
+                            # entries (gated on is_flat), never for closing
+                            # an existing long. Long-only until the Risk
+                            # tab's toggle turns shorts on.
+                            traded = False
+                            skip_reason = "short positions disabled"
                         if traded:
                             await self.order_manager.submit_entry(signal)
                         else:
                             logger.info(
                                 f"[SIGNAL SKIPPED] {signal.symbol} {signal.side.value} "
-                                f"confidence {signal.confidence:.0%} < "
-                                f"{self.min_signal_confidence:.0%} threshold"
+                                + (skip_reason or (
+                                    f"confidence {signal.confidence:.0%} < "
+                                    f"{self.min_signal_confidence:.0%} threshold"
+                                ))
                             )
                         await self._notify_signal(signal, traded)
 
@@ -814,6 +853,7 @@ class TradingEngine:
         asyncio.create_task(self.aggregator.run_periodic_flush())
         asyncio.create_task(self._sync_strategy_configs())
         asyncio.create_task(self._poll_kill_switch_flag())
+        asyncio.create_task(self._poll_allow_short_positions())  # ← bridges the Risk tab's short-positions toggle
         asyncio.create_task(self._poll_min_signal_confidence())  # ← bridges the Risk tab's confidence slider
         asyncio.create_task(self._poll_risk_limits())         # ← bridges the Risk tab's position/margin controls
         asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions

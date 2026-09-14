@@ -48,6 +48,16 @@ class Settings(BaseSettings):
     MAX_AGGREGATE_NOTIONAL_PCT: float = 0.50
     MAX_DAILY_DRAWDOWN_PCT: float = 0.05
 
+    # Global gate on OPENING short positions (a strategy signal that would
+    # start a new short, not a SELL that closes an existing long -- see
+    # OrderManager.submit_entry, which is only ever called for entries).
+    # OFF by default: long-only was the assumed behavior everywhere else in
+    # this file's risk math, and turning shorts on doubles the number of
+    # directions that can simultaneously lose across the shared cross-margin
+    # wallet. Live-adjustable from the dashboard's Risk tab without a
+    # restart -- see trading_engine.py's _poll_allow_short_positions.
+    ALLOW_SHORT_POSITIONS: bool = False
+
     # Strategies emit a signal for every crossover/pattern they detect, but
     # only the ones they're most sure about should actually risk capital --
     # low-confidence signals still show up in the dashboard's signal feed

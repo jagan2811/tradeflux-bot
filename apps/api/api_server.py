@@ -135,6 +135,9 @@ class SignalConfidencePayload(BaseModel):
     # anything under that would trade every signal anyway; capped at 1.0.
     value: float = Field(ge=0.5, le=1.0)
 
+class AllowShortPositionsPayload(BaseModel):
+    enabled: bool
+
 class RiskLimitsPayload(BaseModel):
     # How many positions may be open across ALL bots at once
     # (RiskEngine.validate_portfolio_exposure) -- a new entry is blocked
@@ -417,6 +420,11 @@ async def startup_event():
             await session.execute(text("""
                 INSERT INTO system_flags (key, value)
                 VALUES ('kill_switch_active', FALSE)
+                ON CONFLICT (key) DO NOTHING
+            """))
+            await session.execute(text("""
+                INSERT INTO system_flags (key, value)
+                VALUES ('allow_short_positions', FALSE)
                 ON CONFLICT (key) DO NOTHING
             """))
             await session.execute(text("""
@@ -919,6 +927,32 @@ async def set_signal_confidence(
     await session.commit()
     logger.info(f"Min signal confidence threshold set to {payload.value:.0%}")
     return {"status": "success", "value": payload.value}
+
+@app.get("/api/settings/allow-short-positions")
+async def get_allow_short_positions(
+    session: AsyncSession = Depends(get_db_session),
+    cfg:     Settings     = Depends(get_current_settings),
+):
+    result = await session.execute(
+        text("SELECT value FROM system_flags WHERE key = 'allow_short_positions'")
+    )
+    row = result.fetchone()
+    return {"enabled": bool(row[0]) if row is not None else cfg.ALLOW_SHORT_POSITIONS}
+
+@app.post("/api/settings/allow-short-positions", dependencies=[Depends(verify_api_key)])
+async def set_allow_short_positions(
+    payload: AllowShortPositionsPayload,
+    session: AsyncSession = Depends(get_db_session),
+):
+    # trading_engine.py polls this table every 5s (same bridge pattern as
+    # the kill switch) so the change takes effect live, no restart needed.
+    await session.execute(text("""
+        INSERT INTO system_flags (key, value) VALUES ('allow_short_positions', :val)
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    """), {"val": payload.enabled})
+    await session.commit()
+    logger.info(f"Global short positions {'ENABLED' if payload.enabled else 'disabled (long-only)'} via dashboard.")
+    return {"status": "success", "enabled": payload.enabled}
 
 @app.get("/api/settings/risk-limits")
 async def get_risk_limits(
