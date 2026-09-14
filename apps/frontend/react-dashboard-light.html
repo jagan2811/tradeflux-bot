@@ -1054,6 +1054,11 @@
             macd_fast_period: 12, macd_slow_period: 26, macd_signal_period: 9,
             // VWAP_REVERSION_V1
             deviation_pct: 0.5,
+            // VWAP_SCALP_V1 (reuses rsi_period/atr_period above; its own
+            // RSI thresholds are kept separate since its ideal defaults
+            // are tighter than SCALPER_PRO_V1's)
+            deviation_atr_mult: 1.5, vwap_scalp_rsi_oversold: 30, vwap_scalp_rsi_overbought: 70,
+            min_atr_pct: 0.15, target_pct: 1.10, stop_loss_atr_mult: 1.0,
             // ADX_TREND_V1 (adx_period reused by CONFLUENCE_V1)
             adx_period: 14, adx_threshold: 25,
             // VOLUME_BREAKOUT_V1
@@ -1093,6 +1098,13 @@
                         signal_period: parseInt(form.macd_signal_period, 10),
                     };
                     case 'VWAP_REVERSION_V1': return { deviation_pct: parseFloat(form.deviation_pct) };
+                    case 'VWAP_SCALP_V1': return {
+                        rsi_period: parseInt(form.rsi_period, 10), atr_period: parseInt(form.atr_period, 10),
+                        deviation_atr_mult: parseFloat(form.deviation_atr_mult),
+                        rsi_oversold: parseFloat(form.vwap_scalp_rsi_oversold), rsi_overbought: parseFloat(form.vwap_scalp_rsi_overbought),
+                        min_atr_pct: parseFloat(form.min_atr_pct), target_pct: parseFloat(form.target_pct),
+                        stop_loss_atr_mult: parseFloat(form.stop_loss_atr_mult),
+                    };
                     case 'ADX_TREND_V1': return {
                         adx_period: parseInt(form.adx_period, 10), adx_threshold: parseFloat(form.adx_threshold),
                     };
@@ -1210,6 +1222,7 @@
                                         { value: 'BOLLINGER_V1',       label: 'Bollinger Bands (Mean Reversion)' },
                                         { value: 'MACD_CROSS_V1',      label: 'MACD Crossover (Trend Following)' },
                                         { value: 'VWAP_REVERSION_V1',  label: 'VWAP Reversion (Intraday)' },
+                                        { value: 'VWAP_SCALP_V1',      label: 'VWAP Scalp (Fixed-Target, VWAP + ATR + RSI)' },
                                         { value: 'ADX_TREND_V1',       label: 'ADX Trend Strength (+DI/-DI)' },
                                         { value: 'VOLUME_BREAKOUT_V1', label: 'Volume Breakout' },
                                         { value: 'ATR_BREAKOUT_V1',    label: 'ATR Breakout (Donchian)' },
@@ -1348,6 +1361,53 @@
                                     <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Deviation From VWAP (%)</label>
                                     <input type="number" step="0.1" value={form.deviation_pct}
                                         onChange={e => setField('deviation_pct', e.target.value)} className={inputCls} />
+                                </div>
+                            )}
+
+                            {form.strategy === 'VWAP_SCALP_V1' && (
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Take-Profit Target (%, gross)</label>
+                                        <input type="number" step="0.05" value={form.target_pct}
+                                            onChange={e => setField('target_pct', e.target.value)} className={inputCls} />
+                                        <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">Set above your real net target -- Binance round-trip fees are ~0.08%.</p>
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Stop-Loss (× ATR)</label>
+                                        <input type="number" step="0.1" value={form.stop_loss_atr_mult}
+                                            onChange={e => setField('stop_loss_atr_mult', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">VWAP Deviation (× ATR)</label>
+                                        <input type="number" step="0.1" value={form.deviation_atr_mult}
+                                            onChange={e => setField('deviation_atr_mult', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Min ATR (% of price)</label>
+                                        <input type="number" step="0.01" value={form.min_atr_pct}
+                                            onChange={e => setField('min_atr_pct', e.target.value)} className={inputCls} />
+                                        <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">Skips entries when the market's too quiet for the target to be realistic.</p>
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Period</label>
+                                        <input type="number" value={form.rsi_period}
+                                            onChange={e => setField('rsi_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">ATR Period</label>
+                                        <input type="number" value={form.atr_period}
+                                            onChange={e => setField('atr_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Oversold</label>
+                                        <input type="number" value={form.vwap_scalp_rsi_oversold}
+                                            onChange={e => setField('vwap_scalp_rsi_oversold', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Overbought</label>
+                                        <input type="number" value={form.vwap_scalp_rsi_overbought}
+                                            onChange={e => setField('vwap_scalp_rsi_overbought', e.target.value)} className={inputCls} />
+                                    </div>
                                 </div>
                             )}
 

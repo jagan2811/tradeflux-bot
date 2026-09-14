@@ -85,6 +85,10 @@ _STRATEGY_PARAM_FIELDS = {
     "BOLLINGER_V1":       {"period", "num_std"},
     "MACD_CROSS_V1":      {"fast_period", "slow_period", "signal_period"},
     "VWAP_REVERSION_V1":  {"deviation_pct"},
+    "VWAP_SCALP_V1":      {
+        "rsi_period", "atr_period", "deviation_atr_mult", "rsi_oversold",
+        "rsi_overbought", "min_atr_pct", "target_pct", "stop_loss_atr_mult",
+    },
     "ADX_TREND_V1":       {"adx_period", "adx_threshold"},
     "VOLUME_BREAKOUT_V1": {"lookback_period", "volume_sma_period", "volume_multiplier"},
     "ATR_BREAKOUT_V1":    {"channel_period", "atr_period", "atr_multiplier"},
@@ -504,6 +508,7 @@ _STRATEGY_NAME_PREFIX = {
     "BOLLINGER_V1":       "Bollinger",
     "MACD_CROSS_V1":      "MACD Cross",
     "VWAP_REVERSION_V1":  "VWAP Reversion",
+    "VWAP_SCALP_V1":      "VWAP Scalp",
     "ADX_TREND_V1":       "ADX Trend",
     "VOLUME_BREAKOUT_V1": "Volume Breakout",
     "ATR_BREAKOUT_V1":    "ATR Breakout",
@@ -536,12 +541,12 @@ async def create_bot(
 
     # GRID_V1 uses grid_lower/upper as its actual trading range -- honor
     # a user-supplied value there. SCALPER_PRO_V1/BOLLINGER_V1/
-    # VWAP_REVERSION_V1 only use it as a wide "halt if price breaks out of
-    # this zone" safety rail (not exposed on the Create Bot form), so
-    # always auto-size theirs from the live price. Every other strategy
-    # never reads either field.
+    # VWAP_REVERSION_V1/VWAP_SCALP_V1 only use it as a wide "halt if price
+    # breaks out of this zone" safety rail (not exposed on the Create Bot
+    # form), so always auto-size theirs from the live price. Every other
+    # strategy never reads either field.
     grid_lower, grid_upper = payload.grid_lower, payload.grid_upper
-    if strategy_id in ("GRID_V1", "SCALPER_PRO_V1", "BOLLINGER_V1", "VWAP_REVERSION_V1") and (grid_lower is None or grid_upper is None):
+    if strategy_id in ("GRID_V1", "SCALPER_PRO_V1", "BOLLINGER_V1", "VWAP_REVERSION_V1", "VWAP_SCALP_V1") and (grid_lower is None or grid_upper is None):
         band = 0.20 if strategy_id == "GRID_V1" else 0.30
         grid_lower, grid_upper = live_price * (1 - band), live_price * (1 + band)
 
@@ -618,6 +623,7 @@ _STRATEGY_DESCRIPTIONS = {
     "BOLLINGER_V1":       "Band Mean Reversion (Bollinger)",
     "MACD_CROSS_V1":      "Trend Following (MACD Crossover)",
     "VWAP_REVERSION_V1":  "Intraday Mean Reversion (VWAP)",
+    "VWAP_SCALP_V1":      "Fixed-Target Scalp (VWAP + ATR + RSI)",
     "ADX_TREND_V1":       "Trend Strength Filter (ADX + DI Cross)",
     "VOLUME_BREAKOUT_V1": "Volume-Confirmed Breakout",
     "ATR_BREAKOUT_V1":    "Volatility Breakout (Donchian + ATR)",

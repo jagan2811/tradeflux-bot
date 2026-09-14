@@ -32,6 +32,7 @@ from strategies.grid_strategy import GridStrategy
 from strategies.bollinger_strategy import BollingerBandsStrategy
 from strategies.macd_strategy import MACDCrossStrategy
 from strategies.vwap_strategy import VWAPReversionStrategy
+from strategies.vwap_scalp_strategy import VWAPScalpStrategy
 from strategies.adx_strategy import ADXTrendStrategy
 from strategies.volume_breakout_strategy import VolumeBreakoutStrategy
 from strategies.atr_breakout_strategy import ATRBreakoutStrategy
@@ -71,6 +72,7 @@ STRATEGY_CLASSES = {
     "BOLLINGER_V1":        BollingerBandsStrategy,
     "MACD_CROSS_V1":       MACDCrossStrategy,
     "VWAP_REVERSION_V1":   VWAPReversionStrategy,
+    "VWAP_SCALP_V1":       VWAPScalpStrategy,
     "ADX_TREND_V1":        ADXTrendStrategy,
     "VOLUME_BREAKOUT_V1":  VolumeBreakoutStrategy,
     "ATR_BREAKOUT_V1":     ATRBreakoutStrategy,
