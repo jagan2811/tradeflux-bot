@@ -1059,6 +1059,12 @@
             // are tighter than SCALPER_PRO_V1's)
             deviation_atr_mult: 1.5, vwap_scalp_rsi_oversold: 30, vwap_scalp_rsi_overbought: 70,
             min_atr_pct: 0.15, target_pct: 1.10, stop_loss_atr_mult: 1.0,
+            // VWAP_BOUNCE_V1 (reuses rsi_period above; its own RSI
+            // thresholds/timeframe are kept separate since its ideal
+            // defaults differ from VWAP_SCALP_V1's)
+            timeframe_minutes: 5, proximity_pct: 0.3,
+            vwap_bounce_rsi_oversold: 35, vwap_bounce_rsi_overbought: 65,
+            min_target_pct: 0.5, max_target_pct: 1.0, sl_beyond_wick_pct: 0.5,
             // ADX_TREND_V1 (adx_period reused by CONFLUENCE_V1)
             adx_period: 14, adx_threshold: 25,
             // VOLUME_BREAKOUT_V1
@@ -1104,6 +1110,13 @@
                         rsi_oversold: parseFloat(form.vwap_scalp_rsi_oversold), rsi_overbought: parseFloat(form.vwap_scalp_rsi_overbought),
                         min_atr_pct: parseFloat(form.min_atr_pct), target_pct: parseFloat(form.target_pct),
                         stop_loss_atr_mult: parseFloat(form.stop_loss_atr_mult),
+                    };
+                    case 'VWAP_BOUNCE_V1': return {
+                        timeframe_minutes: parseInt(form.timeframe_minutes, 10), rsi_period: parseInt(form.rsi_period, 10),
+                        proximity_pct: parseFloat(form.proximity_pct),
+                        rsi_oversold: parseFloat(form.vwap_bounce_rsi_oversold), rsi_overbought: parseFloat(form.vwap_bounce_rsi_overbought),
+                        min_target_pct: parseFloat(form.min_target_pct), max_target_pct: parseFloat(form.max_target_pct),
+                        sl_beyond_wick_pct: parseFloat(form.sl_beyond_wick_pct),
                     };
                     case 'ADX_TREND_V1': return {
                         adx_period: parseInt(form.adx_period, 10), adx_threshold: parseFloat(form.adx_threshold),
@@ -1223,6 +1236,7 @@
                                         { value: 'MACD_CROSS_V1',      label: 'MACD Crossover (Trend Following)' },
                                         { value: 'VWAP_REVERSION_V1',  label: 'VWAP Reversion (Intraday)' },
                                         { value: 'VWAP_SCALP_V1',      label: 'VWAP Scalp (Fixed-Target, VWAP + ATR + RSI)' },
+                                        { value: 'VWAP_BOUNCE_V1',     label: 'VWAP Bounce (Support/Resistance, 5m/15m)' },
                                         { value: 'ADX_TREND_V1',       label: 'ADX Trend Strength (+DI/-DI)' },
                                         { value: 'VOLUME_BREAKOUT_V1', label: 'Volume Breakout' },
                                         { value: 'ATR_BREAKOUT_V1',    label: 'ATR Breakout (Donchian)' },
@@ -1407,6 +1421,53 @@
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Overbought</label>
                                         <input type="number" value={form.vwap_scalp_rsi_overbought}
                                             onChange={e => setField('vwap_scalp_rsi_overbought', e.target.value)} className={inputCls} />
+                                    </div>
+                                </div>
+                            )}
+
+                            {form.strategy === 'VWAP_BOUNCE_V1' && (
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Timeframe (minutes)</label>
+                                        <input type="number" value={form.timeframe_minutes}
+                                            onChange={e => setField('timeframe_minutes', e.target.value)} className={inputCls} />
+                                        <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">Aggregates 1m candles into synthetic bars of this size (5 or 15 typical).</p>
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">VWAP Proximity (%)</label>
+                                        <input type="number" step="0.05" value={form.proximity_pct}
+                                            onChange={e => setField('proximity_pct', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Min Target (%)</label>
+                                        <input type="number" step="0.05" value={form.min_target_pct}
+                                            onChange={e => setField('min_target_pct', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Max Target (%)</label>
+                                        <input type="number" step="0.05" value={form.max_target_pct}
+                                            onChange={e => setField('max_target_pct', e.target.value)} className={inputCls} />
+                                        <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">TP targets the VWAP retest, clamped into this range.</p>
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Stop-Loss Beyond Wick (%)</label>
+                                        <input type="number" step="0.05" value={form.sl_beyond_wick_pct}
+                                            onChange={e => setField('sl_beyond_wick_pct', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Period</label>
+                                        <input type="number" value={form.rsi_period}
+                                            onChange={e => setField('rsi_period', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Oversold</label>
+                                        <input type="number" value={form.vwap_bounce_rsi_oversold}
+                                            onChange={e => setField('vwap_bounce_rsi_oversold', e.target.value)} className={inputCls} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Overbought</label>
+                                        <input type="number" value={form.vwap_bounce_rsi_overbought}
+                                            onChange={e => setField('vwap_bounce_rsi_overbought', e.target.value)} className={inputCls} />
                                     </div>
                                 </div>
                             )}
