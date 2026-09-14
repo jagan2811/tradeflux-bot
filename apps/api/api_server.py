@@ -135,6 +135,22 @@ class SignalConfidencePayload(BaseModel):
     # anything under that would trade every signal anyway; capped at 1.0.
     value: float = Field(ge=0.5, le=1.0)
 
+class RiskLimitsPayload(BaseModel):
+    # How many positions may be open across ALL bots at once
+    # (RiskEngine.validate_portfolio_exposure) -- a new entry is blocked
+    # once this many are already open, regardless of which bot/strategy
+    # generated the signal. Bounded so a fat-fingered value can't disable
+    # the check entirely (0/negative) or let every bot pile in at once
+    # (an unbounded value defeats the point of a concurrency cap).
+    max_concurrent_positions: int = Field(ge=1, le=200)
+    # Fraction 0-1 (e.g. 0.50 = 50%) of tradeable capacity (equity_baseline
+    # x leverage) that may be committed across all open positions combined
+    # -- "how much margin to use" as a portfolio-wide ceiling, independent
+    # of the per-order cap (MAX_NOTIONAL_PER_ORDER_PCT, not dashboard-
+    # editable). Capped at 1.0 (100% of capacity) -- beyond that isn't
+    # "more margin," it's no margin buffer left at all.
+    max_aggregate_notional_pct: float = Field(gt=0.0, le=1.0)
+
 class LogMessage(BaseModel):
     level: str
     message: str
@@ -900,6 +916,47 @@ async def set_signal_confidence(
     await session.commit()
     logger.info(f"Min signal confidence threshold set to {payload.value:.0%}")
     return {"status": "success", "value": payload.value}
+
+@app.get("/api/settings/risk-limits")
+async def get_risk_limits(
+    session: AsyncSession = Depends(get_db_session),
+    cfg:     Settings     = Depends(get_current_settings),
+):
+    result = await session.execute(
+        text("SELECT key, value FROM system_settings WHERE key IN ('max_concurrent_positions', 'max_aggregate_notional_pct')")
+    )
+    rows = {r[0]: r[1] for r in result.fetchall()}
+    return {
+        "max_concurrent_positions": int(rows["max_concurrent_positions"]) if "max_concurrent_positions" in rows else cfg.MAX_CONCURRENT_POSITIONS,
+        "max_aggregate_notional_pct": float(rows["max_aggregate_notional_pct"]) if "max_aggregate_notional_pct" in rows else cfg.MAX_AGGREGATE_NOTIONAL_PCT,
+    }
+
+@app.post("/api/settings/risk-limits", dependencies=[Depends(verify_api_key)])
+async def set_risk_limits(
+    payload: RiskLimitsPayload,
+    session: AsyncSession = Depends(get_db_session),
+):
+    # trading_engine.py polls this table every 5s (same bridge pattern as
+    # the kill switch / min-signal-confidence) so both values take effect
+    # live on the running RiskEngine instance, no restart needed.
+    await session.execute(text("""
+        INSERT INTO system_settings (key, value) VALUES ('max_concurrent_positions', :mcp)
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    """), {"mcp": payload.max_concurrent_positions})
+    await session.execute(text("""
+        INSERT INTO system_settings (key, value) VALUES ('max_aggregate_notional_pct', :man)
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    """), {"man": payload.max_aggregate_notional_pct})
+    await session.commit()
+    logger.info(
+        f"Risk limits updated: max_concurrent_positions={payload.max_concurrent_positions}, "
+        f"max_aggregate_notional_pct={payload.max_aggregate_notional_pct:.0%}"
+    )
+    return {
+        "status": "success",
+        "max_concurrent_positions": payload.max_concurrent_positions,
+        "max_aggregate_notional_pct": payload.max_aggregate_notional_pct,
+    }
 
 @app.get("/api/portfolio/performance")
 async def get_portfolio_performance(

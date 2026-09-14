@@ -347,6 +347,49 @@ class TradingEngine:
             await asyncio.sleep(5)
 
     # ------------------------------------------------------------------
+    # RISK LIMITS POLLING  (bridges dashboard Risk-tab position/margin controls ↔ engine)
+    # ------------------------------------------------------------------
+    async def _poll_risk_limits(self):
+        """
+        Reads system_settings every 5 s so the Risk tab's "Max Concurrent
+        Trades" and "Max Margin Utilization" controls take effect live --
+        same bridge pattern as _poll_min_signal_confidence. Mutates the
+        live RiskEngine instance's attributes directly (self.risk_manager.limits
+        is the same object OrderManager.submit_entry already calls into on
+        every signal), so the very next signal sees the new limit with no
+        restart needed.
+        """
+        while self.is_running:
+            try:
+                async with AsyncSessionLocal() as session:
+                    result = await session.execute(text(
+                        "SELECT key, value FROM system_settings "
+                        "WHERE key IN ('max_concurrent_positions', 'max_aggregate_notional_pct')"
+                    ))
+                    rows = {r[0]: r[1] for r in result.fetchall()}
+
+                limits = self.risk_manager.limits
+                if "max_concurrent_positions" in rows:
+                    new_val = int(rows["max_concurrent_positions"])
+                    if new_val != limits.max_concurrent_positions:
+                        logger.info(
+                            f"[RISK LIMITS] Max concurrent trades changed via dashboard: "
+                            f"{limits.max_concurrent_positions} -> {new_val}"
+                        )
+                        limits.max_concurrent_positions = new_val
+                if "max_aggregate_notional_pct" in rows:
+                    new_val = float(rows["max_aggregate_notional_pct"])
+                    if new_val != limits.max_aggregate_notional_pct:
+                        logger.info(
+                            f"[RISK LIMITS] Max margin utilization changed via dashboard: "
+                            f"{limits.max_aggregate_notional_pct:.0%} -> {new_val:.0%}"
+                        )
+                        limits.max_aggregate_notional_pct = new_val
+            except Exception as e:
+                logger.error(f"Risk limits poll failed: {e}")
+            await asyncio.sleep(5)
+
+    # ------------------------------------------------------------------
     # BOT COMMAND POLLING  (bridges API bot actions ↔ engine strategies)
     # ------------------------------------------------------------------
     async def _poll_bot_commands(self):
@@ -772,6 +815,7 @@ class TradingEngine:
         asyncio.create_task(self._sync_strategy_configs())
         asyncio.create_task(self._poll_kill_switch_flag())
         asyncio.create_task(self._poll_min_signal_confidence())  # ← bridges the Risk tab's confidence slider
+        asyncio.create_task(self._poll_risk_limits())         # ← bridges the Risk tab's position/margin controls
         asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
         asyncio.create_task(self._poll_manual_close_requests())  # ← bridges the "Market Close Position" button
         asyncio.create_task(self._poll_take_profit_update_requests())  # ← bridges the "Edit Take Profit" action

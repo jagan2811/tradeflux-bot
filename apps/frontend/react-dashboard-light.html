@@ -3380,6 +3380,18 @@
             const [isLoading, setIsLoading] = useState(true);
             const [isSaving, setIsSaving] = useState(false);
 
+            // Max Concurrent Trades (plain integer, account-wide across all
+            // bots) and Max Margin Utilization (fraction 0-1 as stored/served
+            // by the API, shown here as whole percent) -- see
+            // /api/settings/risk-limits and trading_engine.py's
+            // _poll_risk_limits, which mirrors the confidence-slider bridge.
+            const [maxTrades, setMaxTrades] = useState(40);
+            const [savedMaxTrades, setSavedMaxTrades] = useState(40);
+            const [maxMarginPct, setMaxMarginPct] = useState(50);
+            const [savedMaxMarginPct, setSavedMaxMarginPct] = useState(50);
+            const [isRiskLimitsLoading, setIsRiskLimitsLoading] = useState(true);
+            const [isRiskLimitsSaving, setIsRiskLimitsSaving] = useState(false);
+
             useEffect(() => {
                 const fetchConfidence = async () => {
                     try {
@@ -3397,7 +3409,60 @@
                     }
                 };
                 fetchConfidence();
+
+                const fetchRiskLimits = async () => {
+                    try {
+                        const res = await fetch('http://localhost:8000/api/settings/risk-limits');
+                        if (res.ok) {
+                            const data = await res.json();
+                            setMaxTrades(data.max_concurrent_positions);
+                            setSavedMaxTrades(data.max_concurrent_positions);
+                            const pct = Math.round(data.max_aggregate_notional_pct * 100);
+                            setMaxMarginPct(pct);
+                            setSavedMaxMarginPct(pct);
+                        }
+                    } catch (err) {
+                        console.error("Risk limits API error:", err);
+                    } finally {
+                        setIsRiskLimitsLoading(false);
+                    }
+                };
+                fetchRiskLimits();
             }, []);
+
+            const saveRiskLimits = async (trades, marginPct) => {
+                if (trades === savedMaxTrades && marginPct === savedMaxMarginPct) return;
+                setIsRiskLimitsSaving(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/settings/risk-limits', {
+                        method: 'POST',
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({
+                            max_concurrent_positions: trades,
+                            max_aggregate_notional_pct: marginPct / 100,
+                        }),
+                    });
+                    if (res.ok) {
+                        setSavedMaxTrades(trades);
+                        setSavedMaxMarginPct(marginPct);
+                        showToast(`Risk limits updated: ${trades} max concurrent trades, ${marginPct}% max margin — live within 5s`);
+                    } else if (res.status === 401 || res.status === 403) {
+                        showToast('Failed to save: set the Internal API Key first (top-right key icon).');
+                        setMaxTrades(savedMaxTrades);
+                        setMaxMarginPct(savedMaxMarginPct);
+                    } else {
+                        showToast('Failed to save risk limits');
+                        setMaxTrades(savedMaxTrades);
+                        setMaxMarginPct(savedMaxMarginPct);
+                    }
+                } catch (err) {
+                    showToast('Error connecting to API');
+                    setMaxTrades(savedMaxTrades);
+                    setMaxMarginPct(savedMaxMarginPct);
+                } finally {
+                    setIsRiskLimitsSaving(false);
+                }
+            };
 
             const saveConfidence = async (pct) => {
                 if (pct === savedConfidence) return;
@@ -3482,6 +3547,56 @@
 
                             <div className="flex justify-between text-[10px] text-slate-400 dark:text-zinc-500 mt-2">
                                 <span>60% · risky</span><span>70%</span><span>80%</span><span>90%</span><span>100% · strict</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="panel rounded-xl p-5 space-y-6 mt-0!">
+                        <h2 className="text-sm font-bold text-slate-900 dark:text-white border-b border-slate-200 dark:border-zinc-800 pb-3">Position &amp; Margin Limits</h2>
+
+                        <div>
+                            <div className="flex justify-between items-end mb-2">
+                                <div>
+                                    <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300">Max Concurrent Trades</h3>
+                                    <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5">New entries are blocked once this many positions are open, across every bot combined.</p>
+                                </div>
+                                <span className="text-lg font-black text-blue-600 dark:text-blue-400 number">{isRiskLimitsLoading ? '...' : maxTrades}</span>
+                            </div>
+                            <input
+                                type="range" min="1" max="100" step="1"
+                                value={maxTrades}
+                                disabled={isRiskLimitsLoading || isRiskLimitsSaving}
+                                onChange={(e) => setMaxTrades(parseInt(e.target.value, 10))}
+                                onMouseUp={(e) => saveRiskLimits(parseInt(e.target.value, 10), maxMarginPct)}
+                                onTouchEnd={(e) => saveRiskLimits(parseInt(e.target.value, 10), maxMarginPct)}
+                                onKeyUp={(e) => saveRiskLimits(parseInt(e.target.value, 10), maxMarginPct)}
+                                className="w-full h-2 bg-slate-200 dark:bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-blue-500 disabled:cursor-not-allowed"
+                            />
+                            <div className="flex justify-between text-[10px] text-slate-400 dark:text-zinc-500 mt-2">
+                                <span>1</span><span>25</span><span>50</span><span>75</span><span>100</span>
+                            </div>
+                        </div>
+
+                        <div>
+                            <div className="flex justify-between items-end mb-2">
+                                <div>
+                                    <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300">Max Margin Utilization</h3>
+                                    <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5">Caps total notional across all open positions combined, as a % of tradeable capacity (equity × leverage).</p>
+                                </div>
+                                <span className="text-lg font-black text-purple-600 dark:text-purple-400 number">{isRiskLimitsLoading ? '...' : `${maxMarginPct}%`}</span>
+                            </div>
+                            <input
+                                type="range" min="5" max="100" step="5"
+                                value={maxMarginPct}
+                                disabled={isRiskLimitsLoading || isRiskLimitsSaving}
+                                onChange={(e) => setMaxMarginPct(parseInt(e.target.value, 10))}
+                                onMouseUp={(e) => saveRiskLimits(maxTrades, parseInt(e.target.value, 10))}
+                                onTouchEnd={(e) => saveRiskLimits(maxTrades, parseInt(e.target.value, 10))}
+                                onKeyUp={(e) => saveRiskLimits(maxTrades, parseInt(e.target.value, 10))}
+                                className="w-full h-2 bg-slate-200 dark:bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-purple-500 disabled:cursor-not-allowed"
+                            />
+                            <div className="flex justify-between text-[10px] text-slate-400 dark:text-zinc-500 mt-2">
+                                <span>5%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span>
                             </div>
                         </div>
                     </div>
