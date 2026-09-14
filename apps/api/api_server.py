@@ -571,6 +571,20 @@ async def create_bot(
     if live_price is None:
         raise HTTPException(status_code=400, detail=f"'{symbol}' isn't a recognized Binance Futures symbol.")
 
+    repo = TradingRepository(session)
+    existing = await repo.get_bot_by_symbol(symbol)
+    if existing is not None:
+        # One bot per symbol, regardless of strategy -- Binance holds a
+        # single net position per symbol in one-way mode, but this engine's
+        # position tracking is keyed by (bot_id, symbol), so a second bot
+        # on the same symbol would silently fight the first one over the
+        # same real exchange position instead of getting its own.
+        raise HTTPException(
+            status_code=409,
+            detail=f"{symbol} already has a bot: '{existing.name}' ({existing.strategy_id}). "
+                   f"Delete or repurpose it before creating another bot on the same symbol.",
+        )
+
     # GRID_V1 uses grid_lower/upper as its actual trading range -- honor
     # a user-supplied value there. SCALPER_PRO_V1/BOLLINGER_V1/
     # VWAP_REVERSION_V1/VWAP_SCALP_V1/VWAP_BOUNCE_V1 only use it as a wide
@@ -585,7 +599,6 @@ async def create_bot(
     allowed_params = _STRATEGY_PARAM_FIELDS[strategy_id]
     strategy_params = {k: v for k, v in payload.strategy_params.items() if k in allowed_params}
 
-    repo = TradingRepository(session)
     symbol_base = symbol.replace("1000", "").replace("USDC", "").replace("USDT", "")
     name = payload.name.strip() if payload.name and payload.name.strip() else f"{_STRATEGY_NAME_PREFIX[strategy_id]} {symbol_base}"
     icon_str = symbol_base[:1] or "?"

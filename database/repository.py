@@ -518,6 +518,19 @@ class TradingRepository:
     async def get_bot(self, bot_id: int) -> Optional[Bot]:
         return await self.session.get(Bot, bot_id)
 
+    async def get_bot_by_symbol(self, symbol: str) -> Optional[Bot]:
+        """
+        Binance Futures holds one net position per symbol in one-way mode
+        (no positionSide is ever sent -- see execution/brokers), but
+        position_store and PerKeyLock key state by (bot_id, symbol), not
+        symbol alone. Two bots on the same symbol would each believe they
+        own an independent position while actually fighting over the same
+        exchange position -- so bot creation must stay one-per-symbol
+        regardless of strategy.
+        """
+        result = await self.session.execute(select(Bot).where(Bot.symbol == symbol))
+        return result.scalars().first()
+
     async def create_bot(
         self, name: str, symbol: str, strategy_id: str,
         icon_str: Optional[str], badge_color: Optional[str],
