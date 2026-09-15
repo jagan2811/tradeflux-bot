@@ -4420,6 +4420,14 @@
             const nextDay = _GOAL_BOARD_ROWS.find(r => !achievedDays.has(r.day));
             const progressPct = Math.round((achievedCount / _GOAL_BOARD_DAYS) * 100);
             const finalRow = _GOAL_BOARD_ROWS[_GOAL_BOARD_ROWS.length - 1];
+            // Dollar progress toward the final target, not day count --
+            // compounding means the two diverge sharply (e.g. day 26/60 is
+            // 43% of the days but only ~4% of the dollar target), so this
+            // bar carries information the Progress card's day count doesn't.
+            const latestAchievedTarget = achievedCount > 0
+                ? Math.max(..._GOAL_BOARD_ROWS.filter(r => achievedDays.has(r.day)).map(r => r.target))
+                : 0;
+            const dollarProgressPct = Math.min(100, Math.round((latestAchievedTarget / finalRow.target) * 100));
 
             return (
                 <div className="space-y-6 pb-5">
@@ -4444,6 +4452,10 @@
                             <p className="text-[11px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider font-bold mb-1">Final Target</p>
                             <p className="text-2xl font-black text-emerald-600 dark:text-emerald-400">${finalRow.target.toLocaleString('en-US')}</p>
                             <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">Day {_GOAL_BOARD_DAYS}</p>
+                            <div className="w-full h-1.5 bg-slate-100 dark:bg-zinc-800 rounded-full mt-3 overflow-hidden">
+                                <div className="h-full bg-emerald-500 rounded-full transition-all duration-300" style={{ width: `${dollarProgressPct}%` }}></div>
+                            </div>
+                            <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1.5">{dollarProgressPct}% of final target reached</p>
                         </div>
                     </div>
 
