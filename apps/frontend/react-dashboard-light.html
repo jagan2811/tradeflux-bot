@@ -4427,7 +4427,21 @@
             const latestAchievedTarget = achievedCount > 0
                 ? Math.max(..._GOAL_BOARD_ROWS.filter(r => achievedDays.has(r.day)).map(r => r.target))
                 : 0;
-            const dollarProgressPct = Math.min(100, Math.round((latestAchievedTarget / finalRow.target) * 100));
+            // Kept as a float, not rounded -- with 60 days of 10% daily
+            // compounding, day 3's target is genuinely only ~0.4% of the
+            // final one, and Math.round would flatten weeks of real
+            // progress to a static "0%". The bar width gets a small
+            // minimum floor once any day is achieved, since a sub-1%-wide
+            // fill renders as visually nothing regardless of the number.
+            const dollarProgressPctRaw = Math.min(100, (latestAchievedTarget / finalRow.target) * 100);
+            const dollarProgressBarPct = achievedCount > 0 ? Math.max(dollarProgressPctRaw, 1.5) : 0;
+            const dollarProgressLabel = dollarProgressPctRaw <= 0
+                ? '0'
+                : dollarProgressPctRaw < 1
+                    ? dollarProgressPctRaw.toFixed(2)
+                    : dollarProgressPctRaw < 10
+                        ? dollarProgressPctRaw.toFixed(1)
+                        : Math.round(dollarProgressPctRaw).toString();
 
             return (
                 <div className="space-y-6 pb-5">
@@ -4453,9 +4467,9 @@
                             <p className="text-2xl font-black text-emerald-600 dark:text-emerald-400">${finalRow.target.toLocaleString('en-US')}</p>
                             <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">Day {_GOAL_BOARD_DAYS}</p>
                             <div className="w-full h-1.5 bg-slate-100 dark:bg-zinc-800 rounded-full mt-3 overflow-hidden">
-                                <div className="h-full bg-emerald-500 rounded-full transition-all duration-300" style={{ width: `${dollarProgressPct}%` }}></div>
+                                <div className="h-full bg-emerald-500 rounded-full transition-all duration-300" style={{ width: `${dollarProgressBarPct}%` }}></div>
                             </div>
-                            <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1.5">{dollarProgressPct}% of final target reached</p>
+                            <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1.5">{dollarProgressLabel}% of final target reached</p>
                         </div>
                     </div>
 
