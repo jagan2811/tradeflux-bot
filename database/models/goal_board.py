@@ -6,7 +6,7 @@ from core.time_utils import utcnow
 
 class GoalBoardDay(Base):
     """
-    Marks one day of the dashboard's Goal Board (a fixed 150-day
+    Marks one day of the dashboard's Goal Board (a fixed 60-day
     compounding profit-target table, computed client-side from a simple
     formula -- nothing about the target amounts themselves needs to live
     here) as achieved. Only rows for ACHIEVED days exist; a day with no
