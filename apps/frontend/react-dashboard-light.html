@@ -4399,8 +4399,12 @@
         // What fraction of each day's Total Margin target is shown as
         // Margin Used -- matches the Risk tab's Max Margin Utilization
         // framing (raw margin/equity, not the leveraged-notional variant).
-        const _GOAL_BOARD_MARGIN_USED_PCT = 0.10;
-        const _GOAL_BOARD_ROWS = Array.from({ length: _GOAL_BOARD_DAYS }, (_, i) => {
+        // User-adjustable via the Goal Board's own slider (see
+        // GOAL_BOARD_MARGIN_PCT_STORAGE_KEY below); this is only the
+        // fallback for a first-ever visit.
+        const _GOAL_BOARD_DEFAULT_MARGIN_USED_PCT = 0.10;
+        const GOAL_BOARD_MARGIN_PCT_STORAGE_KEY = 'nxs_goal_board_margin_pct';
+        const _computeGoalBoardRows = (marginUsedPct) => Array.from({ length: _GOAL_BOARD_DAYS }, (_, i) => {
             const day = i + 1;
             // Both columns round independently from the exact (unrounded)
             // compounding value, rather than chaining off the already-
@@ -4408,7 +4412,7 @@
             // days where the target's own rounding tips it over a .5 edge.
             const exact = _GOAL_BOARD_START_CAPITAL * Math.pow(1 + _GOAL_BOARD_DAILY_RATE, day - 1);
             const target = Math.round(exact);
-            const marginUsed = Math.round(exact * _GOAL_BOARD_MARGIN_USED_PCT);
+            const marginUsed = Math.round(exact * marginUsedPct);
             return { day, target, marginUsed };
         });
         // Red (day 1) -> green (day 150) -- interpolated in HSL (not RGB)
@@ -4428,6 +4432,23 @@
             const [achievedDays, setAchievedDays] = useState(new Set());
             const [isLoading, setIsLoading] = useState(true);
             const [pendingDay, setPendingDay] = useState(null);
+            // Per-viewer display preference, not shared progress -- kept in
+            // localStorage like the ticker watchlist, not the DB-backed
+            // achievedDays above (see database/models/goal_board.py's
+            // "global, not per-browser" note on why THAT one differs).
+            const [marginUsedPct, setMarginUsedPctState] = useState(() => {
+                try {
+                    const raw = localStorage.getItem(GOAL_BOARD_MARGIN_PCT_STORAGE_KEY);
+                    const parsed = raw !== null ? parseFloat(raw) : NaN;
+                    return Number.isFinite(parsed) && parsed > 0 && parsed <= 1 ? parsed : _GOAL_BOARD_DEFAULT_MARGIN_USED_PCT;
+                } catch (e) { return _GOAL_BOARD_DEFAULT_MARGIN_USED_PCT; }
+            });
+            const setMarginUsedPct = (pct) => {
+                setMarginUsedPctState(pct);
+                try { localStorage.setItem(GOAL_BOARD_MARGIN_PCT_STORAGE_KEY, String(pct)); }
+                catch (e) { console.warn('localStorage unavailable — margin used % will not persist across reloads.', e); }
+            };
+            const goalBoardRows = _computeGoalBoardRows(marginUsedPct);
             // Day currently showing the "unmark as achieved?" confirm strip
             // in place of its normal row -- marking a day needs no
             // confirmation (it's the whole point of the board), but
@@ -4503,15 +4524,15 @@
             const cancelUncheck = () => setPendingUncheckDay(null);
 
             const achievedCount = achievedDays.size;
-            const nextDay = _GOAL_BOARD_ROWS.find(r => !achievedDays.has(r.day));
+            const nextDay = goalBoardRows.find(r => !achievedDays.has(r.day));
             const progressPct = Math.round((achievedCount / _GOAL_BOARD_DAYS) * 100);
-            const finalRow = _GOAL_BOARD_ROWS[_GOAL_BOARD_ROWS.length - 1];
+            const finalRow = goalBoardRows[goalBoardRows.length - 1];
             // Dollar progress toward the final target, not day count --
             // compounding means the two diverge sharply (e.g. day 26/60 is
             // 43% of the days but only ~4% of the dollar target), so this
             // bar carries information the Progress card's day count doesn't.
             const latestAchievedTarget = achievedCount > 0
-                ? Math.max(..._GOAL_BOARD_ROWS.filter(r => achievedDays.has(r.day)).map(r => r.target))
+                ? Math.max(...goalBoardRows.filter(r => achievedDays.has(r.day)).map(r => r.target))
                 : 0;
             // Kept as a float, not rounded -- with 60 days of 10% daily
             // compounding, day 3's target is genuinely only ~0.4% of the
@@ -4534,6 +4555,22 @@
                     <p className="text-sm text-slate-500 dark:text-zinc-400 -mt-2">
                         {_GOAL_BOARD_DAYS}-day compounding profit target, {(_GOAL_BOARD_DAILY_RATE * 100).toFixed(0)}%/day from ${_GOAL_BOARD_START_CAPITAL} — mark a day once you've hit its target.
                     </p>
+
+                    <div className="panel p-5 rounded-2xl">
+                        <div className="flex items-center justify-between mb-1.5">
+                            <label className="text-[11px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider">Margin Used per Target</label>
+                            <span className="text-sm font-black text-slate-900 dark:text-white number">{Math.round(marginUsedPct * 100)}%</span>
+                        </div>
+                        <input
+                            type="range" min="1" max="100" step="1"
+                            value={Math.round(marginUsedPct * 100)}
+                            onChange={(e) => setMarginUsedPct(parseInt(e.target.value, 10) / 100)}
+                            className="w-full h-1.5 rounded-full accent-emerald-500 cursor-pointer"
+                        />
+                        <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1.5">
+                            Recomputes every row's Margin Used ($) below as this % of that day's Total Margin. Saved to this browser only.
+                        </p>
+                    </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                         <div className="panel p-5 rounded-2xl">
@@ -4574,7 +4611,7 @@
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {_GOAL_BOARD_ROWS.map(({ day, target, marginUsed }) => {
+                                        {goalBoardRows.map(({ day, target, marginUsed }) => {
                                             const achieved = achievedDays.has(day);
                                             const color = _goalDayColor(day);
 
