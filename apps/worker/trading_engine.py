@@ -38,6 +38,7 @@ from strategies.adx_strategy import ADXTrendStrategy
 from strategies.volume_breakout_strategy import VolumeBreakoutStrategy
 from strategies.atr_breakout_strategy import ATRBreakoutStrategy
 from strategies.confluence_strategy import TrendConfluenceStrategy
+from strategies.goal_hunter_strategy import GoalHunterStrategy
 
 from risk.risk_manager import RiskManager
 from risk.limits import RiskEngine
@@ -79,6 +80,7 @@ STRATEGY_CLASSES = {
     "VOLUME_BREAKOUT_V1":  VolumeBreakoutStrategy,
     "ATR_BREAKOUT_V1":     ATRBreakoutStrategy,
     "CONFLUENCE_V1":       TrendConfluenceStrategy,
+    "GOAL_HUNTER_V1":      GoalHunterStrategy,
 }
 
 

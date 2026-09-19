@@ -100,6 +100,11 @@ _STRATEGY_PARAM_FIELDS = {
         "ema_period", "rsi_period", "adx_period", "adx_threshold",
         "macd_fast", "macd_slow", "macd_signal", "rsi_overbought", "rsi_oversold",
     },
+    "GOAL_HUNTER_V1":     {
+        "ema_period", "rsi_period", "adx_period", "adx_threshold",
+        "macd_fast", "macd_slow", "macd_signal", "rsi_overbought", "rsi_oversold",
+        "atr_period", "atr_stop_mult", "target_roi_pct", "min_risk_reward",
+    },
 }
 
 # --- PYDANTIC MODELS ---
@@ -545,6 +550,7 @@ _STRATEGY_NAME_PREFIX = {
     "VOLUME_BREAKOUT_V1": "Volume Breakout",
     "ATR_BREAKOUT_V1":    "ATR Breakout",
     "CONFLUENCE_V1":      "Confluence",
+    "GOAL_HUNTER_V1":     "Goal Hunter",
 }
 _BADGE_PALETTE = [
     "bg-fuchsia-500", "bg-lime-600", "bg-rose-500", "bg-violet-600",
@@ -674,6 +680,7 @@ _STRATEGY_DESCRIPTIONS = {
     "VOLUME_BREAKOUT_V1": "Volume-Confirmed Breakout",
     "ATR_BREAKOUT_V1":    "Volatility Breakout (Donchian + ATR)",
     "CONFLUENCE_V1":      "Multi-Indicator Confluence (EMA + MACD + ADX + RSI)",
+    "GOAL_HUNTER_V1":     "Leveraged Fixed-ROI Target (Confluence Entry + ATR Stop)",
 }
 
 @app.get("/api/strategies/summary")
