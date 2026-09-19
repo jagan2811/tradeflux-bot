@@ -4395,10 +4395,12 @@
         // (global, not per-browser, same as notes/watchlist_symbols).
         const _GOAL_BOARD_DAYS = 60;
         const _GOAL_BOARD_START_CAPITAL = 1000;
-        const _GOAL_BOARD_DAILY_RATE = 0.10;
-        // What fraction of each day's Total Margin target is shown as
-        // Margin Used -- matches the Risk tab's Max Margin Utilization
-        // framing (raw margin/equity, not the leveraged-notional variant).
+        // One rate drives both columns: at `pct` daily profit, trading
+        // `pct` of the day's Total Margin as Margin Used is exactly what
+        // grows Total Margin by `pct` the next day (e.g. day 1: $1,000
+        // margin, $100 (10%) used/profited -> day 2: $1,000+$100=$1,100)
+        // -- Margin Used isn't a separate display cut of an independently-
+        // fixed compounding schedule, it IS the schedule's daily gain.
         // User-adjustable via the Goal Board's own slider (see
         // GOAL_BOARD_MARGIN_PCT_STORAGE_KEY below); this is only the
         // fallback for a first-ever visit.
@@ -4410,7 +4412,7 @@
             // compounding value, rather than chaining off the already-
             // rounded target -- otherwise margin used can drift by $1 on
             // days where the target's own rounding tips it over a .5 edge.
-            const exact = _GOAL_BOARD_START_CAPITAL * Math.pow(1 + _GOAL_BOARD_DAILY_RATE, day - 1);
+            const exact = _GOAL_BOARD_START_CAPITAL * Math.pow(1 + marginUsedPct, day - 1);
             const target = Math.round(exact);
             const marginUsed = Math.round(exact * marginUsedPct);
             return { day, target, marginUsed };
@@ -4553,12 +4555,12 @@
             return (
                 <div className="space-y-6 pb-5">
                     <p className="text-sm text-slate-500 dark:text-zinc-400 -mt-2">
-                        {_GOAL_BOARD_DAYS}-day compounding profit target, {(_GOAL_BOARD_DAILY_RATE * 100).toFixed(0)}%/day from ${_GOAL_BOARD_START_CAPITAL} — mark a day once you've hit its target.
+                        {_GOAL_BOARD_DAYS}-day compounding profit target, {Math.round(marginUsedPct * 100)}%/day from ${_GOAL_BOARD_START_CAPITAL} — mark a day once you've hit its target.
                     </p>
 
                     <div className="panel p-5 rounded-2xl">
                         <div className="flex items-center justify-between mb-1.5">
-                            <label className="text-[11px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider">Margin Used per Target</label>
+                            <label className="text-[11px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider">Daily Profit % (Margin Used)</label>
                             <span className="text-sm font-black text-slate-900 dark:text-white number">{Math.round(marginUsedPct * 100)}%</span>
                         </div>
                         <input
@@ -4568,7 +4570,7 @@
                             className="w-full h-1.5 rounded-full accent-emerald-500 cursor-pointer"
                         />
                         <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1.5">
-                            Recomputes every row's Margin Used ($) below as this % of that day's Total Margin. Saved to this browser only.
+                            This is the compounding rate itself: Total Margin ($) grows by this % every day, and Margin Used ($) is that same % of it — recomputes all 60 rows. Saved to this browser only.
                         </p>
                     </div>
 
