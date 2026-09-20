@@ -685,6 +685,36 @@ async def delete_bot(
     logger.info(f"Bot deleted (id={bot_id}, name={bot.name})")
     return {"status": "success", "message": "Bot deleted. Restart the trading engine to stop it from loading this bot on next boot."}
 
+@app.delete("/api/bots", dependencies=[Depends(verify_api_key)])
+async def delete_all_bots(session: AsyncSession = Depends(get_db_session)):
+    """
+    Bulk version of DELETE /api/bots/{bot_id} -- same per-bot safety
+    check (a bot with an open position is skipped, never deleted out
+    from under a live trade), just looped across every bot instead of
+    one. Reports exactly which bots were deleted vs skipped-and-why so
+    the caller isn't left guessing why the count doesn't match.
+    """
+    repo = TradingRepository(session)
+    rows = (await session.execute(text("SELECT id, name FROM bots ORDER BY id"))).fetchall()
+
+    deleted, skipped = [], []
+    for row in rows:
+        if await repo.has_open_position(row.id):
+            skipped.append({"id": row.id, "name": row.name, "reason": "has an open position"})
+            continue
+        await repo.delete_bot(row.id)
+        deleted.append({"id": row.id, "name": row.name})
+
+    logger.info(f"Delete-all-bots: {len(deleted)} deleted, {len(skipped)} skipped (open positions).")
+    return {
+        "status":  "success",
+        "deleted": deleted,
+        "skipped": skipped,
+        "message": f"{len(deleted)} bot(s) deleted"
+                   + (f", {len(skipped)} skipped (open positions)" if skipped else "")
+                   + ". Restart the trading engine to stop deleted bots from loading on next boot.",
+    }
+
 # Human-readable description of what each real strategy actually does —
 # shown under its name on the Strategies tab. Not marketing copy: matches
 # the docstring of the corresponding class in strategies/.

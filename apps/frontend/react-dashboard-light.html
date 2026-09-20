@@ -2697,6 +2697,8 @@
         // --- NEW TAB: BOT CENTER ---
         const TabBotCenter = ({ showToast, onOpenSettings, onOpenTrades, onOpenCreateBot }) => {
             const [summary, setSummary] = useState(null);
+            const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+            const [isDeletingAll, setIsDeletingAll] = useState(false);
 
             useEffect(() => {
                 const fetchSummary = async () => {
@@ -2711,6 +2713,36 @@
                 const interval = setInterval(fetchSummary, 15000);
                 return () => clearInterval(interval);
             }, []);
+
+            // Bulk version of BotGridWidget's own per-card delete -- same
+            // backend safety check (a bot with an open position is skipped,
+            // not deleted), just looped across every bot. This tab and
+            // BotGridWidget poll their own bot data independently (same as
+            // after creating a single bot), so the grid/summary cards pick
+            // up the deletion within their own next poll rather than
+            // needing an explicit cross-component refresh.
+            const handleDeleteAll = async () => {
+                setIsDeletingAll(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/bots', {
+                        method: 'DELETE',
+                        headers: authHeaders(),
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (res.ok) {
+                        showToast(data.message || 'All bots deleted');
+                    } else if (res.status === 401 || res.status === 403) {
+                        showToast('Failed to delete: set the Internal API Key first (top-right key icon).');
+                    } else {
+                        showToast(data.detail || 'Failed to delete all bots');
+                    }
+                } catch (err) {
+                    showToast('Error connecting to API');
+                } finally {
+                    setIsDeletingAll(false);
+                    setConfirmDeleteAll(false);
+                }
+            };
 
             const winRateLabel = (pct) => pct >= 70 ? 'Excellent' : pct >= 50 ? 'Good' : pct > 0 ? 'Needs Work' : '—';
 
@@ -2730,6 +2762,25 @@
                                 <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
                                 Export
                             </button>
+                            {confirmDeleteAll ? (
+                                <div className="flex items-center gap-2">
+                                    <span className="text-xs font-bold text-red-600 dark:text-red-400 whitespace-nowrap">Delete all {summary ? summary.total_bots : ''} bots?</span>
+                                    <button onClick={() => setConfirmDeleteAll(false)} disabled={isDeletingAll}
+                                        className="px-3 h-9 rounded-lg text-xs font-bold bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors disabled:opacity-50">
+                                        Cancel
+                                    </button>
+                                    <button onClick={handleDeleteAll} disabled={isDeletingAll}
+                                        className="px-3 h-9 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-50">
+                                        {isDeletingAll ? 'Deleting...' : 'Yes, delete all'}
+                                    </button>
+                                </div>
+                            ) : (
+                                <button onClick={() => setConfirmDeleteAll(true)}
+                                    className="px-4 py-2 rounded-xl border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 hover:bg-red-100 dark:hover:bg-red-500/20 text-red-600 dark:text-red-400 text-sm font-bold transition-colors flex items-center gap-2">
+                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                                    Delete All
+                                </button>
+                            )}
                             <button onClick={onOpenCreateBot} className="px-4 py-2 rounded-xl bg-brand-green hover:bg-emerald-400 text-white text-sm font-bold shadow-lg shadow-emerald-500/20 transition-colors flex items-center gap-2">
                                 <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v16m8-8H4"/></svg>
                                 Create Bot
