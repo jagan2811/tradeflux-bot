@@ -7,7 +7,11 @@ streak-bookkeeping logic is deliberately factored out into free functions
 that can be tested without any of that -- see _compute_position_mismatches
 and _update_mismatch_streaks's own docstrings.
 """
-from apps.worker.trading_engine import _compute_position_mismatches, _update_mismatch_streaks
+import pytest
+
+from apps.worker.trading_engine import (
+    _compute_dynamic_investment_amount, _compute_position_mismatches, _update_mismatch_streaks,
+)
 from execution.oms.position_store import PositionSnapshot
 
 
@@ -79,3 +83,33 @@ class TestUpdateMismatchStreaks:
     def test_no_mismatches_clears_all_streaks(self):
         streaks = _update_mismatch_streaks(set(), {1: 3, 2: 1})
         assert streaks == {}
+
+
+class TestComputeDynamicInvestmentAmount:
+    def test_matches_the_worked_example(self):
+        # $10,000 equity, 10% max margin utilization, 20 concurrent slots,
+        # 10x leverage -- $1,000 aggregate margin budget / 20 slots = $50
+        # margin per bot, x10 leverage = $500 notional, /0.20 envelope =
+        # $2,500 investment_amount (so trade_capital = $500 matches the
+        # intended per-slot notional exactly).
+        amount = _compute_dynamic_investment_amount(
+            leverage=10.0, max_concurrent_positions=20,
+            max_aggregate_notional_pct=0.10, equity_baseline=10000.0,
+        )
+        assert amount == pytest.approx(2500.0)
+
+    def test_halving_leverage_halves_the_result(self):
+        base = _compute_dynamic_investment_amount(10.0, 20, 0.10, 10000.0)
+        halved = _compute_dynamic_investment_amount(5.0, 20, 0.10, 10000.0)
+        assert halved == pytest.approx(base / 2)
+
+    def test_doubling_concurrent_slots_halves_the_per_bot_amount(self):
+        base = _compute_dynamic_investment_amount(10.0, 20, 0.10, 10000.0)
+        doubled_slots = _compute_dynamic_investment_amount(10.0, 40, 0.10, 10000.0)
+        assert doubled_slots == pytest.approx(base / 2)
+
+    def test_zero_concurrent_positions_does_not_divide_by_zero(self):
+        # Defensive floor: treat 0 (or a negative, malformed setting) as 1
+        # slot rather than raising, since this runs unattended every 60s.
+        amount = _compute_dynamic_investment_amount(10.0, 0, 0.10, 10000.0)
+        assert amount == pytest.approx(_compute_dynamic_investment_amount(10.0, 1, 0.10, 10000.0))

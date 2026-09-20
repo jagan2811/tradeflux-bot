@@ -165,6 +165,42 @@ def _update_mismatch_streaks(
     return {pos_id: streaks.get(pos_id, 0) + 1 for pos_id in mismatched_ids}
 
 
+# Every strategy's own process_candle computes trade_capital as this same
+# fixed fraction of investment_amount (see e.g.
+# strategies/goal_hunter_strategy.py) -- _compute_dynamic_investment_amount
+# below derives investment_amount FROM a target notional, so it has to
+# divide back out by the identical fraction every strategy multiplies by,
+# or the actual position size wouldn't match the margin budget it's
+# supposed to enforce.
+_STRATEGY_CAPITAL_ENVELOPE_PCT = 0.20
+
+
+def _compute_dynamic_investment_amount(
+    leverage: float,
+    max_concurrent_positions: int,
+    max_aggregate_notional_pct: float,
+    equity_baseline: float,
+) -> float:
+    """
+    Pure sizing formula behind the Risk tab's "Dynamic Position Sizing"
+    toggle (see /api/settings/dynamic-sizing's docstring): splits the
+    SAME aggregate margin budget Max Margin Utilization already enforces
+    evenly across every concurrent-trade slot, then scales that one
+    bot's slot up by its own leverage into a notional, and finally back
+    into the investment_amount that would make _STRATEGY_CAPITAL_ENVELOPE_PCT
+    of it equal that notional -- so a strategy's own unmodified
+    trade_capital = investment_amount * 0.20 lands exactly on the
+    intended per-slot notional.
+
+    Kept free of I/O (equity_baseline/max_concurrent_positions/
+    max_aggregate_notional_pct are all read by the caller) so the actual
+    arithmetic is unit-testable without a live DB or a running engine.
+    """
+    margin_per_slot = (max_aggregate_notional_pct * equity_baseline) / max(1, max_concurrent_positions)
+    notional_per_slot = margin_per_slot * leverage
+    return notional_per_slot / _STRATEGY_CAPITAL_ENVELOPE_PCT
+
+
 class TradingEngine:
     """
     The main asynchronous worker loop that coordinates market data ingestion,
@@ -245,6 +281,11 @@ class TradingEngine:
         # _poll_allow_short_positions) -- long-only (False) until the
         # dashboard's Risk tab toggle turns it on.
         self.allow_short_positions = settings.ALLOW_SHORT_POSITIONS
+
+        # Dynamic position sizing: off by default (every bot keeps using
+        # its own manually-set bot_configs.investment_amount). See
+        # _poll_dynamic_sizing and _sync_strategy_configs's override.
+        self.dynamic_sizing_enabled = False
 
     # ------------------------------------------------------------------
     # Internal dashboard notifications (best-effort, never blocks trading)
@@ -352,6 +393,26 @@ class TradingEngine:
                             self.allow_short_positions = new_val
             except Exception as e:
                 logger.error(f"Allow-short-positions poll failed: {e}")
+            await asyncio.sleep(5)
+
+    async def _poll_dynamic_sizing(self):
+        """Reads system_flags every 5 s so the Risk tab's dynamic-sizing toggle takes effect live."""
+        while self.is_running:
+            try:
+                async with AsyncSessionLocal() as session:
+                    result = await session.execute(
+                        text("SELECT value FROM system_flags WHERE key = 'dynamic_sizing_enabled'")
+                    )
+                    row = result.fetchone()
+                    if row is not None:
+                        new_val = bool(row[0])
+                        if new_val != self.dynamic_sizing_enabled:
+                            logger.info(
+                                f"[DYNAMIC SIZING] {'Enabled' if new_val else 'Disabled'} via dashboard."
+                            )
+                            self.dynamic_sizing_enabled = new_val
+            except Exception as e:
+                logger.error(f"Dynamic-sizing poll failed: {e}")
             await asyncio.sleep(5)
 
     # ------------------------------------------------------------------
@@ -856,6 +917,7 @@ class TradingEngine:
         asyncio.create_task(self._sync_strategy_configs())
         asyncio.create_task(self._poll_kill_switch_flag())
         asyncio.create_task(self._poll_allow_short_positions())  # ← bridges the Risk tab's short-positions toggle
+        asyncio.create_task(self._poll_dynamic_sizing())      # ← bridges the Risk tab's dynamic-sizing toggle
         asyncio.create_task(self._poll_min_signal_confidence())  # ← bridges the Risk tab's confidence slider
         asyncio.create_task(self._poll_risk_limits())         # ← bridges the Risk tab's position/margin controls
         asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
@@ -870,13 +932,54 @@ class TradingEngine:
 
         await self.ws_adapter.connect(self.handle_message)
 
+    async def _apply_dynamic_sizing(self, strategy, max_concurrent: int, max_aggregate_notional_pct: float, equity_baseline: float) -> None:
+        """
+        Overrides this strategy's in-memory investment_amount with a value
+        derived from the SAME aggregate budget Max Margin Utilization /
+        Max Concurrent Trades already enforce, instead of whatever's
+        manually set in bot_configs -- see _compute_dynamic_investment_amount
+        for the actual formula and /api/settings/dynamic-sizing's docstring
+        for the reasoning.
+
+        Mutates strategy.config directly (never bot_configs itself), so
+        disabling the toggle instantly reverts every bot to its manually
+        configured investment_amount on the very next refresh -- nothing
+        written here is persisted.
+        """
+        leverage = float(strategy.config.get("leverage") or 5.0)
+        strategy.config["investment_amount"] = _compute_dynamic_investment_amount(
+            leverage, max_concurrent, max_aggregate_notional_pct, equity_baseline,
+        )
+
     async def _sync_strategy_configs(self):
         """Periodically fetches updated bot constraints from the database."""
         while self.is_running:
+            dynamic_sizing_snapshot = None
+            if self.dynamic_sizing_enabled:
+                try:
+                    async with AsyncSessionLocal() as session:
+                        limits_row = await session.execute(text(
+                            "SELECT key, value FROM system_settings "
+                            "WHERE key IN ('max_concurrent_positions', 'max_aggregate_notional_pct')"
+                        ))
+                        limits = {r[0]: r[1] for r in limits_row.fetchall()}
+                        repo = TradingRepository(session)
+                        current_equity = await repo.get_current_equity(settings.INITIAL_PAPER_BALANCE)
+                        equity_baseline = await repo.get_or_create_daily_baseline(current_equity)
+                    dynamic_sizing_snapshot = (
+                        int(limits.get("max_concurrent_positions", settings.MAX_CONCURRENT_POSITIONS)),
+                        float(limits.get("max_aggregate_notional_pct", settings.MAX_AGGREGATE_NOTIONAL_PCT)),
+                        equity_baseline,
+                    )
+                except Exception as e:
+                    logger.error(f"Dynamic sizing snapshot failed (bots keep their last known investment_amount this cycle): {e}")
+
             for strategy in self.active_strategies:
                 if hasattr(strategy, "refresh_config"):
                     try:
                         await strategy.refresh_config()
+                        if dynamic_sizing_snapshot is not None:
+                            await self._apply_dynamic_sizing(strategy, *dynamic_sizing_snapshot)
                     except Exception as e:
                         logger.error(f"Config sync failed for {strategy.strategy_id}: {e}")
             await asyncio.sleep(60)

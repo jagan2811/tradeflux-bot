@@ -3622,6 +3622,18 @@
             const [isShortLoading, setIsShortLoading] = useState(true);
             const [isShortSaving, setIsShortSaving] = useState(false);
 
+            // Dynamic Position Sizing -- see /api/settings/dynamic-sizing and
+            // trading_engine.py's _poll_dynamic_sizing/_apply_dynamic_sizing.
+            // dynamicSizingPreview holds the full GET response (equity_baseline,
+            // max_concurrent_positions, max_aggregate_notional_pct,
+            // margin_per_slot) so the panel can show "this is what each bot
+            // gets" even before the toggle is switched on.
+            const [dynamicSizingEnabled, setDynamicSizingEnabled] = useState(false);
+            const [savedDynamicSizing, setSavedDynamicSizing] = useState(false);
+            const [dynamicSizingPreview, setDynamicSizingPreview] = useState(null);
+            const [isDynamicSizingLoading, setIsDynamicSizingLoading] = useState(true);
+            const [isDynamicSizingSaving, setIsDynamicSizingSaving] = useState(false);
+
             useEffect(() => {
                 const fetchConfidence = async () => {
                     try {
@@ -3679,6 +3691,28 @@
                     }
                 };
                 fetchAllowShort();
+
+                const fetchDynamicSizing = async () => {
+                    try {
+                        const res = await fetch('http://localhost:8000/api/settings/dynamic-sizing');
+                        if (res.ok) {
+                            const data = await res.json();
+                            setDynamicSizingEnabled(data.enabled);
+                            setSavedDynamicSizing(data.enabled);
+                            setDynamicSizingPreview(data);
+                        }
+                    } catch (err) {
+                        console.error("Dynamic sizing API error:", err);
+                    } finally {
+                        setIsDynamicSizingLoading(false);
+                    }
+                };
+                fetchDynamicSizing();
+                // Equity/margin move over the day even when nothing on this
+                // tab is touched -- keep the preview current, same cadence
+                // as Goal Board's own progress poll.
+                const dynamicSizingInterval = setInterval(fetchDynamicSizing, 15000);
+                return () => clearInterval(dynamicSizingInterval);
             }, []);
 
             const saveRiskLimits = async (trades, marginPct) => {
@@ -3741,6 +3775,35 @@
                     setAllowShort(savedAllowShort);
                 } finally {
                     setIsShortSaving(false);
+                }
+            };
+
+            const saveDynamicSizing = async (next) => {
+                setDynamicSizingEnabled(next);
+                setIsDynamicSizingSaving(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/settings/dynamic-sizing', {
+                        method: 'POST',
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ enabled: next }),
+                    });
+                    if (res.ok) {
+                        setSavedDynamicSizing(next);
+                        showToast(next
+                            ? "Dynamic sizing enabled — every bot's size now derives from your margin budget, live within 60s"
+                            : 'Dynamic sizing disabled — bots revert to their manually set Investment Amount within 60s');
+                    } else if (res.status === 401 || res.status === 403) {
+                        showToast('Failed to save: set the Internal API Key first (top-right key icon).');
+                        setDynamicSizingEnabled(savedDynamicSizing);
+                    } else {
+                        showToast('Failed to save dynamic sizing setting');
+                        setDynamicSizingEnabled(savedDynamicSizing);
+                    }
+                } catch (err) {
+                    showToast('Error connecting to API');
+                    setDynamicSizingEnabled(savedDynamicSizing);
+                } finally {
+                    setIsDynamicSizingSaving(false);
                 }
             };
 
@@ -3906,6 +3969,41 @@
                                 <p className="text-[11px] text-slate-500 dark:text-zinc-500 text-center">Caps total notional across all open positions, as a % of tradeable capacity (equity × leverage). Green = safe, red = maxed out.</p>
                             </div>
                         </div>
+                    </div>
+
+                    <div className="panel rounded-xl p-5 space-y-4 mt-0!">
+                        <div className="flex items-center justify-between gap-4">
+                            <div className="min-w-0">
+                                <h2 className="text-sm font-bold text-slate-900 dark:text-white">Dynamic Position Sizing</h2>
+                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">
+                                    Instead of each bot's manually-set Investment Amount, splits the Max Margin Utilization budget evenly across Max Concurrent Trades slots, scaled up by each bot's own leverage. Never edits a bot's saved settings — turning this off reverts every bot instantly.
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                role="switch"
+                                aria-checked={dynamicSizingEnabled}
+                                aria-label="Dynamic position sizing"
+                                disabled={isDynamicSizingLoading || isDynamicSizingSaving}
+                                onClick={() => saveDynamicSizing(!dynamicSizingEnabled)}
+                                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors duration-200 disabled:opacity-50 disabled:cursor-not-allowed ${dynamicSizingEnabled ? 'bg-brand-purple' : 'bg-slate-300 dark:bg-zinc-700'}`}
+                            >
+                                <span
+                                    className="inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform duration-200"
+                                    style={{ transform: dynamicSizingEnabled ? 'translateX(22px)' : 'translateX(3px)' }}
+                                ></span>
+                            </button>
+                        </div>
+                        {dynamicSizingPreview && (
+                            <div className="flex items-center justify-between gap-3 p-3 bg-slate-50 dark:bg-zinc-900/30 border border-slate-200 dark:border-zinc-800 rounded-lg">
+                                <span className="text-[11px] text-slate-500 dark:text-zinc-500">
+                                    ${dynamicSizingPreview.equity_baseline.toLocaleString('en-US')} equity × {Math.round(dynamicSizingPreview.max_aggregate_notional_pct * 100)}% margin ÷ {dynamicSizingPreview.max_concurrent_positions} slots
+                                </span>
+                                <span className="text-sm font-black text-brand-purple number whitespace-nowrap">
+                                    ${dynamicSizingPreview.margin_per_slot.toLocaleString('en-US')} margin/slot
+                                </span>
+                            </div>
+                        )}
                     </div>
                 </div>
             );

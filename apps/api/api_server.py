@@ -173,6 +173,9 @@ class RiskLimitsPayload(BaseModel):
     # "more margin," it's no margin buffer left at all.
     max_aggregate_notional_pct: float = Field(gt=0.0, le=1.0)
 
+class DynamicSizingPayload(BaseModel):
+    enabled: bool
+
 class LogMessage(BaseModel):
     level: str
     message: str
@@ -443,6 +446,11 @@ async def startup_event():
             await session.execute(text("""
                 INSERT INTO system_flags (key, value)
                 VALUES ('allow_short_positions', FALSE)
+                ON CONFLICT (key) DO NOTHING
+            """))
+            await session.execute(text("""
+                INSERT INTO system_flags (key, value)
+                VALUES ('dynamic_sizing_enabled', FALSE)
                 ON CONFLICT (key) DO NOTHING
             """))
             await session.execute(text("""
@@ -1027,6 +1035,64 @@ async def set_risk_limits(
         "max_concurrent_positions": payload.max_concurrent_positions,
         "max_aggregate_notional_pct": payload.max_aggregate_notional_pct,
     }
+
+@app.get("/api/settings/dynamic-sizing")
+async def get_dynamic_sizing(
+    session: AsyncSession = Depends(get_db_session),
+    cfg:     Settings     = Depends(get_current_settings),
+):
+    """
+    Alternative to manually setting each bot's Investment Amount: when
+    enabled, trading_engine.py overrides every strategy's effective
+    investment_amount at runtime, derived from the SAME aggregate budget
+    Max Margin Utilization / Max Concurrent Trades already enforce --
+    (max_aggregate_notional_pct * equity) / max_concurrent_positions is
+    the margin each of that many concurrent slots gets, scaled by that
+    bot's own leverage into its actual position size. Never writes back
+    to bot_configs.investment_amount, so turning this off instantly
+    reverts every bot to whatever was manually set, unchanged.
+
+    Returned regardless of enabled state, so the Risk tab can preview
+    "this is what each bot would get" before switching it on.
+    """
+    flag_row = await session.execute(text("SELECT value FROM system_flags WHERE key = 'dynamic_sizing_enabled'"))
+    enabled = bool(flag_row.scalar() or False)
+
+    limits_row = await session.execute(
+        text("SELECT key, value FROM system_settings WHERE key IN ('max_concurrent_positions', 'max_aggregate_notional_pct')")
+    )
+    limits = {r[0]: r[1] for r in limits_row.fetchall()}
+    max_concurrent = int(limits.get("max_concurrent_positions", cfg.MAX_CONCURRENT_POSITIONS))
+    max_agg_pct = float(limits.get("max_aggregate_notional_pct", cfg.MAX_AGGREGATE_NOTIONAL_PCT))
+
+    repo = TradingRepository(session)
+    current_equity = await repo.get_current_equity(cfg.INITIAL_PAPER_BALANCE)
+    equity_baseline = await repo.get_or_create_daily_baseline(current_equity)
+
+    margin_per_slot = (max_agg_pct * equity_baseline) / max(1, max_concurrent)
+
+    return {
+        "enabled": enabled,
+        "equity_baseline": round(equity_baseline, 2),
+        "max_concurrent_positions": max_concurrent,
+        "max_aggregate_notional_pct": max_agg_pct,
+        "margin_per_slot": round(margin_per_slot, 2),
+    }
+
+@app.post("/api/settings/dynamic-sizing", dependencies=[Depends(verify_api_key)])
+async def set_dynamic_sizing(
+    payload: DynamicSizingPayload,
+    session: AsyncSession = Depends(get_db_session),
+):
+    # trading_engine.py polls this every 5s (same bridge pattern as
+    # allow_short_positions/kill_switch) so the change takes effect live.
+    await session.execute(text("""
+        INSERT INTO system_flags (key, value) VALUES ('dynamic_sizing_enabled', :val)
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    """), {"val": payload.enabled})
+    await session.commit()
+    logger.info(f"Dynamic position sizing {'ENABLED' if payload.enabled else 'disabled'} via dashboard.")
+    return {"status": "success", "enabled": payload.enabled}
 
 @app.get("/api/portfolio/performance")
 async def get_portfolio_performance(
