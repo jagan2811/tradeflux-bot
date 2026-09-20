@@ -4180,6 +4180,93 @@
             const [confirmRestart, setConfirmRestart] = useState(false);
             const [isRestarting, setIsRestarting] = useState(false);
 
+            // Reset Account: a guided multi-step flow, not a single click --
+            // Binance's testnet/demo balance reset is a website-only feature
+            // (no REST endpoint for it), so this can't skip the "go do it on
+            // Binance" step. Mirrors scripts/reset_local_state_after_exchange_reset.py's
+            // CLI safety order exactly: stop -> manual exchange reset ->
+            // re-verify Binance is actually clear -> typed confirmation ->
+            // wipe. 'idle' | 'confirm' | 'awaiting-manual' | 'not-clear' | 'ready' | 'done'.
+            const [resetStep, setResetStep] = useState('idle');
+            const [resetBusy, setResetBusy] = useState(false);
+            const [resetStatus, setResetStatus] = useState(null);
+            const [resetCounts, setResetCounts] = useState(null);
+            const [resetConfirmText, setResetConfirmText] = useState('');
+
+            const cancelResetFlow = () => {
+                setResetStep('idle');
+                setResetConfirmText('');
+                setResetStatus(null);
+                setResetCounts(null);
+            };
+
+            const handleTriggerStop = async () => {
+                setResetBusy(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/emergency-stop', {
+                        method: 'POST', headers: authHeaders(),
+                    });
+                    if (res.ok) {
+                        setResetStep('awaiting-manual');
+                    } else {
+                        showToast(res.status === 401 || res.status === 403
+                            ? 'Failed: set the Internal API Key first (top-right key icon).'
+                            : 'Failed to trigger emergency stop.');
+                    }
+                } catch (err) {
+                    showToast('Error connecting to API');
+                } finally {
+                    setResetBusy(false);
+                }
+            };
+
+            const handleCheckExchange = async () => {
+                setResetBusy(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/system/reset-account/status', { headers: authHeaders() });
+                    if (!res.ok) {
+                        showToast(res.status === 401 || res.status === 403
+                            ? 'Failed: set the Internal API Key first (top-right key icon).'
+                            : 'Failed to check exchange status.');
+                        return;
+                    }
+                    const data = await res.json();
+                    setResetStatus(data);
+                    if (!data.exchange_clear) {
+                        setResetStep('not-clear');
+                        return;
+                    }
+                    const summaryRes = await fetch('http://localhost:8000/api/system/reset-account/local-state-summary', { headers: authHeaders() });
+                    if (summaryRes.ok) setResetCounts(await summaryRes.json());
+                    setResetStep('ready');
+                } catch (err) {
+                    showToast('Error connecting to API');
+                } finally {
+                    setResetBusy(false);
+                }
+            };
+
+            const handleWipe = async () => {
+                setResetBusy(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/system/reset-account/wipe', {
+                        method: 'POST',
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ confirm: resetConfirmText }),
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (res.ok) {
+                        setResetStep('done');
+                    } else {
+                        showToast(data.detail || 'Failed to wipe local state.');
+                    }
+                } catch (err) {
+                    showToast('Error connecting to API');
+                } finally {
+                    setResetBusy(false);
+                }
+            };
+
             // trading_engine only builds its strategy roster from the
             // `bots` table once, at process startup (see
             // load_bots_from_db's docstring) -- a bot created or started
@@ -4237,6 +4324,113 @@
                                 className="px-4 h-9 rounded-lg text-xs font-bold bg-amber-100 dark:bg-amber-500/10 hover:bg-amber-200 dark:hover:bg-amber-500/20 border border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-400 transition-colors shrink-0 whitespace-nowrap">
                                 Restart All Engines
                             </button>
+                        )}
+                    </div>
+
+                    <div className="panel rounded-xl p-4 shrink-0">
+                        <div className="flex items-center justify-between gap-4">
+                            <div className="min-w-0">
+                                <h2 className="text-sm font-bold text-slate-900 dark:text-white">Reset Account</h2>
+                                <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                                    Emergency stop, then a guided reset to match a fresh Binance balance reset — permanently wipes local trade history.
+                                </p>
+                            </div>
+                            {resetStep === 'idle' && (
+                                <button onClick={() => setResetStep('confirm')}
+                                    className="px-4 h-9 rounded-lg text-xs font-bold bg-red-100 dark:bg-red-500/10 hover:bg-red-200 dark:hover:bg-red-500/20 border border-red-200 dark:border-red-500/30 text-red-700 dark:text-red-400 transition-colors shrink-0 whitespace-nowrap">
+                                    Reset Account
+                                </button>
+                            )}
+                        </div>
+
+                        {resetStep === 'confirm' && (
+                            <div className="mt-4 pt-4 border-t border-slate-200 dark:border-zinc-800 space-y-3">
+                                <p className="text-xs text-slate-600 dark:text-zinc-300">
+                                    This will: <strong>1)</strong> trigger Emergency Stop (cancels open orders, flattens open positions), <strong>2)</strong> ask you to manually reset your balance on Binance, then <strong>3)</strong> permanently delete all local trade history to match. Bot settings (leverage, SL/TP, investment amounts) and the watchlist are kept.
+                                </p>
+                                <div className="flex justify-end gap-2">
+                                    <button onClick={cancelResetFlow} className="px-3 h-9 rounded-lg text-xs font-bold bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors">
+                                        Cancel
+                                    </button>
+                                    <button onClick={handleTriggerStop} disabled={resetBusy}
+                                        className="px-3 h-9 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-50">
+                                        {resetBusy ? 'Stopping...' : 'Start: Trigger Emergency Stop'}
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
+                        {resetStep === 'awaiting-manual' && (
+                            <div className="mt-4 pt-4 border-t border-slate-200 dark:border-zinc-800 space-y-3">
+                                <p className="text-xs text-emerald-700 dark:text-emerald-400 font-bold">✓ Emergency stop activated.</p>
+                                <p className="text-xs text-slate-600 dark:text-zinc-300">
+                                    Now go reset your balance on Binance's site (<a href="https://demo.binance.com" target="_blank" rel="noopener noreferrer" className="underline text-brand-purple">demo.binance.com</a> for testnet), then come back and continue.
+                                </p>
+                                <div className="flex justify-end gap-2">
+                                    <button onClick={cancelResetFlow} className="px-3 h-9 rounded-lg text-xs font-bold bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors">
+                                        Close
+                                    </button>
+                                    <button onClick={handleCheckExchange} disabled={resetBusy}
+                                        className="px-3 h-9 rounded-lg text-xs font-bold bg-brand-purple hover:bg-indigo-500 text-white transition-colors disabled:opacity-50">
+                                        {resetBusy ? 'Checking...' : "I've reset it — Check & Continue"}
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
+                        {resetStep === 'not-clear' && (
+                            <div className="mt-4 pt-4 border-t border-slate-200 dark:border-zinc-800 space-y-3">
+                                <p className="text-xs text-red-600 dark:text-red-400 font-bold">
+                                    Binance still reports {resetStatus?.open_positions ?? 0} open position(s) and {resetStatus?.open_orders ?? 0} open order(s) — reset those on Binance first.
+                                </p>
+                                <div className="flex justify-end gap-2">
+                                    <button onClick={cancelResetFlow} className="px-3 h-9 rounded-lg text-xs font-bold bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors">
+                                        Close
+                                    </button>
+                                    <button onClick={handleCheckExchange} disabled={resetBusy}
+                                        className="px-3 h-9 rounded-lg text-xs font-bold bg-brand-purple hover:bg-indigo-500 text-white transition-colors disabled:opacity-50">
+                                        {resetBusy ? 'Checking...' : 'Check Again'}
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
+                        {resetStep === 'ready' && (
+                            <div className="mt-4 pt-4 border-t border-slate-200 dark:border-zinc-800 space-y-3">
+                                <p className="text-xs text-emerald-700 dark:text-emerald-400 font-bold">✓ Binance confirmed clear — no open positions or orders.</p>
+                                <div className="text-xs text-slate-600 dark:text-zinc-300 space-y-1">
+                                    <p>About to permanently delete:</p>
+                                    <ul className="list-disc list-inside pl-1">
+                                        <li>{resetCounts?.order_executions ?? '…'} order execution(s)</li>
+                                        <li>{resetCounts?.positions ?? '…'} position(s)</li>
+                                        <li>{resetCounts?.daily_equity_snapshots ?? '…'} daily equity snapshot(s)</li>
+                                    </ul>
+                                    <p>Bot settings and watchlist are kept.</p>
+                                </div>
+                                <input type="text" value={resetConfirmText} onChange={e => setResetConfirmText(e.target.value)}
+                                    placeholder="Type RESET to confirm"
+                                    className="w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-800 rounded-lg px-3 py-2 text-sm text-slate-900 dark:text-white outline-none focus:border-red-500 transition-colors" />
+                                <div className="flex justify-end gap-2">
+                                    <button onClick={cancelResetFlow} className="px-3 h-9 rounded-lg text-xs font-bold bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors">
+                                        Cancel
+                                    </button>
+                                    <button onClick={handleWipe} disabled={resetBusy || resetConfirmText.trim().toUpperCase() !== 'RESET'}
+                                        className="px-3 h-9 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+                                        {resetBusy ? 'Wiping...' : 'Permanently Wipe Local History'}
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
+                        {resetStep === 'done' && (
+                            <div className="mt-4 pt-4 border-t border-slate-200 dark:border-zinc-800 space-y-3">
+                                <p className="text-xs text-emerald-700 dark:text-emerald-400 font-bold">✓ Local trade history cleared. Kill switch is still ACTIVE — resume trading from the header when ready.</p>
+                                <div className="flex justify-end">
+                                    <button onClick={cancelResetFlow} className="px-3 h-9 rounded-lg text-xs font-bold bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors">
+                                        Close
+                                    </button>
+                                </div>
+                            </div>
                         )}
                     </div>
 

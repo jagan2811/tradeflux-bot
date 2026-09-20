@@ -24,12 +24,20 @@ Safety, in order:
 Leaves the kill switch ACTIVE when done -- reset it from the dashboard
 once you're ready to resume trading on the freshly-reset account.
 
+The functions below (kill_switch_is_active, check_exchange_clear,
+get_table_counts, wipe_tables) are also imported directly by
+apps/api/api_server.py's /api/system/reset-account-* endpoints, which
+give the dashboard's "Reset Account" button the same guided flow this
+CLI's main() walks through by hand -- one implementation of the actual
+safety logic, two ways to drive it.
+
 Usage (run as a module, not as a file path -- otherwise `core`/`database`
 etc. aren't importable, since only scripts/ itself lands on sys.path):
     python -m scripts.reset_local_state_after_exchange_reset
 """
 import asyncio
 import sys
+from typing import Dict, Tuple
 
 from sqlalchemy import text
 
@@ -39,24 +47,28 @@ from database.connection import AsyncSessionLocal
 
 logger = setup_logger("ResetLocalState")
 
-_TABLES_TO_CLEAR = ("order_executions", "positions", "daily_equity_snapshots")
+TABLES_TO_CLEAR = ("order_executions", "positions", "daily_equity_snapshots")
 
 
-async def _kill_switch_is_active() -> bool:
+async def kill_switch_is_active() -> bool:
     async with AsyncSessionLocal() as session:
         result = await session.execute(text("SELECT value FROM system_flags WHERE key = 'kill_switch_active'"))
         row = result.fetchone()
         return bool(row and row[0])
 
 
-async def _confirm_exchange_is_actually_clear() -> None:
+async def check_exchange_clear() -> Tuple[bool, int, int]:
     """
-    Best-effort sanity check against the real account before wiping local
-    state. Only meaningful in live mode -- paper mode has no real
-    exchange state to check against, the DB *is* the exchange state.
+    Best-effort sanity check against the real account. Only meaningful in
+    live mode -- paper mode has no real exchange state to check against,
+    the DB *is* the exchange state, so it always reports clear.
+
+    Returns (is_clear, open_position_count, open_order_count) -- never
+    raises or exits, so callers (CLI or API) decide what to do with a
+    "not clear" result.
     """
     if settings.TRADING_MODE != "live":
-        return
+        return True, 0, 0
 
     from execution.brokers.binance_rest import BinanceRestClient
 
@@ -66,19 +78,33 @@ async def _confirm_exchange_is_actually_clear() -> None:
         positions = await client.get_positions()
         open_positions = [p for p in positions if float(p.get("positionAmt", 0) or 0) != 0]
         open_orders = await client.get_open_orders()
-        if open_positions or open_orders:
-            print(
-                f"Binance still reports {len(open_positions)} open position(s) and "
-                f"{len(open_orders)} open order(s) -- reset (or manually clear) those "
-                f"on Binance before running this."
-            )
-            sys.exit(1)
+        return (not open_positions and not open_orders), len(open_positions), len(open_orders)
     finally:
         await client.stop()
 
 
+async def get_table_counts() -> Dict[str, int]:
+    async with AsyncSessionLocal() as session:
+        counts = {}
+        for table in TABLES_TO_CLEAR:
+            result = await session.execute(text(f"SELECT COUNT(*) FROM {table}"))
+            counts[table] = result.scalar()
+        return counts
+
+
+async def wipe_tables() -> None:
+    async with AsyncSessionLocal() as session:
+        for table in TABLES_TO_CLEAR:
+            await session.execute(text(f"DELETE FROM {table}"))
+        await session.commit()
+    logger.critical(
+        "Local position/order/equity-snapshot state cleared to match an exchange reset. "
+        "Kill switch is still ACTIVE -- reset it from the dashboard when ready to resume trading."
+    )
+
+
 async def main() -> None:
-    if not await _kill_switch_is_active():
+    if not await kill_switch_is_active():
         print(
             "Refusing to run: the emergency kill switch is not active.\n"
             "Trip EMERGENCY STOP from the dashboard first (or POST /api/emergency-stop) --\n"
@@ -88,16 +114,18 @@ async def main() -> None:
         sys.exit(1)
 
     print("Checking the account is actually clear on the exchange...")
-    await _confirm_exchange_is_actually_clear()
+    is_clear, open_positions, open_orders = await check_exchange_clear()
+    if not is_clear:
+        print(
+            f"Binance still reports {open_positions} open position(s) and "
+            f"{open_orders} open order(s) -- reset (or manually clear) those "
+            f"on Binance before running this."
+        )
+        sys.exit(1)
 
-    async with AsyncSessionLocal() as session:
-        counts = {}
-        for table in _TABLES_TO_CLEAR:
-            result = await session.execute(text(f"SELECT COUNT(*) FROM {table}"))
-            counts[table] = result.scalar()
-
+    counts = await get_table_counts()
     print("\nAbout to permanently delete local state to match the exchange reset:")
-    for table in _TABLES_TO_CLEAR:
+    for table in TABLES_TO_CLEAR:
         print(f"  {table}: {counts[table]} row(s)")
     print("bot_configs (leverage/SL/TP/investment settings) and watchlist_symbols are left untouched.")
     confirm = input("\nType 'reset' to proceed: ").strip()
@@ -105,15 +133,7 @@ async def main() -> None:
         print("Aborted -- no changes made.")
         return
 
-    async with AsyncSessionLocal() as session:
-        for table in _TABLES_TO_CLEAR:
-            await session.execute(text(f"DELETE FROM {table}"))
-        await session.commit()
-
-    logger.critical(
-        "Local position/order/equity-snapshot state cleared to match an exchange reset. "
-        "Kill switch is still ACTIVE -- reset it from the dashboard when ready to resume trading."
-    )
+    await wipe_tables()
     print("\nDone. Kill switch left ACTIVE -- reset it from the dashboard when ready to resume trading.")
 
 

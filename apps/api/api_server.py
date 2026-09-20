@@ -18,6 +18,9 @@ from database.repository import TradingRepository
 from core.config.settings import Settings, settings
 from core.logging import setup_logger
 from core.singleton_lock import register_pid
+from scripts.reset_local_state_after_exchange_reset import (
+    check_exchange_clear, get_table_counts, kill_switch_is_active, wipe_tables,
+)
 from risk.kill_switch import EmergencyKillSwitch
 from execution.brokers.binance_rest import BinanceRestClient
 from market_data.adapters.binance_symbol_validator import is_well_formed_symbol, symbol_exists_on_binance, get_live_price
@@ -1684,6 +1687,78 @@ async def restart_all_processes(
     return {
         "status":  "restarting",
         "message": "All 3 processes are restarting in new console windows. The API will be briefly unreachable during its own restart — give it a few seconds before retrying.",
+    }
+
+# --- RESET ACCOUNT (dashboard's guided flow for a Binance testnet balance
+# reset) --------------------------------------------------------------
+# Binance's testnet/demo-trading balance reset is a website-only feature
+# -- there's no REST endpoint for it (see settings.py's binance_rest_base
+# docstring on the testnet -> demo-trading migration) -- so this can't be
+# one click. The dashboard walks the user through: trigger emergency stop
+# (existing /api/emergency-stop) -> go reset the balance on Binance's own
+# site -> this status check confirms Binance is actually clear -> a typed
+# "RESET" confirmation wipes local state to match. Same safety logic as
+# scripts/reset_local_state_after_exchange_reset.py's CLI, just driven
+# from the UI instead of a terminal prompt.
+@app.get("/api/system/reset-account/status")
+async def reset_account_status(
+    _local: None = Depends(verify_local_access),
+    _key:   None = Depends(verify_api_key),
+):
+    active = await kill_switch_is_active()
+    is_clear, open_positions, open_orders = await check_exchange_clear()
+    return {
+        "kill_switch_active": active,
+        "exchange_clear":     is_clear,
+        "open_positions":     open_positions,
+        "open_orders":        open_orders,
+    }
+
+@app.get("/api/system/reset-account/local-state-summary")
+async def reset_account_local_state_summary(
+    _local: None = Depends(verify_local_access),
+    _key:   None = Depends(verify_api_key),
+):
+    return await get_table_counts()
+
+class ResetAccountConfirmPayload(BaseModel):
+    confirm: str
+
+@app.post("/api/system/reset-account/wipe")
+async def reset_account_wipe(
+    payload: ResetAccountConfirmPayload,
+    _local:  None = Depends(verify_local_access),
+    _key:    None = Depends(verify_api_key),
+):
+    if payload.confirm.strip().upper() != "RESET":
+        raise HTTPException(status_code=400, detail="Type RESET (case-insensitive) to confirm.")
+
+    if not await kill_switch_is_active():
+        raise HTTPException(
+            status_code=409,
+            detail="Emergency kill switch is not active. Trigger it first — this refuses to "
+                   "wipe local state while new orders could still be placed.",
+        )
+
+    # Re-checked here, not trusted from an earlier status call -- time has
+    # passed since the UI last checked, and this is the one guard standing
+    # between "matches a real exchange reset" and "silently describes a
+    # state that no longer exists."
+    is_clear, open_positions, open_orders = await check_exchange_clear()
+    if not is_clear:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Binance still reports {open_positions} open position(s) and "
+                   f"{open_orders} open order(s) — reset those on Binance before wiping local state.",
+        )
+
+    counts_before = await get_table_counts()
+    await wipe_tables()
+    logger.critical("Reset Account: local position/order/equity-snapshot state wiped via dashboard, matching an exchange reset.")
+    return {
+        "status":  "reset_complete",
+        "cleared": counts_before,
+        "message": "Local trade history cleared. Kill switch is still ACTIVE — resume trading from the dashboard when ready.",
     }
 
 
