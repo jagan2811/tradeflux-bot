@@ -22,6 +22,21 @@ class ProcessAlreadyRunning(Exception):
     """Raised when another instance's heartbeat for this process name is still fresh."""
 
 
+def _wrapper_pid() -> "int | None":
+    """
+    This process's parent PID, but ONLY when NXS_RESTART_WRAPPER marks
+    that parent as a disposable `cmd /k` window scripts/restart_helper.py
+    created and owns -- never an arbitrary ancestor (a manually-started
+    process's parent could be the user's own terminal, which must never
+    be a kill target). restart_helper.py sets this env var on every
+    process it launches, so it's absent only for the very first
+    manually-started instance before this restart mechanism has run once.
+    """
+    if os.environ.get("NXS_RESTART_WRAPPER"):
+        return os.getppid()
+    return None
+
+
 async def claim_singleton(process_name: str) -> str:
     """
     Atomically claims the DB-backed singleton lock for this process name,
@@ -41,19 +56,21 @@ async def claim_singleton(process_name: str) -> str:
     instance_id = str(uuid.uuid4())
     async with AsyncSessionLocal() as session:
         result = await session.execute(text("""
-            INSERT INTO process_heartbeats (process_name, instance_id, started_at, updated_at, pid)
-            VALUES (:process_name, :instance_id, NOW(), NOW(), :pid)
+            INSERT INTO process_heartbeats (process_name, instance_id, started_at, updated_at, pid, wrapper_pid)
+            VALUES (:process_name, :instance_id, NOW(), NOW(), :pid, :wrapper_pid)
             ON CONFLICT (process_name) DO UPDATE SET
                 instance_id = EXCLUDED.instance_id,
                 started_at = EXCLUDED.started_at,
                 updated_at = EXCLUDED.updated_at,
-                pid = EXCLUDED.pid
+                pid = EXCLUDED.pid,
+                wrapper_pid = EXCLUDED.wrapper_pid
             WHERE process_heartbeats.updated_at < NOW() - INTERVAL ':stale_seconds seconds'
             RETURNING instance_id
         """.replace(":stale_seconds", str(STALE_AFTER_SECONDS))), {
             "process_name": process_name,
             "instance_id": instance_id,
             "pid": os.getpid(),
+            "wrapper_pid": _wrapper_pid(),
         })
         await session.commit()
         claimed = result.fetchone()
@@ -85,17 +102,19 @@ async def register_pid(process_name: str) -> None:
     """
     async with AsyncSessionLocal() as session:
         await session.execute(text("""
-            INSERT INTO process_heartbeats (process_name, instance_id, started_at, updated_at, pid)
-            VALUES (:process_name, :instance_id, NOW(), NOW(), :pid)
+            INSERT INTO process_heartbeats (process_name, instance_id, started_at, updated_at, pid, wrapper_pid)
+            VALUES (:process_name, :instance_id, NOW(), NOW(), :pid, :wrapper_pid)
             ON CONFLICT (process_name) DO UPDATE SET
                 instance_id = EXCLUDED.instance_id,
                 started_at = EXCLUDED.started_at,
                 updated_at = EXCLUDED.updated_at,
-                pid = EXCLUDED.pid
+                pid = EXCLUDED.pid,
+                wrapper_pid = EXCLUDED.wrapper_pid
         """), {
             "process_name": process_name,
             "instance_id": str(uuid.uuid4()),
             "pid": os.getpid(),
+            "wrapper_pid": _wrapper_pid(),
         })
         await session.commit()
     logger.info(f"Registered PID {os.getpid()} for '{process_name}'.")

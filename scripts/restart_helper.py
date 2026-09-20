@@ -7,12 +7,15 @@ restarting itself) -- an in-process "kill myself then relaunch" can't
 outlive the process doing the killing.
 
 Usage:
-    python restart_helper.py <delay_before_kill_seconds> <process_name> <old_pid> <relaunch_arg>...
+    python restart_helper.py <delay_before_kill_seconds> <process_name> <old_pid> <old_wrapper_pid> <relaunch_arg>...
 
 old_pid <= 0 means "nothing to kill" (e.g. the process never registered
-a PID) -- relaunch proceeds anyway.
+a PID) -- relaunch proceeds anyway. old_wrapper_pid <= 0 means "no
+wrapper window to close" (the very first manually-started instance,
+before this restart mechanism ever ran).
 """
 import asyncio
+import os
 import subprocess
 import sys
 import time
@@ -58,7 +61,8 @@ def main() -> None:
     delay_before_kill = float(sys.argv[1])
     process_name = sys.argv[2]
     old_pid = int(sys.argv[3])
-    relaunch_args = sys.argv[4:]
+    old_wrapper_pid = int(sys.argv[4])
+    relaunch_args = sys.argv[5:]
 
     # Gives the target process (when it's the one that spawned us, i.e.
     # api_server restarting itself) time to finish flushing its HTTP
@@ -67,18 +71,24 @@ def main() -> None:
         time.sleep(delay_before_kill)
 
     if old_pid > 0:
-        # Deliberately NOT /T (kill whole tree): this script -- and every
-        # replacement process it spawns below -- is itself a descendant
-        # of api_server (that's how it got launched), so when THIS call
-        # targets api_server's own pid, /T would recursively kill this
-        # helper and everything it just started, including the brand-new
-        # trading_engine/monitor_loop replacements spawned moments
-        # earlier as api_server's grandchildren. Confirmed live: with /T,
-        # every restart killed all 3 processes and none came back. None
-        # of our 3 targets (trading_engine, monitor_loop, single-worker
-        # uvicorn) spawn child processes of their own that would need a
-        # tree-kill anyway.
+        # Deliberately NOT /T (kill whole tree) on either kill below: this
+        # script -- and every replacement process it spawns further down
+        # -- is itself a descendant of api_server (that's how it got
+        # launched), so /T against api_server's own pid (or its wrapper)
+        # would recursively kill this helper and everything it just
+        # started, including the brand-new trading_engine/monitor_loop
+        # replacements spawned moments earlier as api_server's
+        # grandchildren. Confirmed live: with /T, every restart killed
+        # all 3 processes and none came back. A single-PID (non-tree)
+        # kill can't cascade like that, which is exactly why two of them
+        # are needed here instead of one /T -- old_pid is the actual
+        # python process, old_wrapper_pid (if any) is the `cmd /k` window
+        # it runs inside, and killing the process alone left that window
+        # open forever with a dead prompt (confirmed live from the
+        # screenshot that reported this).
         subprocess.run(["taskkill", "/F", "/PID", str(old_pid)], capture_output=True)
+        if old_wrapper_pid > 0:
+            subprocess.run(["taskkill", "/F", "/PID", str(old_wrapper_pid)], capture_output=True)
         time.sleep(0.5)
         # Only clear the lock once the PID is CONFIRMED gone -- if
         # taskkill somehow didn't actually kill it (permissions, a
@@ -102,10 +112,17 @@ def main() -> None:
     # that vanishes in under a second IS the crash, but /k keeps it open
     # so the traceback is actually readable instead of a blink-and-it's-gone
     # flash with no diagnostic trail.
+    #
+    # NXS_RESTART_WRAPPER tells the process being launched (via
+    # core.singleton_lock._wrapper_pid) that its own parent is THIS
+    # disposable cmd window, not some arbitrary ancestor -- so the NEXT
+    # restart knows it's safe to close that window by PID instead of
+    # leaving it stranded like this one.
     subprocess.Popen(
         ["cmd", "/k", *relaunch_args],
         cwd=str(PROJECT_ROOT),
         creationflags=subprocess.CREATE_NEW_CONSOLE,
+        env={**os.environ, "NXS_RESTART_WRAPPER": "1"},
     )
 
 

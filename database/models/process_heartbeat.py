@@ -19,6 +19,18 @@ class ProcessHeartbeat(Base):
     pid: this process's OS process ID, recorded at startup — lets
     apps/api/api_server.py's /api/system/restart-all endpoint find and
     kill the right process instead of guessing.
+
+    wrapper_pid: the PID of the `cmd /k` window scripts/restart_helper.py
+    launched this process inside of, if any (NULL when started some
+    other way, e.g. the very first manual launch before this feature
+    ever ran once) -- only set when NXS_RESTART_WRAPPER is present in
+    the environment, i.e. this process's own parent is a disposable
+    wrapper the restart mechanism created and owns, never an arbitrary
+    ancestor like the user's own terminal. Killing just `pid` on restart
+    left this wrapper window open with a dead prompt (confirmed live);
+    killing wrapper_pid too (as its own single-PID kill, deliberately
+    NOT a tree-kill -- see restart_helper.py) closes the window without
+    touching anything else in the process tree.
     """
     __tablename__ = "process_heartbeats"
 
@@ -27,3 +39,4 @@ class ProcessHeartbeat(Base):
     started_at = Column(DateTime, nullable=False, default=utcnow)
     updated_at = Column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
     pid = Column(Integer, nullable=True)
+    wrapper_pid = Column(Integer, nullable=True)

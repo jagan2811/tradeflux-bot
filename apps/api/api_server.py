@@ -1769,13 +1769,14 @@ async def restart_all_processes(
     every process is back up yet.
     """
     logger.critical("Restart-all requested via API — restarting trading_engine, monitor_loop, and api_server.")
-    rows = (await session.execute(text("SELECT process_name, pid FROM process_heartbeats"))).mappings().fetchall()
-    pids = {r["process_name"]: r["pid"] for r in rows}
+    rows = (await session.execute(text("SELECT process_name, pid, wrapper_pid FROM process_heartbeats"))).mappings().fetchall()
+    pids = {r["process_name"]: (r["pid"], r["wrapper_pid"]) for r in rows}
 
     for name, relaunch_args in _RESTARTABLE_PROCESSES.items():
         delay_before_kill = 2.0 if name == "api_server" else 0.0
+        old_pid, old_wrapper_pid = pids.get(name, (None, None))
         subprocess.Popen(
-            [sys.executable, _RESTART_HELPER, str(delay_before_kill), name, str(pids.get(name) or 0), *relaunch_args],
+            [sys.executable, _RESTART_HELPER, str(delay_before_kill), name, str(old_pid or 0), str(old_wrapper_pid or 0), *relaunch_args],
             cwd=str(PROJECT_ROOT),
             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
             close_fds=True,
