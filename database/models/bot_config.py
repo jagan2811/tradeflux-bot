@@ -22,6 +22,12 @@ class BotConfig(Base):
     auto_compound = Column(Boolean, default=True)
     leverage = Column(Float, default=5.0)
 
+    # False means this bot's positions get no stop-loss bracket leg at
+    # all -- see execution/oms/order_manager.py's _place_exit_brackets and
+    # guard_naked_positions, both of which read this before treating a
+    # missing SL as something to (re-)arm.
+    stop_loss_enabled = Column(Boolean, default=True)
+
     # Force-close a position at market if neither its stop-loss nor its
     # take-profit has triggered within this many minutes of opening. NULL
     # (the default) means no deadline -- a position can sit open

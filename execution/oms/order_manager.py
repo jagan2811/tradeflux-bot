@@ -674,17 +674,24 @@ class OrderManager:
         is_long = position.side == PositionSide.LONG
         exit_side = OrderSide.SELL if is_long else OrderSide.BUY
 
+        # False means this bot deliberately runs with no stop-loss at all
+        # (Create Bot's "Stop loss" toggle) -- applies regardless of
+        # whether the level would've come from stop_loss_pct or a
+        # strategy-dictated override_sl, since the toggle's promise is
+        # "no stop-loss protection," not "no DEFAULT stop-loss."
+        stop_loss_enabled = bool(config.get("stop_loss_enabled", True))
+
         if override_tp is not None and override_sl is not None:
             take_profit_price = override_tp
-            stop_loss_price = override_sl
+            stop_loss_price = override_sl if stop_loss_enabled else None
         else:
             sl_pct = float(config.get("stop_loss_pct") or 5.0) / 100.0
             tp_pct = float(config.get("take_profit_pct") or 10.0) / 100.0
             if is_long:
-                stop_loss_price = entry * (1 - sl_pct)
+                stop_loss_price = (entry * (1 - sl_pct)) if stop_loss_enabled else None
                 take_profit_price = entry * (1 + tp_pct)
             else:
-                stop_loss_price = entry * (1 + sl_pct)
+                stop_loss_price = (entry * (1 + sl_pct)) if stop_loss_enabled else None
                 take_profit_price = entry * (1 - tp_pct)
 
         async with AsyncSessionLocal() as session:
@@ -703,10 +710,10 @@ class OrderManager:
 
         oco_group = f"pos-{position.id}"
         failed_legs = []
-        for leg, order_type, trigger in (
-            ("SL", OrderType.STOP_MARKET, stop_loss_price),
-            ("TP", OrderType.TAKE_PROFIT_MARKET, take_profit_price),
-        ):
+        legs_to_place = [("TP", OrderType.TAKE_PROFIT_MARKET, take_profit_price)]
+        if stop_loss_price is not None:
+            legs_to_place.insert(0, ("SL", OrderType.STOP_MARKET, stop_loss_price))
+        for leg, order_type, trigger in legs_to_place:
             # A reduce-only rejection on an earlier leg this call (or a
             # concurrent path -- though nothing else touches this fresh
             # position yet) can auto-close the position via
@@ -737,7 +744,8 @@ class OrderManager:
             logger.critical(f"[HALF-PROTECTED POSITION] {message}")
             await send_alert("Position Missing Stop-Loss/Take-Profit", message)
         else:
-            logger.info(f"[BRACKET PLACED] pos={position.id} {position.symbol} SL={stop_loss_price:.4f} TP={take_profit_price:.4f}")
+            sl_desc = f"{stop_loss_price:.4f}" if stop_loss_price is not None else "disabled"
+            logger.info(f"[BRACKET PLACED] pos={position.id} {position.symbol} SL={sl_desc} TP={take_profit_price:.4f}")
 
     # Number of attempts (including the first) to get one bracket leg
     # resting on the broker before giving up and alerting -- see
@@ -921,7 +929,11 @@ class OrderManager:
                         if o.position_id == snap.id
                     ) if leg is not None
                 }
-                missing = [leg for leg in ("SL", "TP") if leg not in legs_present]
+                # A bot with stop_loss_enabled=False has no SL by design --
+                # don't flag it as "missing" and re-arm one the user
+                # deliberately turned off (Create Bot's "Stop loss" toggle).
+                expected_legs = ("TP",) if not bool(config.get("stop_loss_enabled", True)) else ("SL", "TP")
+                missing = [leg for leg in expected_legs if leg not in legs_present]
                 if not missing:
                     continue
 

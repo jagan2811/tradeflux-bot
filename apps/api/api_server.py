@@ -200,6 +200,7 @@ class CreateBotPayload(BaseModel):
     strategy:          str
     investment_amount: float = 250.0
     stop_loss_pct:     float = 0.5
+    stop_loss_enabled: bool  = True
     take_profit_pct:   float = 1.0
     leverage:           float = 5.0
     auto_compound:     bool  = True
@@ -631,12 +632,12 @@ async def create_bot(
     await session.execute(text("""
         INSERT INTO bot_configs
             (bot_id, investment_amount, grid_lower, grid_upper, grids,
-             stop_loss_pct, take_profit_pct, auto_compound, leverage, max_hold_minutes)
-        VALUES (:id, :inv, :gl, :gu, :g, :sl, :tp, :ac, :lev, :mhm)
+             stop_loss_pct, stop_loss_enabled, take_profit_pct, auto_compound, leverage, max_hold_minutes)
+        VALUES (:id, :inv, :gl, :gu, :g, :sl, :sle, :tp, :ac, :lev, :mhm)
     """), {
         "id": bot.id, "inv": payload.investment_amount,
         "gl": grid_lower, "gu": grid_upper, "g": payload.grids,
-        "sl": payload.stop_loss_pct, "tp": payload.take_profit_pct,
+        "sl": payload.stop_loss_pct, "sle": payload.stop_loss_enabled, "tp": payload.take_profit_pct,
         "ac": payload.auto_compound, "lev": payload.leverage,
         "mhm": payload.max_hold_minutes,
     })

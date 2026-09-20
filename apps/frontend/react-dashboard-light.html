@@ -1074,7 +1074,8 @@
         const _CREATE_BOT_DEFAULTS = {
             name: '', symbols: [], strategy: 'EMA_CROSS_V1',
             investment_amount: 250, stop_loss_pct: 0.5, take_profit_pct: 1.0,
-            leverage: 5, auto_compound: true, max_hold_minutes: null,
+            stop_loss_enabled: true,
+            leverage: 10, auto_compound: true, max_hold_minutes: null,
             grid_lower: '', grid_upper: '', grids: 20,
             fast_period: 9, slow_period: 21,
             rsi_period: 14, atr_period: 14, rsi_oversold: 40, rsi_overbought: 60,
@@ -1196,6 +1197,7 @@
                 strategy: form.strategy,
                 investment_amount: parseFloat(form.investment_amount),
                 stop_loss_pct: parseFloat(form.stop_loss_pct),
+                stop_loss_enabled: !!form.stop_loss_enabled,
                 take_profit_pct: parseFloat(form.take_profit_pct),
                 leverage: parseFloat(form.leverage),
                 auto_compound: !!form.auto_compound,
@@ -1692,11 +1694,21 @@
                                 </div>
                             )}
 
+                            <div className="flex items-center justify-between p-4 bg-slate-50 dark:bg-zinc-900/30 border border-slate-200 dark:border-zinc-800 rounded-xl">
+                                <div>
+                                    <div className="text-sm font-bold text-slate-900 dark:text-white">Stop loss</div>
+                                    <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5">Off means this bot's positions have no stop-loss protection</div>
+                                </div>
+                                <button onClick={() => setField('stop_loss_enabled', !form.stop_loss_enabled)}
+                                    className={`w-11 h-6 rounded-full relative transition-colors ${form.stop_loss_enabled ? 'bg-brand-purple' : 'bg-slate-300 dark:bg-zinc-700'}`}>
+                                    <span className={`absolute top-1 w-4 h-4 bg-white rounded-full transition-transform ${form.stop_loss_enabled ? 'left-6' : 'left-1'}`}></span>
+                                </button>
+                            </div>
                             <div className="grid grid-cols-2 gap-4">
                                 <div>
                                     <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Stop Loss %</label>
-                                    <input type="number" value={form.stop_loss_pct}
-                                        onChange={e => setField('stop_loss_pct', e.target.value)} className={inputCls} />
+                                    <input type="number" value={form.stop_loss_pct} disabled={!form.stop_loss_enabled}
+                                        onChange={e => setField('stop_loss_pct', e.target.value)} className={inputCls + " disabled:opacity-40 disabled:cursor-not-allowed"} />
                                 </div>
                                 <div>
                                     <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Take Profit %</label>

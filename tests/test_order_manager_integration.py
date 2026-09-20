@@ -101,6 +101,34 @@ async def test_entry_fill_opens_position_and_places_brackets(om):
     assert snap.stop_loss_price == pytest.approx(95.0)
 
 
+async def test_entry_fill_skips_stop_loss_leg_when_disabled(om, db_session):
+    """Create Bot's "Stop loss" toggle, off: only the TP leg gets placed,
+    and the position's stop_loss_price stays None rather than a computed
+    percentage-based level."""
+    await db_session.execute(text("UPDATE bot_configs SET stop_loss_enabled = false WHERE bot_id = 999"))
+    await db_session.commit()
+
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    assert snap.take_profit_price == pytest.approx(110.0)
+    assert snap.stop_loss_price is None
+
+    assert not any(o["order_type"] == OrderType.STOP_MARKET.value for o in broker.resting_orders.values()), \
+        "no stop-loss order should have been placed for a bot with stop_loss_enabled=False"
+    assert any(o["order_type"] == OrderType.TAKE_PROFIT_MARKET.value for o in broker.resting_orders.values())
+
+
 async def test_submit_entry_syncs_leverage_to_broker_before_first_trade_of_the_day(om):
     """
     Regression: Binance never reports a symbol's real leverage via
@@ -1619,6 +1647,24 @@ async def test_guard_naked_positions_is_a_no_op_when_both_legs_are_present(om):
     await _drain(broker)
 
     assert broker.resting_orders.keys() == resting_before.keys()
+
+
+async def test_guard_naked_positions_does_not_rearm_stop_loss_when_disabled(om, db_session):
+    """A bot with stop_loss_enabled=False has no SL leg by design -- the
+    naked-position guard must not treat that as something to fix, or it
+    would silently fight the user's own Create Bot toggle."""
+    await db_session.execute(text("UPDATE bot_configs SET stop_loss_enabled = false WHERE bot_id = 999"))
+    await db_session.commit()
+
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+    resting_before = dict(broker.resting_orders)
+
+    await om.guard_naked_positions()
+    await _drain(broker)
+
+    assert broker.resting_orders.keys() == resting_before.keys(), \
+        "guard should not have placed a stop-loss the bot deliberately disabled"
 
 
 # ======================================================================
