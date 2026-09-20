@@ -1675,7 +1675,7 @@ async def restart_all_processes(
     for name, relaunch_args in _RESTARTABLE_PROCESSES.items():
         delay_before_kill = 2.0 if name == "api_server" else 0.0
         subprocess.Popen(
-            [sys.executable, _RESTART_HELPER, str(delay_before_kill), str(pids.get(name) or 0), *relaunch_args],
+            [sys.executable, _RESTART_HELPER, str(delay_before_kill), name, str(pids.get(name) or 0), *relaunch_args],
             cwd=str(PROJECT_ROOT),
             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
             close_fds=True,
