@@ -4176,9 +4176,71 @@
             );
         };
 
-        const TabLogs = ({ logs }) => {
+        const TabLogs = ({ logs, showToast }) => {
+            const [confirmRestart, setConfirmRestart] = useState(false);
+            const [isRestarting, setIsRestarting] = useState(false);
+
+            // trading_engine only builds its strategy roster from the
+            // `bots` table once, at process startup (see
+            // load_bots_from_db's docstring) -- a bot created or started
+            // afterward sits there doing nothing, looking "Running" on the
+            // dashboard, until all 3 backend processes are restarted. This
+            // button is that restart, without needing 3 terminal windows.
+            const handleRestartAll = async () => {
+                setIsRestarting(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/system/restart-all', {
+                        method: 'POST',
+                        headers: authHeaders(),
+                    });
+                    if (res.ok) {
+                        showToast('Restarting all 3 processes in new console windows — give it ~10-15s.');
+                    } else {
+                        showToast(res.status === 401 || res.status === 403
+                            ? 'Failed: set the Internal API Key first (top-right key icon).'
+                            : 'Failed to trigger restart.');
+                    }
+                } catch (err) {
+                    // Expected on success too -- api_server kills itself a
+                    // couple seconds into its own restart, so this request
+                    // may never get a response at all even though the
+                    // restart is proceeding correctly.
+                    showToast('Connection dropped — expected if api_server was mid-restart. Give it ~10-15s.');
+                } finally {
+                    setIsRestarting(false);
+                    setConfirmRestart(false);
+                }
+            };
+
             return (
-                <div className="panel rounded-xl overflow-hidden mb-5 flex flex-col h-full min-h-[600px]">
+                <div className="space-y-5 h-full flex flex-col">
+                    <div className="panel rounded-xl p-4 flex items-center justify-between gap-4 shrink-0">
+                        <div className="min-w-0">
+                            <h2 className="text-sm font-bold text-slate-900 dark:text-white">Restart All Engines</h2>
+                            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                                Restarts trading_engine, monitor_loop, and this API in new console windows — needed after creating or starting a bot, since the trading engine only loads bots from the database at startup.
+                            </p>
+                        </div>
+                        {confirmRestart ? (
+                            <div className="flex items-center gap-2 shrink-0">
+                                <button onClick={() => setConfirmRestart(false)} disabled={isRestarting}
+                                    className="px-3 h-9 rounded-lg text-xs font-bold bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors disabled:opacity-50">
+                                    Cancel
+                                </button>
+                                <button onClick={handleRestartAll} disabled={isRestarting}
+                                    className="px-3 h-9 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-50">
+                                    {isRestarting ? 'Restarting...' : 'Yes, restart all 3'}
+                                </button>
+                            </div>
+                        ) : (
+                            <button onClick={() => setConfirmRestart(true)}
+                                className="px-4 h-9 rounded-lg text-xs font-bold bg-amber-100 dark:bg-amber-500/10 hover:bg-amber-200 dark:hover:bg-amber-500/20 border border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-400 transition-colors shrink-0 whitespace-nowrap">
+                                Restart All Engines
+                            </button>
+                        )}
+                    </div>
+
+                <div className="panel rounded-xl overflow-hidden flex-1 flex flex-col min-h-[500px]">
                     <div className="px-5 py-4 border-b border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/50">
                         <h2 className="text-sm font-bold text-slate-900 dark:text-white">Live System Events</h2>
                     </div>
@@ -4204,6 +4266,7 @@
                             </div>
                         ))}
                     </div>
+                </div>
                 </div>
             );
         };
@@ -4981,7 +5044,7 @@
                     case 'Strategies':return <TabStrategies />;
                     case 'Risk':      return <TabRisk showToast={showToast} />;
                     case 'Live Signals': return <TabLiveSignals />;
-                    case 'Logs':      return <TabLogs logs={logs} />;
+                    case 'Logs':      return <TabLogs logs={logs} showToast={showToast} />;
                     case 'Notes':     return <TabNotes showToast={showToast} />;
                     case 'Goal Board': return <TabGoalBoard showToast={showToast} />;
                     default:          return <TabDashboard />;

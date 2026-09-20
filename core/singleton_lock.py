@@ -1,4 +1,5 @@
 import asyncio
+import os
 import uuid
 
 from sqlalchemy import text
@@ -40,17 +41,19 @@ async def claim_singleton(process_name: str) -> str:
     instance_id = str(uuid.uuid4())
     async with AsyncSessionLocal() as session:
         result = await session.execute(text("""
-            INSERT INTO process_heartbeats (process_name, instance_id, started_at, updated_at)
-            VALUES (:process_name, :instance_id, NOW(), NOW())
+            INSERT INTO process_heartbeats (process_name, instance_id, started_at, updated_at, pid)
+            VALUES (:process_name, :instance_id, NOW(), NOW(), :pid)
             ON CONFLICT (process_name) DO UPDATE SET
                 instance_id = EXCLUDED.instance_id,
                 started_at = EXCLUDED.started_at,
-                updated_at = EXCLUDED.updated_at
+                updated_at = EXCLUDED.updated_at,
+                pid = EXCLUDED.pid
             WHERE process_heartbeats.updated_at < NOW() - INTERVAL ':stale_seconds seconds'
             RETURNING instance_id
         """.replace(":stale_seconds", str(STALE_AFTER_SECONDS))), {
             "process_name": process_name,
             "instance_id": instance_id,
+            "pid": os.getpid(),
         })
         await session.commit()
         claimed = result.fetchone()
@@ -69,6 +72,33 @@ async def claim_singleton(process_name: str) -> str:
 
     logger.info(f"Claimed singleton lock for '{process_name}' as instance {instance_id}.")
     return instance_id
+
+
+async def register_pid(process_name: str) -> None:
+    """
+    Records this process's PID under process_name without the exclusivity
+    check claim_singleton() enforces — for api_server.py, which the OS
+    itself already keeps to one instance (a second one can't bind the same
+    port), so there's nothing here to protect against. Exists purely so
+    /api/system/restart-all can find api_server's own PID the same way it
+    finds trading_engine's and monitor_loop's.
+    """
+    async with AsyncSessionLocal() as session:
+        await session.execute(text("""
+            INSERT INTO process_heartbeats (process_name, instance_id, started_at, updated_at, pid)
+            VALUES (:process_name, :instance_id, NOW(), NOW(), :pid)
+            ON CONFLICT (process_name) DO UPDATE SET
+                instance_id = EXCLUDED.instance_id,
+                started_at = EXCLUDED.started_at,
+                updated_at = EXCLUDED.updated_at,
+                pid = EXCLUDED.pid
+        """), {
+            "process_name": process_name,
+            "instance_id": str(uuid.uuid4()),
+            "pid": os.getpid(),
+        })
+        await session.commit()
+    logger.info(f"Registered PID {os.getpid()} for '{process_name}'.")
 
 
 async def heartbeat_loop(process_name: str, instance_id: str, is_running) -> None:

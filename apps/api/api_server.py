@@ -1,3 +1,6 @@
+import subprocess
+import sys
+from pathlib import Path
 from typing import Optional
 
 import uvicorn
@@ -14,6 +17,7 @@ from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
 from core.config.settings import Settings, settings
 from core.logging import setup_logger
+from core.singleton_lock import register_pid
 from risk.kill_switch import EmergencyKillSwitch
 from execution.brokers.binance_rest import BinanceRestClient
 from market_data.adapters.binance_symbol_validator import is_well_formed_symbol, symbol_exists_on_binance, get_live_price
@@ -40,6 +44,10 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Requested-With", "X-API-Key"],
 )
+
+# apps/api/api_server.py -> apps/api -> apps -> project root.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+_RESTART_HELPER = str(PROJECT_ROOT / "scripts" / "restart_helper.py")
 
 # --- GLOBAL CLIENTS ---
 # Best-effort, redundant fast-path for emergency-stop cancels only (see
@@ -413,6 +421,7 @@ async def startup_event():
     # so we open the session manually just for this initialisation step.
     cfg: Settings = get_current_settings()
     logger.info(f"Starting API Server on {cfg.API_HOST}:{cfg.API_PORT} | Mode: {cfg.TRADING_MODE}")
+    await register_pid("api_server")
     if not cfg.INTERNAL_API_KEY:
         logger.warning(
             "INTERNAL_API_KEY is not set — every mutating dashboard endpoint "
@@ -1625,6 +1634,56 @@ async def reset_emergency_stop(
     return {
         "status":  "kill_switch_reset",
         "message": "Trading engine will resume normal operation within 5 seconds.",
+    }
+
+# Module invocation (python -m apps.worker.<name>) matches how api_server
+# itself is already launched (python -m uvicorn apps.api.api_server:app)
+# -- works without __init__.py files via PEP 420 implicit namespace
+# packages, same as that existing launch command already relies on.
+_RESTARTABLE_PROCESSES = {
+    "trading_engine": [sys.executable, "-m", "apps.worker.trading_engine"],
+    "monitor_loop":   [sys.executable, "-m", "apps.worker.monitor_loop"],
+    "api_server":     [sys.executable, "-m", "uvicorn", "apps.api.api_server:app", "--host", "0.0.0.0", "--port", "8000"],
+}
+
+@app.post("/api/system/restart-all")
+async def restart_all_processes(
+    session: AsyncSession = Depends(get_db_session),
+    _local:  None        = Depends(verify_local_access),
+    _key:    None        = Depends(verify_api_key),
+):
+    """
+    Kills and relaunches all 3 backend processes (trading_engine,
+    monitor_loop, api_server) -- the click-button replacement for
+    manually stopping and restarting all 3 in separate terminals, which
+    is otherwise the only way a bot created/started after the engine's
+    last boot ever gets loaded (trading_engine only reads the `bots`
+    table at startup — see load_bots_from_db's docstring).
+
+    Each relaunch is delegated to scripts/restart_helper.py, spawned
+    detached so it outlives this request (and, for api_server, outlives
+    THIS process once its own helper kills it) -- an in-process
+    "kill myself" can't relaunch itself afterward. api_server's own kill
+    is delayed a couple seconds so this response has time to actually
+    reach the browser first; the response promises a restart, not proof
+    every process is back up yet.
+    """
+    logger.critical("Restart-all requested via API — restarting trading_engine, monitor_loop, and api_server.")
+    rows = (await session.execute(text("SELECT process_name, pid FROM process_heartbeats"))).mappings().fetchall()
+    pids = {r["process_name"]: r["pid"] for r in rows}
+
+    for name, relaunch_args in _RESTARTABLE_PROCESSES.items():
+        delay_before_kill = 2.0 if name == "api_server" else 0.0
+        subprocess.Popen(
+            [sys.executable, _RESTART_HELPER, str(delay_before_kill), str(pids.get(name) or 0), *relaunch_args],
+            cwd=str(PROJECT_ROOT),
+            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+            close_fds=True,
+        )
+
+    return {
+        "status":  "restarting",
+        "message": "All 3 processes are restarting in new console windows. The API will be briefly unreachable during its own restart — give it a few seconds before retrying.",
     }
 
 
