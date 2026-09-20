@@ -4449,36 +4449,52 @@
             return `hsla(${h.toFixed(1)}, 84%, ${l.toFixed(1)}%, ${alpha})`;
         };
 
-        // Isolated-margin liquidation distance: how far price has to move
-        // against an entry before the position's committed margin is fully
-        // wiped out. Deliberately the SIMPLE version (distance_pct =
-        // 100/leverage, liquidation = entry * (1 -+ 1/leverage)) -- it
-        // ignores the maintenance margin rate and fees a real exchange
-        // adds on top, which trigger liquidation slightly EARLIER than
-        // this number. Good enough for sizing intuition on the Goal
-        // Board's vision-board numbers; not a substitute for the real
+        // Liquidation distance differs fundamentally by margin mode:
+        //   ISOLATED -- only the margin allocated to this one position
+        //     backs it. distance_pct = 100/leverage, independent of the
+        //     rest of the account.
+        //   CROSS -- the position's buffer is the account's WHOLE cross
+        //     margin balance (Total Margin here), not just the slice
+        //     nominally allocated to it, so low utilization buys a much
+        //     bigger buffer: distance_pct = 100/(marginUsedPct*leverage)
+        //     = 100/leverage scaled up by however little of the account
+        //     this one trade is actually using.
+        // Both are the SIMPLE version (ignores maintenance margin rate and
+        // fees, which trigger the real liquidation slightly EARLIER) --
+        // good enough for sizing intuition, not a substitute for the real
         // liquidation price Binance reports on an actual open position.
+        // Cross also assumes this is the ONLY open cross position -- with
+        // others open, they share the same balance and the real distance
+        // is smaller than this shows.
         const LiquidationRiskCalculator = ({ totalMargin, marginUsedPct }) => {
             const [entryPrice, setEntryPrice] = useState('0.2000');
             const [leverage, setLeverage] = useState('10');
             const [side, setSide] = useState('LONG');
+            const [mode, setMode] = useState('CROSS');
 
             const marginUsed = totalMargin * marginUsedPct;
             const entry = parseFloat(entryPrice) || 0;
             const lev = parseFloat(leverage) || 0;
-            const valid = entry > 0 && lev > 0;
+            const valid = entry > 0 && lev > 0 && marginUsedPct > 0;
 
-            const distancePct = valid ? 100 / lev : 0;
+            const distancePct = valid
+                ? (mode === 'CROSS' ? 100 / (marginUsedPct * lev) : 100 / lev)
+                : 0;
+            // A long can't be liquidated by price alone once the buffer
+            // exceeds the position's full notional (distance >= 100%) --
+            // price has a floor of 0, it can't drop further than that.
+            const longUnliquidatable = mode === 'CROSS' && distancePct >= 100;
             const liquidationPrice = valid
-                ? (side === 'LONG' ? entry * (1 - 1 / lev) : entry * (1 + 1 / lev))
+                ? (side === 'LONG' ? Math.max(0, entry * (1 - distancePct / 100)) : entry * (1 + distancePct / 100))
                 : 0;
 
             // Bar reads as "room before liquidation" -- fuller/greener is
-            // safer. Scale caps out at 50% distance (5x or looser leverage)
-            // so the common 2x-20x range spreads visibly instead of
-            // bunching near empty; floored so a real-but-tiny gap still
-            // shows a sliver rather than nothing.
-            const barPct = valid ? Math.max(1.5, Math.min(100, (distancePct / 50) * 100)) : 0;
+            // safer. Cross routinely clears 100% at low utilization, so it
+            // gets a wider reference scale than isolated's tighter 2x-20x
+            // (5%-50%) range; floored so a real-but-tiny gap still shows a
+            // sliver rather than nothing.
+            const barScaleMax = mode === 'CROSS' ? 200 : 50;
+            const barPct = valid ? Math.max(1.5, Math.min(100, (distancePct / barScaleMax) * 100)) : 0;
             const barColor = distancePct < 5 ? '#ef4444' : distancePct < 15 ? '#f59e0b' : '#10b981';
 
             return (
@@ -4488,7 +4504,7 @@
                         <span className="text-[11px] text-slate-500 dark:text-zinc-500 number">${marginUsed.toLocaleString('en-US')} of ${totalMargin.toLocaleString('en-US')} margin ({Math.round(marginUsedPct * 100)}%)</span>
                     </div>
 
-                    <div className="grid grid-cols-3 gap-3 mb-4">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
                         <div>
                             <label className="block text-[10px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider mb-1">Entry Price</label>
                             <input type="number" step="any" value={entryPrice} onChange={e => setEntryPrice(e.target.value)}
@@ -4498,6 +4514,19 @@
                             <label className="block text-[10px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider mb-1">Leverage</label>
                             <input type="number" step="1" min="1" value={leverage} onChange={e => setLeverage(e.target.value)}
                                 className="w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-800 rounded-lg px-2.5 py-2 text-sm text-slate-900 dark:text-white outline-none focus:border-brand-purple transition-colors number" />
+                        </div>
+                        <div>
+                            <label className="block text-[10px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider mb-1">Margin Mode</label>
+                            <div className="flex rounded-lg border border-slate-200 dark:border-zinc-800 overflow-hidden h-[38px]">
+                                <button onClick={() => setMode('CROSS')}
+                                    className={`flex-1 text-xs font-bold transition-colors ${mode === 'CROSS' ? 'bg-brand-purple text-white' : 'bg-slate-50 dark:bg-zinc-900/50 text-slate-500 dark:text-zinc-500'}`}>
+                                    Cross
+                                </button>
+                                <button onClick={() => setMode('ISOLATED')}
+                                    className={`flex-1 text-xs font-bold transition-colors ${mode === 'ISOLATED' ? 'bg-brand-purple text-white' : 'bg-slate-50 dark:bg-zinc-900/50 text-slate-500 dark:text-zinc-500'}`}>
+                                    Isolated
+                                </button>
+                            </div>
                         </div>
                         <div>
                             <label className="block text-[10px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider mb-1">Side</label>
@@ -4516,7 +4545,9 @@
 
                     <div className="flex items-center justify-between text-sm mb-1.5">
                         <span className="text-slate-500 dark:text-zinc-500">Liquidation Price</span>
-                        <span className="font-black number text-red-600 dark:text-red-400">{valid ? liquidationPrice.toFixed(4) : '—'}</span>
+                        <span className="font-black number text-red-600 dark:text-red-400">
+                            {!valid ? '—' : longUnliquidatable ? 'n/a' : liquidationPrice.toFixed(4)}
+                        </span>
                     </div>
                     <div className="flex items-center justify-between text-sm mb-3">
                         <span className="text-slate-500 dark:text-zinc-500">Distance to Liquidation</span>
@@ -4527,10 +4558,13 @@
                         <div className="h-full rounded-full transition-all duration-300" style={{ width: `${barPct}%`, backgroundColor: barColor }}></div>
                     </div>
                     <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1.5">
-                        {valid
-                            ? `${side === 'LONG' ? 'Long' : 'Short'} at ${lev}x needs roughly a ${distancePct.toFixed(2)}% ${side === 'LONG' ? 'drop' : 'rise'} to liquidate this position's margin.`
-                            : 'Enter a valid price and leverage.'}
+                        {!valid
+                            ? 'Enter a valid price, leverage, and margin used %.'
+                            : longUnliquidatable
+                                ? `At ${Math.round(marginUsedPct * 100)}% margin utilization and ${lev}x, this long's cross buffer exceeds its own notional -- price can't drop far enough to liquidate it on its own.`
+                                : `${side === 'LONG' ? 'Long' : 'Short'} at ${lev}x ${mode === 'CROSS' ? `using ${Math.round(marginUsedPct * 100)}% of total margin (cross)` : '(isolated)'} needs roughly a ${distancePct.toFixed(2)}% ${side === 'LONG' ? 'drop' : 'rise'} to liquidate.`}
                         {' '}Approximate — ignores maintenance margin rate and fees, so the real trigger comes slightly sooner.
+                        {mode === 'CROSS' && ' Assumes no other cross positions are sharing the same balance.'}
                     </p>
                 </div>
             );
