@@ -964,7 +964,7 @@ class TradingEngine:
                         ))
                         limits = {r[0]: r[1] for r in limits_row.fetchall()}
                         repo = TradingRepository(session)
-                        current_equity = await repo.get_current_equity(settings.INITIAL_PAPER_BALANCE)
+                        current_equity = await repo.get_risk_equity(self.broker, settings.INITIAL_PAPER_BALANCE)
                         equity_baseline = await repo.get_or_create_daily_baseline(current_equity)
                     dynamic_sizing_snapshot = (
                         int(limits.get("max_concurrent_positions", settings.MAX_CONCURRENT_POSITIONS)),

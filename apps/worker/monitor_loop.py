@@ -7,6 +7,7 @@ from core.config.settings import settings
 from core.singleton_lock import claim_singleton, heartbeat_loop
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
+from execution.brokers.binance_rest import BinanceRestClient
 
 logger = setup_logger("MonitorLoop")
 
@@ -18,29 +19,41 @@ class SystemMonitor:
     balances) and a staleness check on orders that should have already
     been resolved by the trading engine's own reconciliation loop.
 
-    Deliberately does NOT hold its own broker connection. The DB
+    Deliberately does NOT hold a full broker (no OrderManager, no
+    user-data-stream, no singleton-locked trading identity) -- the DB
     (order_executions + positions) is the authoritative ledger for both
     paper and live trading, so this process can watch — and, if needed,
     trip the shared kill switch flag — even if the trading engine process
-    itself is hung or has crashed. Equity is derived from realized PnL
-    (positions.realized_pnl), total commission paid, and unrealized PnL
-    marked against the latest saved candle close per symbol — all data
-    this process can read independently, without talking to a broker.
+    itself is hung or has crashed. In live mode it does hold a bare,
+    read-only BinanceRestClient (REST calls only, no listenKey/websocket,
+    no order placement capability) purely to ask Binance the account's
+    real equity for the drawdown check -- see _get_equity's docstring for
+    why the local ledger alone is not trustworthy for that.
     """
 
     def __init__(self):
         self.is_running = False
+        # Read-only; None in paper mode, where there's no real exchange
+        # balance to ask and get_risk_equity falls back to the local
+        # ledger. Lazily opens its own httpx client on first use (see
+        # BinanceRestClient._client_or_raise) -- no explicit start()/stop()
+        # lifecycle needed here.
+        self._rest_client = BinanceRestClient() if settings.TRADING_MODE == "live" else None
 
     async def _get_equity(self, session) -> float:
-        # use_live_prices=True: mark against the latest WS tick
-        # (trading_engine.py writes to live_prices on every tick, throttled)
-        # rather than the last 1-minute candle close -- crypto can move
-        # meaningfully within a single candle, and this number specifically
-        # feeds the drawdown kill switch, so it should be as fresh as
-        # possible. Falls back to the candle close per-symbol if a symbol
-        # has no live_prices row yet or it's gone stale (see get_live_price).
+        # get_risk_equity prefers the broker's real equity (live mode)
+        # over the locally-simulated ledger -- see its docstring in
+        # database/repository.py for why the local ledger alone (starting
+        # balance + realized PnL - commission + unrealized PnL) is not a
+        # safe number for the drawdown kill switch to trust: it never
+        # sees funding fees, manual transfers, or Binance's own cross-
+        # asset mark price, and has been confirmed live to drift from the
+        # real account by hundreds of dollars. use_live_prices=True (for
+        # the local-ledger fallback path only) marks unrealized PnL
+        # against the latest WS tick rather than the last 1-minute candle
+        # close -- crypto can move meaningfully within a single candle.
         repo = TradingRepository(session)
-        return await repo.get_current_equity(settings.INITIAL_PAPER_BALANCE, use_live_prices=True)
+        return await repo.get_risk_equity(self._rest_client, settings.INITIAL_PAPER_BALANCE, use_live_prices=True)
 
     @staticmethod
     async def _set_kill_switch_flag(session, active: bool):

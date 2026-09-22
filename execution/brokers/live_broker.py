@@ -93,3 +93,9 @@ class LiveBrokerClient(BrokerClient):
             "available": float(usdt.get("availableBalance", equity)),
             "raw": balances,
         }
+
+    async def get_real_equity_usd(self) -> float:
+        """See BrokerClient.get_real_equity_usd's docstring for why this
+        (not get_account_balance, which is USDT-only) is the number
+        risk-critical callers need."""
+        return await self.rest.get_total_margin_balance_usd()

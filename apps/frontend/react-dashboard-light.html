@@ -478,7 +478,7 @@
         };
 
         // --- HEADER W/ THEME TOGGLE ---
-        const Header = ({ onKillModalOpen, onOpenMobileMenu, theme, toggleTheme, logs, unreadAlerts, onClearUnread, onViewAllLogs, killSwitchActive }) => {
+        const Header = ({ onKillModalOpen, onOpenMobileMenu, theme, toggleTheme, logs, unreadAlerts, onClearUnread, onViewAllLogs, killSwitchActive, tradingMode }) => {
             const [time, setTime] = useState("");
             useEffect(() => {
                 const timer = setInterval(() => setTime(new Date().toLocaleTimeString('en-GB', { hour12: false, timeZone: 'UTC' })), 1000);
@@ -492,7 +492,7 @@
                             <button onClick={onOpenMobileMenu} className="md:hidden flex items-center justify-center w-9 h-9 shrink-0 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-400 border border-slate-200 dark:border-zinc-700 transition-colors">
                                 <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h16M4 12h16M4 18h16" /></svg>
                             </button>
-                            <span className="hidden sm:inline-block status-badge bg-blue-100 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-500/25">PAPER TRADING</span>
+                            <span className={`hidden sm:inline-block status-badge border ${tradingMode === 'live' ? 'bg-red-100 dark:bg-red-500/10 text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/25' : 'bg-blue-100 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-200 dark:border-blue-500/25'}`}>{tradingMode === 'live' ? 'LIVE TRADING' : 'PAPER TRADING'}</span>
                             <span className="status-badge bg-emerald-100 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/25 sm:ml-2 flex items-center gap-1.5 shrink-0"><span className="w-1.5 h-1.5 rounded-full bg-emerald-500 live-dot"></span> <span className="hidden sm:inline">API CONNECTED</span></span>
                             <div className="hidden lg:flex items-center gap-2 text-xs text-slate-500 dark:text-zinc-500 border-l border-slate-200 dark:border-zinc-800 pl-4">
                                 <span>Exchange</span>
@@ -5288,12 +5288,20 @@
             // /api/health (which already reports kill_switch_active) so the
             // button can reflect real state and offer the opposite action.
             const [killSwitchActive, setKillSwitchActive] = useState(false);
+            // Real trading mode, straight from the backend's own settings
+            // (/api/health already reports it) -- previously the header
+            // badge hardcoded "PAPER TRADING" regardless of the actual
+            // TRADING_MODE, which meant an operator watching the dashboard
+            // while the engine ran live had no visual indicator that real
+            // orders were being placed.
+            const [tradingMode, setTradingMode] = useState('paper');
             const refreshKillSwitchState = async () => {
                 try {
                     const res = await fetch('http://localhost:8000/api/health');
                     if (res.ok) {
                         const data = await res.json();
                         setKillSwitchActive(!!data.kill_switch_active);
+                        if (data.trading_mode) setTradingMode(data.trading_mode);
                     }
                 } catch (err) {
                     console.error('Health check error:', err);
@@ -5452,6 +5460,7 @@
                             logs={logs} unreadAlerts={unreadAlerts} onClearUnread={clearUnreadAlerts}
                             onViewAllLogs={() => setActiveTab('Logs')}
                             killSwitchActive={killSwitchActive}
+                            tradingMode={tradingMode}
                         />
                         <MarketTicker
                             prices={prices}

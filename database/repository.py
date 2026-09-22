@@ -394,6 +394,51 @@ class TradingRepository:
 
         return initial_balance + realized - commission + unrealized
 
+    async def get_risk_equity(self, broker, initial_balance: float, use_live_prices: bool = False) -> float:
+        """
+        The ONLY equity number a capital-protection check may use: the
+        daily-drawdown kill switch (monitor_loop.py), RiskEngine's daily
+        baseline (OrderManager._get_daily_equity_baseline), and dynamic
+        position sizing (TradingEngine._sync_strategy_configs) all call
+        this instead of get_current_equity directly.
+
+        Prefers broker.get_real_equity_usd() -- the account's real,
+        exchange-confirmed balance -- falling back to the locally-
+        simulated ledger (get_current_equity) if broker is None, the
+        call fails, or the broker has no real balance to report (paper
+        mode, where get_real_equity_usd() returns None by design).
+        monitor_loop.py passes None for `broker` in paper mode since it
+        deliberately holds no live broker connection of its own -- see
+        its docstring.
+
+        This distinction matters because get_current_equity alone is NOT
+        safe for these callers once TRADING_MODE=live: it's seeded from a
+        fixed constant (initial_balance) plus this app's own tracked
+        realized PnL and commission, and structurally never sees funding
+        fees, manual transfers, or Binance's own cross-asset mark price.
+        Confirmed live: it read $10,028 while Binance's real Margin
+        Balance was $10,796 -- a gap apps/api/api_server.py's
+        /api/portfolio/summary already worked around for the DASHBOARD
+        DISPLAY number only. Evaluating a 5% daily-drawdown breach, or
+        sizing a position as a percentage of "tradeable capacity",
+        against a number that can be off by that much is a real
+        capital-protection gap, not just a cosmetic one -- this closes it
+        for every caller that actually gates trading, not just what the
+        dashboard shows.
+        """
+        real_equity = None
+        if broker is not None:
+            try:
+                real_equity = await broker.get_real_equity_usd()
+            except Exception as e:
+                logger.warning(
+                    f"broker.get_real_equity_usd() failed for a risk-critical equity check -- "
+                    f"falling back to the local ledger (may be stale/wrong): {e}"
+                )
+        if real_equity is not None:
+            return real_equity
+        return await self.get_current_equity(initial_balance, use_live_prices=use_live_prices)
+
     async def get_or_create_daily_baseline(self, current_equity: float) -> float:
         """
         Today's frozen starting equity -- the reference point for both the

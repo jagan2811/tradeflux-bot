@@ -94,6 +94,25 @@ class BrokerClient(ABC):
         """Returns account equity/available balance."""
         raise NotImplementedError
 
+    async def get_real_equity_usd(self) -> Optional[float]:
+        """
+        The account's real, broker-confirmed total equity in USD, for
+        callers that must never trust a locally-simulated number -- the
+        daily-drawdown kill switch, RiskEngine's notional caps, and
+        dynamic position sizing (see database/repository.py's
+        get_risk_equity, which is what actually calls this). Returns None
+        here: paper trading has no real exchange balance to report, so
+        every caller of get_risk_equity falls back to the locally-tracked
+        ledger in that case. LiveBrokerClient overrides this to return
+        BinanceRestClient.get_total_margin_balance_usd() -- confirmed
+        live to diverge from the local ledger by hundreds of dollars
+        (funding fees, manual transfers, and Binance's own cross-asset
+        mark price are never reflected in the local ledger), which is
+        exactly the number the drawdown check and risk sizing must not
+        get wrong.
+        """
+        return None
+
     async def get_min_notional(self, symbol: str) -> float:
         """
         The minimum tradable order notional for this symbol. Not abstract:

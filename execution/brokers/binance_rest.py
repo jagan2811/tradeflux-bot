@@ -586,6 +586,17 @@ class BinanceRestClient:
             total_usd += value * price
         return total_usd
 
+    async def get_real_equity_usd(self) -> float:
+        """
+        Alias for get_total_margin_balance_usd, named to match
+        BrokerClient.get_real_equity_usd's interface -- lets
+        database/repository.py's get_risk_equity accept either a full
+        LiveBrokerClient/PaperBrokerClient or a bare BinanceRestClient
+        (as apps/worker/monitor_loop.py holds, deliberately not a full
+        broker -- see its docstring) without a special case.
+        """
+        return await self.get_total_margin_balance_usd()
+
     # ------------------------------------------------------------------
     # User-data-stream (listenKey) lifecycle — consumed by
     # market_data/adapters/binance_user_stream.py

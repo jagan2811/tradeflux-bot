@@ -110,7 +110,7 @@ class OrderManager:
 
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
-            current_equity = await repo.get_current_equity(settings.INITIAL_PAPER_BALANCE, use_live_prices=True)
+            current_equity = await repo.get_risk_equity(self.broker, settings.INITIAL_PAPER_BALANCE, use_live_prices=True)
             baseline = await repo.get_or_create_daily_baseline(current_equity)
 
         self._daily_baseline_cache = (today, baseline)
