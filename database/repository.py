@@ -17,7 +17,7 @@ from database.models.daily_equity import DailyEquitySnapshot
 from core.models.events import CandleEvent
 from core.models.enums import OrderStatus, OrderType, PositionStatus
 from core.logging import setup_logger
-from core.time_utils import utcnow
+from core.time_utils import utcnow, utcfromtimestamp
 
 _DEFAULT_BOT_CONFIG = {
     "investment_amount": 10000.0,
@@ -322,6 +322,59 @@ class TradingRepository:
         result = await self.session.execute(text("SELECT COALESCE(SUM(commission_paid), 0) FROM order_executions"))
         return float(result.scalar() or 0.0)
 
+    # ------------------------------------------------------------------
+    # Funding fees (real Binance income events -- see
+    # database/models/funding_fee.py and TradingEngine._poll_funding_fees)
+    # ------------------------------------------------------------------
+    async def get_total_funding_fees(self) -> float:
+        """
+        Net funding fees paid/received, signed exactly as Binance's own
+        income records report them (negative = paid, positive =
+        received) -- see get_current_equity, which adds this directly
+        with no sign flip needed.
+        """
+        result = await self.session.execute(text("SELECT COALESCE(SUM(income), 0) FROM funding_fee_events"))
+        return float(result.scalar() or 0.0)
+
+    async def get_latest_funding_event_time(self):
+        """
+        The most recent funding event already recorded, or None if the
+        table is empty -- _poll_funding_fees's watermark for where to
+        resume polling GET /fapi/v1/income from, so a restart doesn't
+        re-fetch the account's entire funding history every time.
+        """
+        result = await self.session.execute(text("SELECT MAX(income_time) FROM funding_fee_events"))
+        return result.scalar()
+
+    async def record_funding_fee_events(self, events: list) -> int:
+        """
+        Idempotently persists funding-fee events from Binance's income
+        history (BrokerClient.get_funding_fee_history's raw dicts, each
+        carrying "tranId"/"symbol"/"income"/"time"). Keyed by Binance's
+        own transaction id via ON CONFLICT DO NOTHING, so polling an
+        overlapping time window (the watermark is inclusive by design,
+        to never risk skipping an event) never double-counts an already-
+        recorded one. Returns how many rows were newly inserted.
+        """
+        if not events:
+            return 0
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from database.models.funding_fee import FundingFeeEvent
+
+        rows = [
+            {
+                "id": int(e["tranId"]),
+                "symbol": e.get("symbol") or "",
+                "income": float(e["income"]),
+                "income_time": utcfromtimestamp(int(e["time"]) / 1000.0),
+            }
+            for e in events
+        ]
+        stmt = pg_insert(FundingFeeEvent).values(rows).on_conflict_do_nothing(index_elements=["id"])
+        result = await self.session.execute(stmt)
+        await self.session.commit()
+        return result.rowcount or 0
+
     async def get_latest_price(self, symbol: str) -> Optional[float]:
         result = await self.session.execute(
             select(Candlestick.close)
@@ -363,19 +416,30 @@ class TradingRepository:
     async def get_current_equity(self, initial_balance: float, use_live_prices: bool = False) -> float:
         """
         Single source of truth for "what is the account worth right now":
-        starting balance + realized PnL - commission paid + unrealized PnL
-        on open positions. Used by both the drawdown kill switch
-        (apps/worker/monitor_loop.py) and the dashboard's portfolio
-        summary -- they can report slightly different numbers now, by
-        design: use_live_prices=True marks against the latest WS tick
-        (falling back to the last candle close if there isn't a fresh
-        one), which the drawdown check needs since crypto can move
-        meaningfully within a single 1-minute candle; the dashboard summary
-        stays on plain candle closes, which is fresh enough for display and
-        keeps that number's trend continuous rather than jumpy tick-to-tick.
+        starting balance + realized PnL - commission paid + net funding
+        fees + unrealized PnL on open positions. Used by both the
+        drawdown kill switch (apps/worker/monitor_loop.py) and the
+        dashboard's portfolio summary -- they can report slightly
+        different numbers now, by design: use_live_prices=True marks
+        against the latest WS tick (falling back to the last candle close
+        if there isn't a fresh one), which the drawdown check needs since
+        crypto can move meaningfully within a single 1-minute candle; the
+        dashboard summary stays on plain candle closes, which is fresh
+        enough for display and keeps that number's trend continuous
+        rather than jumpy tick-to-tick.
+
+        Funding fees (get_total_funding_fees) are always zero in paper
+        mode (nothing ever populates funding_fee_events there -- see
+        BrokerClient.get_funding_fee_history's paper-mode default), and
+        in live mode this is STILL only the fallback path -- get_risk_equity
+        prefers the broker's own real balance for every capital-protection
+        check. Included here anyway so this local ledger is as complete
+        as it can be on its own, for whenever it IS the number in use
+        (paper mode, or a live-mode fallback when the broker call fails).
         """
         realized = await self.get_realized_pnl_summary()
         commission = await self.get_total_commission()
+        funding = await self.get_total_funding_fees()
 
         unrealized = 0.0
         for position in await self.list_open_positions():
@@ -392,7 +456,7 @@ class TradingRepository:
             else:
                 unrealized += (position.avg_entry_price - price) * position.size
 
-        return initial_balance + realized - commission + unrealized
+        return initial_balance + realized - commission + funding + unrealized
 
     async def get_risk_equity(self, broker, initial_balance: float, use_live_prices: bool = False) -> float:
         """

@@ -3,6 +3,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
+from core.config.settings import TAKER_FEE_PCT
 from core.models.enums import OrderStatus, OrderSide, OrderType
 from core.models.events import ExecutionReportEvent
 from core.logging import setup_logger
@@ -12,8 +13,12 @@ from execution.position_tracker import PositionTracker
 logger = setup_logger("PaperBroker")
 
 # Typical Binance Futures taker fee. Applied to every simulated fill so
-# realized PnL and account equity are not fee-blind.
-TAKER_FEE_RATE = 0.0004
+# realized PnL and account equity are not fee-blind. Sourced from
+# core.config.settings so strategies computing an advertised net target
+# return (e.g. GoalHunterStrategy) net out the exact same fee this
+# simulates, rather than two independently-hardcoded numbers drifting
+# apart.
+TAKER_FEE_RATE = TAKER_FEE_PCT / 100.0
 
 
 class PaperBrokerClient(BrokerClient):

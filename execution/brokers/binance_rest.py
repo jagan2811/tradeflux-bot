@@ -548,6 +548,29 @@ class BinanceRestClient:
         params = {"symbol": symbol.upper(), "leverage": int(leverage)}
         return await self._request("POST", "/fapi/v1/leverage", params, retryable=True)
 
+    async def get_income_history(
+        self, income_type: str = "FUNDING_FEE", start_time_ms: Optional[int] = None, limit: int = 1000,
+    ) -> List[dict]:
+        """
+        Real account cash-flow events (funding fees by default) from
+        GET /fapi/v1/income -- see apps/worker/trading_engine.py's
+        _poll_funding_fees, the only caller. Each record's own "tranId"
+        is a stable, unique id Binance never reuses, which is what makes
+        polling an overlapping/unbounded time window safe: the caller
+        stores rows keyed by tranId with ON CONFLICT DO NOTHING, so
+        re-fetching the same event twice (e.g. because the last poll's
+        watermark was set conservatively) never double-counts it.
+
+        start_time_ms omitted means "as far back as Binance will return"
+        -- only used for _poll_funding_fees's very first run, when no
+        watermark exists yet; every run after that passes the last
+        recorded event's own timestamp.
+        """
+        params = {"incomeType": income_type, "limit": limit}
+        if start_time_ms is not None:
+            params["startTime"] = start_time_ms
+        return await self._request("GET", "/fapi/v1/income", params, retryable=True)
+
     # Stablecoins Binance Futures accepts as margin, valued 1:1 with USD —
     # no ticker lookup needed for these.
     _USD_STABLES = {"USDT", "USDC", "BUSD", "FDUSD", "DAI"}

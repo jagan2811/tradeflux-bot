@@ -1,5 +1,6 @@
 import pytest
 
+from core.config.settings import ROUND_TRIP_TAKER_FEE_PCT
 from strategies.goal_hunter_strategy import GoalHunterStrategy
 
 
@@ -68,7 +69,11 @@ async def test_sustained_uptrend_eventually_triggers_buy_sized_to_leveraged_targ
 
     sig = next(sig for sig in signals if sig.side.value == "BUY")
     leverage = s.config["leverage"]
-    target_move_pct = s.target_roi_pct / leverage
+    # +ROUND_TRIP_TAKER_FEE_PCT: the target move must clear round-trip
+    # taker fees on top of the leverage-scaled ROI move, so the trade's
+    # NET return actually hits target_roi_pct -- see the strategy's own
+    # docstring for the derivation.
+    target_move_pct = s.target_roi_pct / leverage + ROUND_TRIP_TAKER_FEE_PCT
     expected_tp = sig.suggested_price * (1 + target_move_pct / 100.0)
     assert sig.take_profit_price == pytest.approx(expected_tp, rel=1e-6)
 
@@ -82,20 +87,24 @@ async def test_sustained_uptrend_eventually_triggers_buy_sized_to_leveraged_targ
 
 
 async def test_higher_leverage_shrinks_the_required_price_move():
-    """Doubling leverage must halve the price move needed to reach the
-    same target_roi_pct -- this is the whole point of reading leverage
-    out of bot_configs every bar instead of hardcoding a price target."""
+    """Doubling leverage must halve the LEVERAGE-SCALED portion of the
+    price move needed to reach the same target_roi_pct -- this is the
+    whole point of reading leverage out of bot_configs every bar instead
+    of hardcoding a price target. The round-trip-fee portion is a flat
+    addition (see the strategy's own docstring for why it must NOT scale
+    with leverage), so it stays identical at both leverages -- only the
+    ROI-driven part of the move actually halves."""
     s_5x = make_strategy()
     s_5x.config["leverage"] = 5.0
     signals_5x = await feed_uptrend(s_5x)
     sig_5x = next(sig for sig in signals_5x if sig.side.value == "BUY")
-    move_5x = sig_5x.take_profit_price / sig_5x.suggested_price - 1
+    move_5x = (sig_5x.take_profit_price / sig_5x.suggested_price - 1) * 100.0 - ROUND_TRIP_TAKER_FEE_PCT
 
     s_10x = make_strategy()
     s_10x.config["leverage"] = 10.0
     signals_10x = await feed_uptrend(s_10x)
     sig_10x = next(sig for sig in signals_10x if sig.side.value == "BUY")
-    move_10x = sig_10x.take_profit_price / sig_10x.suggested_price - 1
+    move_10x = (sig_10x.take_profit_price / sig_10x.suggested_price - 1) * 100.0 - ROUND_TRIP_TAKER_FEE_PCT
 
     assert move_10x == pytest.approx(move_5x / 2, rel=1e-6)
 

@@ -7,7 +7,7 @@ import httpx
 from sqlalchemy import text
 
 from core.config.settings import settings
-from core.time_utils import utcnow, utcfromtimestamp
+from core.time_utils import utcnow, utcfromtimestamp, to_epoch_ms
 from core.logging import setup_logger, enable_dashboard_notifications
 from core.exceptions import DataQualityError
 from core.models.events import CandleEvent, SignalEvent
@@ -690,6 +690,37 @@ class TradingEngine:
             except Exception as e:
                 logger.error(f"Broker-state reconciliation failed: {e}")
 
+    async def _poll_funding_fees(self):
+        """
+        Every 30 minutes, pulls any new funding-fee settlements (charged
+        or paid every 8h on any open perpetual position) from the broker
+        and persists them -- see database/models/funding_fee.py's
+        docstring for why this mattered: get_current_equity's local
+        ledger had no way to see this real, recurring cash flow at all,
+        which was part of why it structurally drifted from the account's
+        real equity over time. A no-op in paper mode (BrokerClient's
+        default get_funding_fee_history returns [] with no network call).
+
+        Resumes from the latest already-recorded event's own timestamp
+        (inclusive) rather than tracking a separate watermark -- a
+        restart re-fetches at most the last poll's window, and
+        record_funding_fee_events' ON CONFLICT DO NOTHING makes
+        re-fetching that overlap harmless rather than a double-count.
+        """
+        while self.is_running:
+            await asyncio.sleep(30 * 60)
+            try:
+                async with AsyncSessionLocal() as session:
+                    repo = TradingRepository(session)
+                    since = await repo.get_latest_funding_event_time()
+                    start_time_ms = to_epoch_ms(since) if since else None
+                    events = await self.broker.get_funding_fee_history(start_time_ms=start_time_ms)
+                    inserted = await repo.record_funding_fee_events(events)
+                if inserted:
+                    logger.info(f"[FUNDING] Recorded {inserted} new funding-fee event(s).")
+            except Exception as e:
+                logger.error(f"Funding-fee poll failed: {e}")
+
     async def _poll_position_reconciliation(self):
         """
         Compares our own position ledger (position_store) against the
@@ -927,6 +958,7 @@ class TradingEngine:
         asyncio.create_task(self._poll_position_timeouts())      # ← force-closes past a bot's max_hold_minutes
         asyncio.create_task(self._periodic_reconciliation())
         asyncio.create_task(self._periodic_broker_reconciliation())  # ← bidirectional broker-vs-DB order sweep
+        asyncio.create_task(self._poll_funding_fees())        # ← persists real funding-fee settlements for equity
         asyncio.create_task(self._periodic_naked_position_guard())  # ← re-arms a missing SL/TP leg (D11)
         asyncio.create_task(self._poll_custom_watchlist())   # ← bridges dashboard-added watchlist coins
 

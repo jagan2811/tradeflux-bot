@@ -113,6 +113,18 @@ class BrokerClient(ABC):
         """
         return None
 
+    async def get_funding_fee_history(self, start_time_ms: Optional[int] = None) -> List[Dict[str, Any]]:
+        """
+        Real funding-fee settlements (charged or paid every 8h on any
+        open perpetual position) since start_time_ms, for
+        apps/worker/trading_engine.py's _poll_funding_fees to persist
+        into funding_fee_events -- see that table's own docstring for why
+        this matters for equity accuracy. Returns [] here: paper trading
+        has no real exchange to charge funding at all. LiveBrokerClient
+        overrides this to return BinanceRestClient.get_income_history(...).
+        """
+        return []
+
     async def get_min_notional(self, symbol: str) -> float:
         """
         The minimum tradable order notional for this symbol. Not abstract:

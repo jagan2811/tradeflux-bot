@@ -1,6 +1,23 @@
 from typing import Literal
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Binance Futures' standard taker fee, charged once per side (entry +
+# exit = round trip). A fixed real-exchange fee, not a user/env
+# preference, so it's a plain constant here rather than a Settings
+# field -- shared by execution/brokers/paper_broker.py (to simulate it)
+# and any strategy whose advertised target return needs to net it out.
+# Without this, this codebase's TP/SL math was otherwise fee-blind
+# almost everywhere: GoalHunterStrategy's "target_roi_pct" is computed
+# as a pure price-move-times-leverage figure with nothing subtracted for
+# the ~0.08% round-trip cost, so a bot advertising (and the Goal Board
+# tracking) a "10% per trade" target was actually promising 10% gross,
+# not net. VWAPScalpStrategy already worked around this manually (a
+# slightly-higher default target_pct, see its own docstring) before this
+# shared constant existed.
+TAKER_FEE_PCT = 0.04  # percent, i.e. 0.04% notional per side
+ROUND_TRIP_TAKER_FEE_PCT = TAKER_FEE_PCT * 2  # 0.08%, entry + exit
+
+
 class Settings(BaseSettings):
     """
     Global application settings loaded from environment variables or a .env file.

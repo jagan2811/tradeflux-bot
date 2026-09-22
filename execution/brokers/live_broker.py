@@ -99,3 +99,6 @@ class LiveBrokerClient(BrokerClient):
         (not get_account_balance, which is USDT-only) is the number
         risk-critical callers need."""
         return await self.rest.get_total_margin_balance_usd()
+
+    async def get_funding_fee_history(self, start_time_ms: Optional[int] = None) -> List[Dict[str, Any]]:
+        return await self.rest.get_income_history(income_type="FUNDING_FEE", start_time_ms=start_time_ms)

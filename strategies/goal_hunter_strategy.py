@@ -4,6 +4,7 @@ from typing import Optional, List
 import pandas as pd
 from sqlalchemy import text
 
+from core.config.settings import ROUND_TRIP_TAKER_FEE_PCT
 from core.models.events import CandleEvent, SignalEvent, MarketTick
 from core.models.enums import OrderType, OrderSide
 from strategies.base_strategy import BaseStrategy
@@ -15,9 +16,10 @@ class GoalHunterStrategy(BaseStrategy):
     """
     Built for the dashboard's Goal Board (a 60-trade / 10%-per-trade
     compounding schedule): sizes its take-profit to the price move that
-    actually returns `target_roi_pct` on MARGIN at this bot's configured
-    leverage, then only takes the trade if the reward that implies still
-    clears `min_risk_reward` against an ATR-based stop.
+    actually returns `target_roi_pct` NET of round-trip taker fees on
+    MARGIN at this bot's configured leverage, then only takes the trade
+    if the reward that implies still clears `min_risk_reward` against an
+    ATR-based stop.
 
     Why leverage has to be in the target math: PnL on margin is
     price_move_pct * leverage, not price_move_pct itself -- a 10% ROI
@@ -25,6 +27,21 @@ class GoalHunterStrategy(BaseStrategy):
     `target_move_pct = target_roi_pct / leverage` is that conversion; it
     is computed fresh every bar because bot_configs.leverage can change
     without this strategy being recreated.
+
+    Why the fee term is added on top: entry + exit each pay
+    core.config.settings.TAKER_FEE_PCT of NOTIONAL, which as a fraction
+    of MARGIN is that fee times leverage (margin = notional / leverage).
+    A price move of exactly target_roi_pct/leverage nets out to
+    target_roi_pct MINUS 2*TAKER_FEE_PCT*leverage on margin once fees are
+    paid -- short of the advertised target by an amount that grows with
+    leverage. Adding ROUND_TRIP_TAKER_FEE_PCT (already in the same
+    percent units as target_move_pct, so it's a flat addition, not
+    leverage-scaled) to the price-move target exactly cancels that
+    leverage-scaled fee drag: the trade now needs to move far enough to
+    pay both taker fees AND still clear target_roi_pct net. Before this,
+    a bot advertising (and the Goal Board tracking) "10% per trade" was
+    actually promising 10% gross, overstating the real return by more at
+    higher leverage.
 
     Entry gate is the same four-way confluence CONFLUENCE_V1 uses (trend
     EMA + MACD histogram + ADX strength + RSI-not-overextended) --
@@ -152,8 +169,10 @@ class GoalHunterStrategy(BaseStrategy):
             return []
 
         # The price move a winning trade actually needs -- see class
-        # docstring for why leverage divides in here.
-        target_move_pct = self.target_roi_pct / leverage
+        # docstring for why leverage divides in here, and why the fee
+        # term is a flat addition rather than also being divided by
+        # leverage.
+        target_move_pct = self.target_roi_pct / leverage + ROUND_TRIP_TAKER_FEE_PCT
         stop_distance_pct = (atr_val / close * 100.0) * self.atr_stop_mult
         if stop_distance_pct <= 0:
             return []
