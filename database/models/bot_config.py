@@ -34,3 +34,16 @@ class BotConfig(Base):
     # indefinitely, same as before this column existed. Checked by
     # TradingEngine._poll_position_timeouts.
     max_hold_minutes = Column(Integer, nullable=True, default=None)
+
+    # Optional trailing stop-loss -- off by default (every position keeps
+    # its bracket at the original fixed stop_loss_pct distance for its
+    # entire life, the pre-existing behavior). Once enabled, once price
+    # has moved trailing_stop_activation_pct in the position's favor, the
+    # stop-loss ratchets tighter behind price by trailing_stop_distance_pct
+    # instead of sitting still -- see
+    # TradingEngine._poll_trailing_stops/_compute_trailing_stop_update for
+    # the actual ratchet math. Ignored entirely when stop_loss_enabled is
+    # False (nothing to ratchet).
+    trailing_stop_enabled = Column(Boolean, default=False)
+    trailing_stop_activation_pct = Column(Float, default=1.0)
+    trailing_stop_distance_pct = Column(Float, default=0.5)

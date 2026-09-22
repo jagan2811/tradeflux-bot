@@ -165,6 +165,60 @@ def _update_mismatch_streaks(
     return {pos_id: streaks.get(pos_id, 0) + 1 for pos_id in mismatched_ids}
 
 
+def _compute_trailing_stop_update(
+    is_long: bool,
+    entry_price: float,
+    current_price: float,
+    current_stop_loss_price: Optional[float],
+    activation_pct: float,
+    distance_pct: float,
+) -> Optional[float]:
+    """
+    Pure trailing-stop ratchet for _poll_trailing_stops: returns the new
+    stop_loss_price to apply this cycle, or None if nothing should
+    change. Kept free of I/O (DB, broker, locks) so the ratchet math is
+    unit-testable without a running engine -- same pattern as
+    _compute_position_mismatches/_compute_dynamic_investment_amount above.
+
+    No separate "armed" flag or high-water-mark column is needed: using
+    the position's OWN current_stop_loss_price as the ratchet baseline
+    (never returning a candidate that isn't strictly more protective than
+    it) means the stop-loss column itself already IS the accumulated
+    state, and it's naturally restart-safe (nothing to reload beyond the
+    position row every other bracket mutation already persists).
+
+    Two invariants enforced:
+      1. Only engages once price has moved at least activation_pct in the
+         position's favor -- a small move right after entry must never
+         tighten the stop before the position has proven the trade is
+         actually working.
+      2. Only ever tightens -- for a long the new trigger must be HIGHER
+         than the current one; for a short, LOWER. A pullback after
+         arming must never loosen the stop back outward; the next
+         cycle simply returns None until price makes a new favorable
+         extreme.
+    """
+    if current_stop_loss_price is None or entry_price <= 0 or current_price <= 0:
+        return None
+
+    if is_long:
+        move_pct = (current_price - entry_price) / entry_price * 100.0
+        if move_pct < activation_pct:
+            return None
+        candidate = current_price * (1 - distance_pct / 100.0)
+        if candidate <= current_stop_loss_price:
+            return None
+        return candidate
+
+    move_pct = (entry_price - current_price) / entry_price * 100.0
+    if move_pct < activation_pct:
+        return None
+    candidate = current_price * (1 + distance_pct / 100.0)
+    if candidate >= current_stop_loss_price:
+        return None
+    return candidate
+
+
 # Every strategy's own process_candle computes trade_capital as this same
 # fixed fraction of investment_amount (see e.g.
 # strategies/goal_hunter_strategy.py) -- _compute_dynamic_investment_amount
@@ -639,6 +693,62 @@ class TradingEngine:
             except Exception as e:
                 logger.error(f"Position timeout poll failed: {e}")
 
+    async def _poll_trailing_stops(self):
+        """
+        Every 15s, ratchets each open position's stop-loss tighter once
+        price has moved favorably enough to arm it -- see
+        _compute_trailing_stop_update for the actual math. Opt-in per bot
+        (bot_configs.trailing_stop_enabled, off by default -- see
+        apps/api/api_server.py's Bot Settings endpoints) and a no-op for
+        any bot with stop_loss_enabled=False (nothing to ratchet) or a
+        position whose SL bracket hasn't been placed/confirmed yet
+        (stop_loss_price still None in PositionStore).
+
+        Reuses OrderManager.update_stop_loss -- the exact same place-
+        then-cancel replace path the dashboard's "Edit Stop Loss" action
+        already uses -- so this gets its safety (a failed replacement
+        never leaves the position unprotected mid-swap) for free instead
+        of needing a new mechanism. Calling it with an unchanged price is
+        already a cheap no-op (see _update_exit_bracket), so recomputing
+        the target fresh every cycle and letting it decide whether
+        anything actually needs to move is safe and simple -- no separate
+        "already requested this price" bookkeeping needed here.
+        """
+        while self.is_running:
+            await asyncio.sleep(15)
+            try:
+                for snap in self.position_store.all_open():
+                    if snap.stop_loss_price is None:
+                        continue
+                    current_price = self.mark_prices.get(snap.symbol)
+                    if current_price is None:
+                        continue
+
+                    async with AsyncSessionLocal() as session:
+                        repo = TradingRepository(session)
+                        config = await repo.get_bot_config(snap.bot_id)
+                    if not config.get("trailing_stop_enabled") or not config.get("stop_loss_enabled", True):
+                        continue
+
+                    new_sl = _compute_trailing_stop_update(
+                        is_long=(snap.side == "LONG"),
+                        entry_price=snap.avg_entry_price,
+                        current_price=current_price,
+                        current_stop_loss_price=snap.stop_loss_price,
+                        activation_pct=float(config.get("trailing_stop_activation_pct") or 1.0),
+                        distance_pct=float(config.get("trailing_stop_distance_pct") or 0.5),
+                    )
+                    if new_sl is None:
+                        continue
+
+                    logger.info(
+                        f"[TRAILING STOP] pos={snap.id} {snap.symbol} tightening SL "
+                        f"{snap.stop_loss_price:.6f} -> {new_sl:.6f} (price={current_price})"
+                    )
+                    await self.order_manager.update_stop_loss(snap.id, new_sl)
+            except Exception as e:
+                logger.error(f"Trailing-stop poll failed: {e}")
+
     # ------------------------------------------------------------------
     # RECONCILIATION  (resolves orders left ambiguous by a timeout/crash)
     # ------------------------------------------------------------------
@@ -956,6 +1066,7 @@ class TradingEngine:
         asyncio.create_task(self._poll_take_profit_update_requests())  # ← bridges the "Edit Take Profit" action
         asyncio.create_task(self._poll_stop_loss_update_requests())  # ← bridges the "Edit Stop Loss" action
         asyncio.create_task(self._poll_position_timeouts())      # ← force-closes past a bot's max_hold_minutes
+        asyncio.create_task(self._poll_trailing_stops())      # ← ratchets SL tighter once a bot's trailing stop is armed
         asyncio.create_task(self._periodic_reconciliation())
         asyncio.create_task(self._periodic_broker_reconciliation())  # ← bidirectional broker-vs-DB order sweep
         asyncio.create_task(self._poll_funding_fees())        # ← persists real funding-fee settlements for equity

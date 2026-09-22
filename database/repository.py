@@ -29,6 +29,9 @@ _DEFAULT_BOT_CONFIG = {
     "auto_compound": True,
     "leverage": 5.0,
     "max_hold_minutes": None,
+    "trailing_stop_enabled": False,
+    "trailing_stop_activation_pct": 1.0,
+    "trailing_stop_distance_pct": 0.5,
 }
 
 logger = setup_logger("DatabaseRepository")

@@ -132,6 +132,16 @@ class BotSettingsPayload(BaseModel):
     # own SL/TP closes it. A value force-closes it at market once it's been
     # open this many minutes, regardless of whether either has triggered.
     max_hold_minutes: Optional[int] = None
+    # Off by default -- every position keeps its bracket at the original
+    # fixed stop_loss_pct distance for its entire life. Once enabled, the
+    # stop-loss ratchets tighter behind price once it's moved
+    # trailing_stop_activation_pct in the position's favor, trailing by
+    # trailing_stop_distance_pct from there -- see
+    # TradingEngine._poll_trailing_stops. Ignored when stop_loss_enabled
+    # is False (that's a Create-Bot-only setting, not editable here).
+    trailing_stop_enabled: bool = False
+    trailing_stop_activation_pct: float = 1.0
+    trailing_stop_distance_pct: float = 0.5
 
 RECENT_SIGNALS = []
 
@@ -898,6 +908,9 @@ async def get_bot_settings(
         "auto_compound":     True,
         "leverage":          5.0,
         "max_hold_minutes":  None,
+        "trailing_stop_enabled": False,
+        "trailing_stop_activation_pct": 1.0,
+        "trailing_stop_distance_pct": 0.5,
     }
 
     try:
@@ -923,8 +936,9 @@ async def update_bot_settings(
     await session.execute(text("""
         INSERT INTO bot_configs
             (bot_id, investment_amount, grid_lower, grid_upper, grids,
-             stop_loss_pct, take_profit_pct, auto_compound, leverage, max_hold_minutes)
-        VALUES (:id, :inv, :gl, :gu, :g, :sl, :tp, :ac, :lev, :mhm)
+             stop_loss_pct, take_profit_pct, auto_compound, leverage, max_hold_minutes,
+             trailing_stop_enabled, trailing_stop_activation_pct, trailing_stop_distance_pct)
+        VALUES (:id, :inv, :gl, :gu, :g, :sl, :tp, :ac, :lev, :mhm, :tse, :tsa, :tsd)
         ON CONFLICT (bot_id) DO UPDATE SET
             investment_amount = EXCLUDED.investment_amount,
             grid_lower        = EXCLUDED.grid_lower,
@@ -934,13 +948,19 @@ async def update_bot_settings(
             take_profit_pct   = EXCLUDED.take_profit_pct,
             auto_compound     = EXCLUDED.auto_compound,
             leverage          = EXCLUDED.leverage,
-            max_hold_minutes  = EXCLUDED.max_hold_minutes
+            max_hold_minutes  = EXCLUDED.max_hold_minutes,
+            trailing_stop_enabled        = EXCLUDED.trailing_stop_enabled,
+            trailing_stop_activation_pct = EXCLUDED.trailing_stop_activation_pct,
+            trailing_stop_distance_pct   = EXCLUDED.trailing_stop_distance_pct
     """), {
         "id": bot_id, "inv": payload.investment_amount,
         "gl": payload.grid_lower,  "gu": payload.grid_upper,
         "g":  payload.grids,       "sl": payload.stop_loss_pct,
         "tp": payload.take_profit_pct, "ac": payload.auto_compound,
         "lev": payload.leverage, "mhm": payload.max_hold_minutes,
+        "tse": payload.trailing_stop_enabled,
+        "tsa": payload.trailing_stop_activation_pct,
+        "tsd": payload.trailing_stop_distance_pct,
     })
     await session.commit()
 

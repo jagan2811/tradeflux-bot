@@ -815,6 +815,9 @@
                                     auto_compound:     cfg.auto_compound     ?? true,
                                     leverage:          cfg.leverage          ?? 5,
                                     max_hold_minutes:  cfg.max_hold_minutes  ?? null,
+                                    trailing_stop_enabled:        cfg.trailing_stop_enabled        ?? false,
+                                    trailing_stop_activation_pct: cfg.trailing_stop_activation_pct ?? 1,
+                                    trailing_stop_distance_pct:   cfg.trailing_stop_distance_pct   ?? 0.5,
                                 });
                             }
                         }
@@ -827,6 +830,7 @@
                                 grid_lower: 25000, grid_upper: 45000, grids: 20,
                                 stop_loss_pct: 5, take_profit_pct: 10, auto_compound: true,
                                 leverage: 5, max_hold_minutes: null,
+                                trailing_stop_enabled: false, trailing_stop_activation_pct: 1, trailing_stop_distance_pct: 0.5,
                             });
                         }
                     } finally {
@@ -857,6 +861,9 @@
                             auto_compound:     !!form.auto_compound,
                             leverage:          parseFloat(form.leverage),
                             max_hold_minutes:  form.max_hold_minutes === null ? null : parseInt(form.max_hold_minutes, 10),
+                            trailing_stop_enabled:        !!form.trailing_stop_enabled,
+                            trailing_stop_activation_pct: parseFloat(form.trailing_stop_activation_pct),
+                            trailing_stop_distance_pct:   parseFloat(form.trailing_stop_distance_pct),
                         }),
                     });
                     if (res.ok) {
@@ -1017,6 +1024,32 @@
                                             className={`w-11 h-6 rounded-full relative transition-colors ${form.auto_compound ? 'bg-brand-purple' : 'bg-slate-300 dark:bg-zinc-700'}`}>
                                             <span className={`absolute top-1 w-4 h-4 bg-white rounded-full transition-transform ${form.auto_compound ? 'left-6' : 'left-1'}`}></span>
                                         </button>
+                                    </div>
+                                    <div className="p-4 bg-slate-50 dark:bg-zinc-900/30 border border-slate-200 dark:border-zinc-800 rounded-xl space-y-3">
+                                        <div className="flex items-center justify-between">
+                                            <div>
+                                                <div className="text-sm font-bold text-slate-900 dark:text-white">Trailing stop-loss</div>
+                                                <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5">Lock in profit as price moves in your favor, instead of a fixed stop</div>
+                                            </div>
+                                            <button onClick={() => setField('trailing_stop_enabled', !form.trailing_stop_enabled)}
+                                                className={`w-11 h-6 rounded-full relative transition-colors shrink-0 ${form.trailing_stop_enabled ? 'bg-brand-purple' : 'bg-slate-300 dark:bg-zinc-700'}`}>
+                                                <span className={`absolute top-1 w-4 h-4 bg-white rounded-full transition-transform ${form.trailing_stop_enabled ? 'left-6' : 'left-1'}`}></span>
+                                            </button>
+                                        </div>
+                                        {form.trailing_stop_enabled && (
+                                            <div className="grid grid-cols-2 gap-4 pt-1">
+                                                <div>
+                                                    <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Arm after move %</label>
+                                                    <input type="number" step="0.1" value={form.trailing_stop_activation_pct}
+                                                        onChange={e => setField('trailing_stop_activation_pct', e.target.value)} className={inputCls} />
+                                                </div>
+                                                <div>
+                                                    <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Trail distance %</label>
+                                                    <input type="number" step="0.1" value={form.trailing_stop_distance_pct}
+                                                        onChange={e => setField('trailing_stop_distance_pct', e.target.value)} className={inputCls} />
+                                                </div>
+                                            </div>
+                                        )}
                                     </div>
                                 </>
                             )}

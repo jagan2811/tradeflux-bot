@@ -10,7 +10,8 @@ and _update_mismatch_streaks's own docstrings.
 import pytest
 
 from apps.worker.trading_engine import (
-    _compute_dynamic_investment_amount, _compute_position_mismatches, _update_mismatch_streaks,
+    _compute_dynamic_investment_amount, _compute_position_mismatches,
+    _compute_trailing_stop_update, _update_mismatch_streaks,
 )
 from execution.oms.position_store import PositionSnapshot
 
@@ -113,3 +114,85 @@ class TestComputeDynamicInvestmentAmount:
         # slot rather than raising, since this runs unattended every 60s.
         amount = _compute_dynamic_investment_amount(10.0, 0, 0.10, 10000.0)
         assert amount == pytest.approx(_compute_dynamic_investment_amount(10.0, 1, 0.10, 10000.0))
+
+
+class TestComputeTrailingStopUpdate:
+    """
+    Unit tests for _poll_trailing_stops's pure ratchet math -- see its own
+    docstring for the two invariants (only engages past the activation
+    threshold; only ever tightens, never loosens).
+    """
+
+    def test_long_below_activation_threshold_does_not_arm(self):
+        # Entry 100, current 100.5 -- only a 0.5% favorable move, below a
+        # 1% activation threshold.
+        result = _compute_trailing_stop_update(
+            is_long=True, entry_price=100.0, current_price=100.5,
+            current_stop_loss_price=95.0, activation_pct=1.0, distance_pct=0.5,
+        )
+        assert result is None
+
+    def test_long_past_activation_ratchets_tighter(self):
+        # Entry 100, current 102 (2% favorable move, past 1% activation).
+        # Candidate = 102 * (1 - 0.5/100) = 101.49, well above the
+        # original 95 stop -- must ratchet up to it.
+        result = _compute_trailing_stop_update(
+            is_long=True, entry_price=100.0, current_price=102.0,
+            current_stop_loss_price=95.0, activation_pct=1.0, distance_pct=0.5,
+        )
+        assert result == pytest.approx(101.49)
+
+    def test_long_pullback_after_arming_never_loosens(self):
+        # Stop already ratcheted to 101.49 (see previous test); price
+        # pulls back to 101 -- the candidate (101 * 0.995 = 100.495) is
+        # BELOW the current stop, so nothing should change.
+        result = _compute_trailing_stop_update(
+            is_long=True, entry_price=100.0, current_price=101.0,
+            current_stop_loss_price=101.49, activation_pct=1.0, distance_pct=0.5,
+        )
+        assert result is None
+
+    def test_long_new_high_ratchets_again(self):
+        # Price extends further to 105 -- must ratchet past the
+        # previously-set 101.49 stop.
+        result = _compute_trailing_stop_update(
+            is_long=True, entry_price=100.0, current_price=105.0,
+            current_stop_loss_price=101.49, activation_pct=1.0, distance_pct=0.5,
+        )
+        assert result == pytest.approx(105.0 * 0.995)
+
+    def test_short_past_activation_ratchets_tighter(self):
+        # Entry 100, current 98 (2% favorable move for a short). Candidate
+        # = 98 * (1 + 0.5/100) = 98.49, below the original 105 stop --
+        # must ratchet down to it.
+        result = _compute_trailing_stop_update(
+            is_long=False, entry_price=100.0, current_price=98.0,
+            current_stop_loss_price=105.0, activation_pct=1.0, distance_pct=0.5,
+        )
+        assert result == pytest.approx(98.49)
+
+    def test_short_pullback_after_arming_never_loosens(self):
+        result = _compute_trailing_stop_update(
+            is_long=False, entry_price=100.0, current_price=99.0,
+            current_stop_loss_price=98.49, activation_pct=1.0, distance_pct=0.5,
+        )
+        assert result is None
+
+    def test_no_stop_loss_on_file_returns_none(self):
+        # stop_loss_enabled=False (or brackets not placed yet) -- nothing
+        # to ratchet; must never fabricate a stop-loss that didn't exist.
+        result = _compute_trailing_stop_update(
+            is_long=True, entry_price=100.0, current_price=110.0,
+            current_stop_loss_price=None, activation_pct=1.0, distance_pct=0.5,
+        )
+        assert result is None
+
+    def test_non_positive_prices_are_defensive_no_ops(self):
+        assert _compute_trailing_stop_update(
+            is_long=True, entry_price=0.0, current_price=110.0,
+            current_stop_loss_price=95.0, activation_pct=1.0, distance_pct=0.5,
+        ) is None
+        assert _compute_trailing_stop_update(
+            is_long=True, entry_price=100.0, current_price=0.0,
+            current_stop_loss_price=95.0, activation_pct=1.0, distance_pct=0.5,
+        ) is None
