@@ -216,6 +216,150 @@ async def test_take_profit_trigger_closes_position(om):
     assert broker.resting_orders == {}
 
 
+async def test_partial_fill_on_exit_order_reduces_position_without_closing_it(om, db_session):
+    """
+    Regression: a PARTIALLY_FILLED execution report for an exit order
+    (e.g. one fill of a resting LIMIT close) used to be silently no-op'd
+    -- the DB kept reporting the position at its full original size until
+    the resting remainder eventually fully filled or reconciliation's
+    grace period caught the broker-vs-ledger drift. Each partial fill
+    must reduce the position's size and book its own incremental PnL
+    immediately (using Binance's own last-fill quantity/price, "l"/"L"),
+    and the final FILLED event must book only its OWN remaining slice,
+    not double-count what earlier partials already booked.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    position_id = snap.id
+
+    await om.close_position(position_id, limit_price=110.0)
+    await _drain(broker)
+
+    repo = TradingRepository(db_session)
+    orders = await repo.get_recent_orders(limit=50)
+    limit_order = next(o for o in orders if o.position_id == position_id and o.order_type == OrderType.LIMIT)
+    client_order_id = limit_order.client_order_id
+
+    # First partial fill: 0.4 of 1.0 @ 105.
+    await om.on_execution_report(ExecutionReportEvent(
+        order_id="1", client_order_id=client_order_id, symbol="BTCUSDT",
+        side=OrderSide.SELL, status=OrderStatus.PARTIALLY_FILLED,
+        filled_quantity=0.4, average_price=105.0,
+        last_filled_quantity=0.4, last_filled_price=105.0,
+        commission_paid=0.01,
+    ))
+    db_session.expire_all()
+
+    position = await db_session.get(Position, position_id)
+    assert position.status == PositionStatus.OPEN
+    assert position.size == pytest.approx(0.6)
+    assert position.realized_pnl == pytest.approx((105.0 - 100.0) * 0.4 - 0.01)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    assert snap.size == pytest.approx(0.6)
+
+    # Second partial fill: another 0.3 (cumulative 0.7) @ a different price
+    # -- must book only the NEW 0.3, not double-count the first 0.4.
+    await om.on_execution_report(ExecutionReportEvent(
+        order_id="1", client_order_id=client_order_id, symbol="BTCUSDT",
+        side=OrderSide.SELL, status=OrderStatus.PARTIALLY_FILLED,
+        filled_quantity=0.7, average_price=105.71,
+        last_filled_quantity=0.3, last_filled_price=107.0,
+        commission_paid=0.01,
+    ))
+    db_session.expire_all()
+
+    position = await db_session.get(Position, position_id)
+    assert position.status == PositionStatus.OPEN
+    assert position.size == pytest.approx(0.3)
+    expected_pnl_so_far = (105.0 - 100.0) * 0.4 - 0.01 + (107.0 - 100.0) * 0.3 - 0.01
+    assert position.realized_pnl == pytest.approx(expected_pnl_so_far)
+
+    # Final fill: the remaining 0.3 (cumulative 1.0) -- must close the
+    # position and book only this last increment, not the full 1.0.
+    await om.on_execution_report(ExecutionReportEvent(
+        order_id="1", client_order_id=client_order_id, symbol="BTCUSDT",
+        side=OrderSide.SELL, status=OrderStatus.FILLED,
+        filled_quantity=1.0, average_price=105.9,
+        last_filled_quantity=0.3, last_filled_price=104.0,
+        commission_paid=0.01,
+    ))
+    db_session.expire_all()
+
+    position = await db_session.get(Position, position_id)
+    assert position.status == PositionStatus.CLOSED
+    expected_total_pnl = expected_pnl_so_far + (104.0 - 100.0) * 0.3 - 0.01
+    assert position.realized_pnl == pytest.approx(expected_total_pnl)
+    assert om.position_store.get(999, "BTCUSDT") is None
+
+
+async def test_partial_fill_falls_back_to_cumulative_delta_without_last_fill_fields(om, db_session):
+    """
+    A source that can't supply Binance's own last-fill quantity/price
+    (the paper broker, or a reconciliation event built from a plain
+    get_order() status query) must still book the correct incremental
+    amount, computed as the delta against the order's previously-recorded
+    cumulative filled_quantity -- not the full cumulative amount, which
+    would double-count on a later fill of the same order.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    position_id = snap.id
+
+    await om.close_position(position_id, limit_price=110.0)
+    await _drain(broker)
+
+    repo = TradingRepository(db_session)
+    orders = await repo.get_recent_orders(limit=50)
+    limit_order = next(o for o in orders if o.position_id == position_id and o.order_type == OrderType.LIMIT)
+    client_order_id = limit_order.client_order_id
+
+    # No last_filled_quantity/_price -- must fall back to
+    # filled_quantity(0.5) - previous_filled_quantity(0.0) = 0.5.
+    await om.on_execution_report(ExecutionReportEvent(
+        order_id="1", client_order_id=client_order_id, symbol="BTCUSDT",
+        side=OrderSide.SELL, status=OrderStatus.PARTIALLY_FILLED,
+        filled_quantity=0.5, average_price=108.0,
+    ))
+    db_session.expire_all()
+    position = await db_session.get(Position, position_id)
+    assert position.size == pytest.approx(0.5)
+    assert position.realized_pnl == pytest.approx((108.0 - 100.0) * 0.5)
+
+    # Cumulative filled_quantity advances to 1.0 -- the incremental slice
+    # must be 1.0 - 0.5 = 0.5, not the full 1.0.
+    await om.on_execution_report(ExecutionReportEvent(
+        order_id="1", client_order_id=client_order_id, symbol="BTCUSDT",
+        side=OrderSide.SELL, status=OrderStatus.FILLED,
+        filled_quantity=1.0, average_price=109.0,
+    ))
+    db_session.expire_all()
+    position = await db_session.get(Position, position_id)
+    assert position.status == PositionStatus.CLOSED
+    expected_total_pnl = (108.0 - 100.0) * 0.5 + (109.0 - 100.0) * 0.5
+    assert position.realized_pnl == pytest.approx(expected_total_pnl)
+
+
 async def test_duplicate_signal_within_window_is_suppressed(om, db_session):
     broker = om.broker
     signal = SignalEvent(

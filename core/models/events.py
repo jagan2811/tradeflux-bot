@@ -54,6 +54,16 @@ class ExecutionReportEvent(BaseModel):
     average_price: float
     commission_paid: float = 0.0
     commission_asset: Optional[str] = None
+    # This specific trade's quantity/price (Binance's "l"/"L" on
+    # ORDER_TRADE_UPDATE) -- distinct from filled_quantity/average_price,
+    # which are CUMULATIVE across the whole order's life. Needed to book
+    # the correct incremental PnL for a PARTIALLY_FILLED event without
+    # double-counting earlier partial fills of the same order. None when
+    # the source can't supply it (paper broker, or a reconciliation event
+    # built from a plain order-status query) -- see
+    # OrderManager._handle_exit_partial_fill's fallback for that case.
+    last_filled_quantity: Optional[float] = None
+    last_filled_price: Optional[float] = None
     timestamp: datetime = Field(default_factory=utcnow)
 
 class BotCommandEvent(BaseModel):

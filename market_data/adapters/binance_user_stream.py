@@ -178,6 +178,16 @@ class BinanceUserStreamClient:
                 average_price=float(order.get("ap", 0)),
                 commission_paid=float(order.get("n", 0) or 0),
                 commission_asset=order.get("N"),
+                # "l"/"L" -- this specific trade's quantity/price, distinct
+                # from "z"/"ap" (cumulative across the order's whole life).
+                # Only meaningful when this update actually carries a trade
+                # (l > 0); a pure status change (e.g. a cancel) reports l=0,
+                # which OrderManager._handle_exit_partial_fill's fallback
+                # already treats as "no new fill" via its own >0 check --
+                # left as None here regardless so that check never has to
+                # distinguish "zero" from "not provided".
+                last_filled_quantity=float(order["l"]) if order.get("l") not in (None, "") else None,
+                last_filled_price=float(order["L"]) if order.get("L") not in (None, "") else None,
             )
         except Exception as e:
             logger.error(f"Failed to parse ORDER_TRADE_UPDATE payload: {e} | raw={order}")
