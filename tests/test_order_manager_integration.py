@@ -1703,6 +1703,14 @@ async def test_bracket_leg_retries_with_widening_trigger_after_placement_failure
     sl_id = f"NXS_EXIT_{snap.id}_SL_R2"
     assert sl_id in broker.resting_orders, "the retried SL should now actually be resting on the broker"
 
+    # Regression: the position row (and PositionStore) must be synced to
+    # the ACTUAL widened trigger, not left showing the original, rejected
+    # one -- previously _place_bracket_leg_with_retry only reported
+    # True/False, so a widened retry's real price never made it back to
+    # positions.stop_loss_price at all.
+    synced_snap = om.position_store.get(999, "BTCUSDT")
+    assert synced_snap.stop_loss_price == pytest.approx(sl_attempts[1])
+
 
 async def test_bracket_leg_alerts_and_leaves_position_half_protected_after_exhausting_retries(om, monkeypatch):
     """
@@ -1779,6 +1787,55 @@ async def test_guard_naked_positions_rearms_a_missing_leg(om, db_session):
     assert any(
         o["order_type"] == OrderType.STOP_MARKET.value for o in broker.resting_orders.values()
     ), "a STOP_MARKET order should now actually be resting on the broker again"
+
+
+async def test_guard_naked_positions_syncs_position_row_when_rearm_needs_a_widened_trigger(om, db_session):
+    """
+    Regression: when the naked-position guard's own re-arm attempt needs
+    to retry at a widened trigger (same D11 mechanism as
+    _place_bracket_leg_with_retry, just invoked from this sweep instead
+    of initial placement), the position row's stop_loss_price/
+    take_profit_price must be updated to the ACTUAL resting price -- not
+    left at whatever was on file before the re-arm, which may no longer
+    match what's really protecting the position on the broker.
+    """
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+    original_sl = snap.stop_loss_price
+
+    sl_id = f"NXS_EXIT_{snap.id}_SL"
+    assert sl_id in broker.resting_orders
+    broker.resting_orders.pop(sl_id)
+    repo = TradingRepository(db_session)
+    await repo.update_order(sl_id, status=OrderStatus.EXPIRED)
+    db_session.expire_all()
+
+    real_place_order = broker.place_order
+    sl_rearm_attempts = []
+
+    async def flaky_rearm(*args, **kwargs):
+        if kwargs.get("order_type") == OrderType.STOP_MARKET.value:
+            sl_rearm_attempts.append(kwargs.get("stop_price"))
+            if len(sl_rearm_attempts) < 2:
+                raise ExecutionError("simulated -2021 would immediately trigger")
+        return await real_place_order(*args, **kwargs)
+
+    broker.place_order = flaky_rearm
+    try:
+        await om.guard_naked_positions()
+        await _drain(broker)
+        await asyncio.sleep(0.1)
+    finally:
+        broker.place_order = real_place_order
+
+    assert len(sl_rearm_attempts) == 2, "the re-arm itself should have needed one retry"
+    assert sl_rearm_attempts[1] != original_sl, "the widened retry must differ from the original trigger"
+
+    position = await db_session.get(Position, snap.id)
+    assert position.stop_loss_price == pytest.approx(sl_rearm_attempts[1])
+
+    synced_snap = om.position_store.get(999, "BTCUSDT")
+    assert synced_snap.stop_loss_price == pytest.approx(sl_rearm_attempts[1])
 
 
 async def test_guard_naked_positions_is_a_no_op_when_both_legs_are_present(om):

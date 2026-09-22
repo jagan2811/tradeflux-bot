@@ -769,6 +769,7 @@ class OrderManager:
 
         oco_group = f"pos-{position.id}"
         failed_legs = []
+        final_triggers: Dict[str, float] = {}
         legs_to_place = [("TP", OrderType.TAKE_PROFIT_MARKET, take_profit_price)]
         if stop_loss_price is not None:
             legs_to_place.insert(0, ("SL", OrderType.STOP_MARKET, stop_loss_price))
@@ -786,11 +787,39 @@ class OrderManager:
                 )
                 continue
 
-            ok = await self._place_bracket_leg_with_retry(
+            final_trigger = await self._place_bracket_leg_with_retry(
                 position, leg, order_type, exit_side, trigger, oco_group,
             )
-            if not ok:
+            if final_trigger is None:
                 failed_legs.append(leg)
+            else:
+                final_triggers[leg] = final_trigger
+
+        # A retry above may have widened a leg's trigger away from what was
+        # written to the position row (and PositionStore) further up --
+        # sync the ACTUAL resting price back now. Without this, the DB/
+        # dashboard/PositionStore permanently disagree with what's really
+        # resting on the broker for any leg that ever needed a retry.
+        # Confirmed live: a position's displayed take-profit sat below its
+        # real entry price (an economically invalid target for a long)
+        # because the widened retry succeeded but nothing told the
+        # position row the original trigger was no longer what's live.
+        synced = {}
+        if final_triggers.get("TP") not in (None, take_profit_price):
+            synced["take_profit_price"] = final_triggers["TP"]
+        if final_triggers.get("SL") not in (None, stop_loss_price):
+            synced["stop_loss_price"] = final_triggers["SL"]
+        if synced:
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                await repo.update_position(position.id, **synced)
+            for field, value in synced.items():
+                setattr(position, field, value)
+            self.position_store.upsert(position)
+            logger.warning(
+                f"[BRACKET TRIGGER SYNCED] pos={position.id} {position.symbol}: "
+                f"a retry widened a leg's trigger -- position row updated to match: {synced}"
+            )
 
         if failed_legs:
             message = (
@@ -833,7 +862,7 @@ class OrderManager:
         exit_side: OrderSide,
         trigger: float,
         oco_group: str,
-    ) -> bool:
+    ) -> Optional[float]:
         """
         Places one SL/TP bracket leg, retrying up to _BRACKET_LEG_MAX_ATTEMPTS
         times with the trigger progressively widened away from entry if
@@ -843,12 +872,20 @@ class OrderManager:
         convention _update_exit_bracket/_flatten_position already use --
         so a dead prior attempt's DB row never blocks the next one.
 
-        Returns True once a leg is confirmed resting (or already filled);
-        False if every attempt failed, in which case the caller
-        (_place_exit_brackets) is responsible for alerting -- a position
-        left with a leg unarmed after this returns False has no other
-        automatic recovery except the periodic naked-position guard sweep
-        (guard_naked_positions).
+        Returns the ACTUAL trigger price the leg is confirmed resting at
+        (or already filled at) once successful -- which differs from the
+        requested `trigger` argument whenever a retry had to widen it --
+        or None if every attempt failed. Callers MUST use this returned
+        price, not the original `trigger`, as positions.take_profit_price/
+        stop_loss_price: previously only True/False was reported, so a
+        widened retry's real price never made it back to the position row
+        (or PositionStore) at all. Confirmed live: a position's displayed
+        take-profit sat below its real entry price -- an economically
+        invalid target for a long -- because the widened retry succeeded
+        on the broker but the position row kept the original, rejected
+        trigger forever. A position left with a leg unarmed after this
+        returns None has no other automatic recovery except the periodic
+        naked-position guard sweep (guard_naked_positions).
         """
         entry = position.avg_entry_price
         is_long = position.side == PositionSide.LONG
@@ -887,7 +924,7 @@ class OrderManager:
                         f"[BRACKET RETRY OK] pos={position.id} {position.symbol} {leg} "
                         f"resting on attempt {attempt} @ {current_trigger:.6f}"
                     )
-                return True
+                return current_trigger
 
             # A reduce-only rejection on this attempt may have already
             # closed the position (_reconcile_reduce_only_rejection) --
@@ -898,7 +935,7 @@ class OrderManager:
                     f"[BRACKET RETRY ABORTED] pos={position.id} {position.symbol} {leg}: "
                     f"position no longer open."
                 )
-                return False
+                return None
 
             if attempt < self._BRACKET_LEG_MAX_ATTEMPTS:
                 step = original_distance * self._BRACKET_LEG_WIDEN_STEP * attempt
@@ -911,7 +948,7 @@ class OrderManager:
                     f"failed to rest -- retrying at widened trigger {current_trigger:.6f}"
                 )
 
-        return False
+        return None
 
     @staticmethod
     async def _next_free_exit_order_id(position_id: int, leg: str) -> str:
@@ -1020,10 +1057,27 @@ class OrderManager:
                         f"[NAKED POSITION GUARD] pos={snap.id} {snap.symbol} bot={snap.bot_id} "
                         f"missing {leg} -- attempting to re-arm."
                     )
-                    ok = await self._place_bracket_leg_with_retry(
+                    final_trigger = await self._place_bracket_leg_with_retry(
                         position_row, leg, order_type, exit_side, trigger, oco_group,
                     )
-                    if ok:
+                    if final_trigger is not None:
+                        # A retry may have widened the trigger away from
+                        # what was requested -- sync the position row (and
+                        # PositionStore) to the ACTUAL resting price, same
+                        # reason _place_exit_brackets does this. Without
+                        # it, a re-armed leg here would leave the DB
+                        # disagreeing with the broker exactly like the
+                        # initial-placement case this guard exists to
+                        # catch everything else for.
+                        price_field = "stop_loss_price" if leg == "SL" else "take_profit_price"
+                        if final_trigger != getattr(position_row, price_field):
+                            async with AsyncSessionLocal() as session:
+                                repo = TradingRepository(session)
+                                await repo.update_position(position_row.id, **{price_field: final_trigger})
+                            setattr(position_row, price_field, final_trigger)
+                            current_snap = self.position_store.get(snap.bot_id, snap.symbol)
+                            if current_snap is not None and current_snap.id == snap.id:
+                                setattr(current_snap, price_field, final_trigger)
                         await send_alert(
                             "Naked Position Re-Armed",
                             f"pos={snap.id} {snap.symbol} bot={snap.bot_id}: {leg} was missing "
