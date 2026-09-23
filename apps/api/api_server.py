@@ -1326,7 +1326,12 @@ async def get_recent_trades(session: AsyncSession = Depends(get_db_session), bot
     the current mark price and its P&L is unrealized rather than realized.
     """
     try:
-        limit = 200 if bot_id is not None else 20
+        # 1000 comfortably covers the fleet's full history at its current
+        # pace (a few hundred positions total) -- raised from 20, which
+        # only ever showed the dashboard's last handful of trades and made
+        # the "Recent Trades" widget's own pagination controls pointless
+        # (nothing to page through beyond what already fit on one page).
+        limit = 200 if bot_id is not None else 1000
         query = """
             SELECT p.id, p.bot_id, p.strategy_id, p.symbol, p.side, p.size, p.avg_entry_price,
                    p.realized_pnl, p.status, p.opened_at, p.closed_at,
