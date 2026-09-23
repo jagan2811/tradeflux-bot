@@ -134,6 +134,77 @@ async def test_entry_and_bracket_orders_populate_leg_and_oco_group_id(om, db_ses
     assert tp_order.oco_group_id == sl_order.oco_group_id
 
 
+async def test_recompute_exits_after_fill_reanchors_brackets_to_real_entry_on_slippage(om):
+    """
+    Regression for a confirmed live incident: GoalHunterStrategy computed
+    a take-profit as +2% of its SIGNAL price, but the real MARKET entry
+    filled far higher (simulated here as signal=90, real fill=100) --
+    without re-anchoring, the "take-profit" (91.8) would land BELOW the
+    real entry (100), be immediately in-the-money for the exit side, and
+    fire instantly for a loss. recompute_exits_after_fill=True must
+    instead preserve the SAME 2% move applied to the real entry (102.0),
+    landing safely above it.
+    """
+    broker = om.broker
+    broker.mock_prices["BTCUSDT"] = 100.0  # the REAL price the market entry will fill at
+
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=90.0,  # the STALE signal price
+        take_profit_price=90.0 * 1.02,   # +2% of the stale signal price
+        stop_loss_price=90.0 * 0.98,     # -2% of the stale signal price
+        recompute_exits_after_fill=True,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    assert snap.avg_entry_price == pytest.approx(100.0)
+    # Re-anchored: the SAME 2% move, applied to the REAL entry (100), not
+    # the stale signal price (90) -- both must land on the correct side
+    # of the real entry.
+    assert snap.take_profit_price == pytest.approx(102.0)
+    assert snap.stop_loss_price == pytest.approx(98.0)
+    assert snap.take_profit_price > snap.avg_entry_price
+    assert snap.stop_loss_price < snap.avg_entry_price
+
+
+async def test_without_recompute_flag_overrides_are_used_verbatim_even_with_slippage(om):
+    """
+    Every OTHER strategy using override_tp/sl (e.g. GridStrategy's "next
+    grid line up") leaves recompute_exits_after_fill at its default
+    (False) because their targets are deliberately absolute market
+    levels, not a percentage-of-signal-price move -- those must NOT be
+    re-anchored just because the fill slipped. This is the exact
+    pre-existing behavior this fix must not disturb.
+    """
+    broker = om.broker
+    broker.mock_prices["BTCUSDT"] = 100.0
+
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=90.0,
+        take_profit_price=91.8,
+        stop_loss_price=88.2,
+        # recompute_exits_after_fill left at its default (False).
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+    assert snap.avg_entry_price == pytest.approx(100.0)
+    # Used verbatim -- even though this now sits below the real entry,
+    # exactly matching today's behavior for GridStrategy and friends.
+    assert snap.take_profit_price == pytest.approx(91.8)
+    assert snap.stop_loss_price == pytest.approx(88.2)
+
+
 async def test_entry_fill_skips_stop_loss_leg_when_disabled(om, db_session):
     """Create Bot's "Stop loss" toggle, off: only the TP leg gets placed,
     and the position's stop_loss_price stays None rather than a computed

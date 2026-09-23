@@ -77,6 +77,12 @@ async def test_sustained_uptrend_eventually_triggers_buy_sized_to_leveraged_targ
     expected_tp = sig.suggested_price * (1 + target_move_pct / 100.0)
     assert sig.take_profit_price == pytest.approx(expected_tp, rel=1e-6)
 
+    # Both levels here are a % move off the signal price, not an absolute
+    # market level -- OrderManager must re-anchor them to the real fill
+    # price rather than use them verbatim (see the strategy's own
+    # docstring and SignalEvent.recompute_exits_after_fill).
+    assert sig.recompute_exits_after_fill is True
+
     # Stop must sit below entry, and the reward:risk it implies must clear
     # the configured floor (this scenario used a very loose min_risk_reward,
     # so this is really just checking the ratio was computed, not forced).

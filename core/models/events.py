@@ -41,6 +41,25 @@ class SignalEvent(BaseModel):
     # brackets as before — see OrderManager._place_exit_brackets.
     take_profit_price: Optional[float] = None
     stop_loss_price: Optional[float] = None
+    # True means take_profit_price/stop_loss_price above are a PERCENTAGE
+    # move away from suggested_price that the strategy intends to survive
+    # entry slippage -- OrderManager._place_exit_brackets re-derives them
+    # as the same percentage move applied to the position's REAL
+    # avg_entry_price once the fill is known, rather than using these
+    # absolute prices verbatim. False (the default -- every strategy
+    # except GoalHunterStrategy) means the opposite: these are meant as
+    # absolute market levels (a grid line, a Bollinger band, a VWAP
+    # level) that should NOT shift just because the fill slipped from
+    # suggested_price, and are used exactly as given.
+    #
+    # Added after a confirmed live incident: GoalHunterStrategy computed
+    # a "+0.58% take-profit" from its signal's close price, but the real
+    # MARKET entry filled 4.1% higher (a genuine, if unusual, testnet
+    # slippage gap) -- so the take-profit ended up BELOW the real entry
+    # price, was immediately in-the-money for the exit side, and executed
+    # within 2 seconds for a $22.55 loss on what was sized as a 10%-target
+    # winning trade. See ORDER_LIFECYCLE_AUDIT.md-class findings.
+    recompute_exits_after_fill: bool = False
     timestamp: datetime = Field(default_factory=utcnow)
 
 class ExecutionReportEvent(BaseModel):

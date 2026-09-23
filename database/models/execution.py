@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Float, DateTime, Integer, Enum as SQLEnum
+from sqlalchemy import Column, String, Float, DateTime, Integer, Boolean, Enum as SQLEnum
 
 from database.models.orm_base import Base
 from core.models.enums import OrderSide, OrderStatus, OrderType
@@ -48,6 +48,17 @@ class OrderExecution(Base):
     # see OrderManager._place_exit_brackets.
     override_take_profit_price = Column(Float, nullable=True)
     override_stop_loss_price = Column(Float, nullable=True)
+
+    # Carried from SignalEvent.recompute_exits_after_fill -- see its own
+    # docstring. False (default) preserves every existing strategy's
+    # behavior exactly (override prices used verbatim); True means
+    # OrderManager._place_exit_brackets re-derives override_take_profit_price/
+    # override_stop_loss_price as the same percentage move from `price`
+    # (this order's own signal price) applied to the position's real
+    # avg_entry_price once the fill is known, so a slippage gap between
+    # signal and fill can't leave a take-profit on the wrong side of the
+    # real entry.
+    recompute_exits_after_fill = Column(Boolean, nullable=False, default=False)
 
     # Populated on REJECTED/EXPIRED so the reason survives for debugging.
     rejection_reason = Column(String(255), nullable=True)

@@ -55,6 +55,16 @@ class GoalHunterStrategy(BaseStrategy):
     REJECTED outright rather than the stop being tightened inward (which
     would just move the stop inside the noise it's meant to survive).
 
+    Both signals set recompute_exits_after_fill=True: every level here is
+    computed as a PERCENTAGE move off `close` (the pre-trade candle
+    close), not an absolute market level, so OrderManager re-derives the
+    same percentage move against the position's real avg_entry_price
+    once the MARKET entry actually fills -- otherwise a slippage gap
+    between signal and fill can leave the take-profit on the wrong side
+    of the real entry (confirmed live: a 4.1% gap did exactly that,
+    producing an instant $22.55 loss on what was sized as a winning
+    trade). See SignalEvent.recompute_exits_after_fill's own docstring.
+
     Honesty check this class does NOT try to paper over: reaching
     `target_roi_pct` on a winning trade doesn't make winning guaranteed.
     60 wins in a row with zero losses is not a realistic trading outcome
@@ -212,6 +222,7 @@ class GoalHunterStrategy(BaseStrategy):
                 suggested_price=close,
                 take_profit_price=close * (1 + target_move_pct / 100.0),
                 stop_loss_price=close * (1 - stop_distance_pct / 100.0),
+                recompute_exits_after_fill=True,
             ))
 
         elif bearish:
@@ -226,6 +237,7 @@ class GoalHunterStrategy(BaseStrategy):
                 suggested_price=close,
                 take_profit_price=close * (1 - target_move_pct / 100.0),
                 stop_loss_price=close * (1 + stop_distance_pct / 100.0),
+                recompute_exits_after_fill=True,
             ))
 
         return signals

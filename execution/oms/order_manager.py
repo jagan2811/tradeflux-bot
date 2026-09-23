@@ -222,6 +222,7 @@ class OrderManager:
                     "quantity": qty,
                     "override_take_profit_price": signal.take_profit_price,
                     "override_stop_loss_price": signal.stop_loss_price,
+                    "recompute_exits_after_fill": signal.recompute_exits_after_fill,
                     "leg": "ENTRY",
                 })
 
@@ -713,6 +714,8 @@ class OrderManager:
             position, config,
             override_tp=order.override_take_profit_price,
             override_sl=order.override_stop_loss_price,
+            signal_price=order.price,
+            recompute_exits_after_fill=order.recompute_exits_after_fill,
         )
 
     async def _place_exit_brackets(
@@ -721,6 +724,8 @@ class OrderManager:
         config: dict,
         override_tp: Optional[float] = None,
         override_sl: Optional[float] = None,
+        signal_price: Optional[float] = None,
+        recompute_exits_after_fill: bool = False,
     ) -> None:
         """
         Computes the two protective bracket orders for a freshly-opened
@@ -729,6 +734,20 @@ class OrderManager:
         config (the original behavior); a strategy that needs an exact
         price (e.g. the grid strategy's "next grid line up") can dictate
         it directly via SignalEvent instead.
+
+        signal_price/recompute_exits_after_fill (from
+        SignalEvent.recompute_exits_after_fill, carried via the order
+        row -- see its own docstring) handle a strategy whose override
+        prices are a PERCENTAGE move it wants preserved through entry
+        slippage, not an absolute market level: when set, override_tp/
+        override_sl are re-derived as that same percentage move applied
+        to the position's REAL avg_entry_price instead of used verbatim.
+        Confirmed live incident this fixes: GoalHunterStrategy computed a
+        "+0.58% take-profit" from its signal's close price, but the real
+        MARKET entry filled 4.1% higher -- so the take-profit landed
+        BELOW the real entry, was immediately in-the-money for the exit
+        side, and executed within 2 seconds for a $22.55 loss on what was
+        sized as a 10%-target winning trade.
         """
         entry = position.avg_entry_price
         is_long = position.side == PositionSide.LONG
@@ -742,8 +761,26 @@ class OrderManager:
         stop_loss_enabled = bool(config.get("stop_loss_enabled", True))
 
         if override_tp is not None and override_sl is not None:
-            take_profit_price = override_tp
-            stop_loss_price = override_sl if stop_loss_enabled else None
+            if recompute_exits_after_fill and signal_price and signal_price > 0 and entry > 0:
+                # Re-anchor the SAME percentage move onto the real entry
+                # instead of the stale signal price. This generalizes to
+                # both long and short without branching on side: a move
+                # that landed below signal_price stays negative (and so
+                # stays below entry too) regardless of which side of
+                # signal_price it originally was on.
+                tp_pct = override_tp / signal_price - 1.0
+                sl_pct = 1.0 - override_sl / signal_price
+                take_profit_price = entry * (1 + tp_pct)
+                stop_loss_price = (entry * (1 - sl_pct)) if stop_loss_enabled else None
+                logger.info(
+                    f"[EXIT RECOMPUTE] pos={position.id} {position.symbol}: re-anchored "
+                    f"TP/SL from signal price {signal_price} to real entry {entry} "
+                    f"(TP {override_tp:.6f} -> {take_profit_price:.6f}, "
+                    f"SL {override_sl:.6f} -> {stop_loss_price if stop_loss_price is None else f'{stop_loss_price:.6f}'})"
+                )
+            else:
+                take_profit_price = override_tp
+                stop_loss_price = override_sl if stop_loss_enabled else None
         else:
             sl_pct = float(config.get("stop_loss_pct") or 5.0) / 100.0
             tp_pct = float(config.get("take_profit_pct") or 10.0) / 100.0
