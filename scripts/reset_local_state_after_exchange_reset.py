@@ -47,7 +47,7 @@ from database.connection import AsyncSessionLocal
 
 logger = setup_logger("ResetLocalState")
 
-TABLES_TO_CLEAR = ("order_executions", "positions", "daily_equity_snapshots")
+TABLES_TO_CLEAR = ("order_executions", "positions", "daily_equity_snapshots", "funding_fee_events")
 
 
 async def kill_switch_is_active() -> bool:
