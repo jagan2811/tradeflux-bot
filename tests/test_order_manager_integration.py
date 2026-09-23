@@ -101,6 +101,39 @@ async def test_entry_fill_opens_position_and_places_brackets(om):
     assert snap.stop_loss_price == pytest.approx(95.0)
 
 
+async def test_entry_and_bracket_orders_populate_leg_and_oco_group_id(om, db_session):
+    """
+    S-2 groundwork (ORDER_LIFECYCLE_AUDIT.md): the entry order and both
+    bracket legs must persist real leg/oco_group_id columns, not leave
+    future code to regex-parse client_order_id for this -- purely
+    additive metadata, doesn't change any matching behavior.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    repo = TradingRepository(db_session)
+    orders = await repo.get_recent_orders(limit=50)
+    by_id = {o.client_order_id: o for o in orders if o.bot_id == 999}
+
+    entry_order = next(o for o in by_id.values() if o.position_id is not None and "EXIT" not in o.client_order_id)
+    assert entry_order.leg == "ENTRY"
+    assert entry_order.oco_group_id is None
+
+    sl_order = next(o for o in by_id.values() if o.client_order_id.endswith("_SL"))
+    tp_order = next(o for o in by_id.values() if o.client_order_id.endswith("_TP"))
+    assert sl_order.leg == "SL"
+    assert tp_order.leg == "TP"
+    assert sl_order.oco_group_id == f"pos-{entry_order.position_id}"
+    assert tp_order.oco_group_id == sl_order.oco_group_id
+
+
 async def test_entry_fill_skips_stop_loss_leg_when_disabled(om, db_session):
     """Create Bot's "Stop loss" toggle, off: only the TP leg gets placed,
     and the position's stop_loss_price stays None rather than a computed

@@ -222,6 +222,7 @@ class OrderManager:
                     "quantity": qty,
                     "override_take_profit_price": signal.take_profit_price,
                     "override_stop_loss_price": signal.stop_loss_price,
+                    "leg": "ENTRY",
                 })
 
             # Marked only now that the intent is durably written -- if the
@@ -912,6 +913,8 @@ class OrderManager:
                     "price": current_trigger,
                     "quantity": position.size,
                     "position_id": position.id,
+                    "leg": leg,
+                    "oco_group_id": oco_group,
                 })
 
             placed = await self._place_and_track(
@@ -1225,6 +1228,8 @@ class OrderManager:
                     "price": new_price,
                     "quantity": abs(snap.size),
                     "position_id": position_id,
+                    "leg": leg,
+                    "oco_group_id": f"pos-{position_id}",
                 })
 
             placed = await self._place_and_track(
@@ -1531,6 +1536,7 @@ class OrderManager:
                     "price": limit_price if limit_price is not None else snap.avg_entry_price,
                     "quantity": abs(snap.size),
                     "position_id": snap.id,
+                    "leg": leg,
                 })
 
             placed = await self._place_and_track(

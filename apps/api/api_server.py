@@ -497,6 +497,16 @@ async def health_check(
     except Exception:
         pass
 
+    # None (no tick ever recorded) is reported as-is rather than
+    # collapsed to 0/omitted -- the dashboard treats that the same as a
+    # very stale reading (nothing to trust yet), not as "just started
+    # ticking a moment ago".
+    market_data_age_seconds = None
+    try:
+        market_data_age_seconds = await TradingRepository(session).get_market_data_age_seconds()
+    except Exception as e:
+        logger.error(f"Failed to compute market data age: {e}")
+
     return {
         "status":                   "ok",
         "kill_switch_active":       db_flag,
@@ -504,6 +514,7 @@ async def health_check(
         "version":                  app.version,
         "trading_mode":             cfg.TRADING_MODE,
         "environment":              "testnet" if cfg.BINANCE_TESTNET else "production",
+        "market_data_age_seconds":  market_data_age_seconds,
     }
 
 @app.get("/api/bots")

@@ -416,6 +416,23 @@ class TradingRepository:
             return None
         return float(price)
 
+    async def get_market_data_age_seconds(self) -> Optional[float]:
+        """
+        Seconds since the freshest symbol's last WS tick was persisted
+        (see update_live_price, called on every tick, throttled) -- the
+        dashboard's market-data staleness badge (/api/health's
+        market_data_age_seconds) uses this to show when the market-data
+        WebSocket has actually gone quiet, rather than that only being
+        visible in the trading engine's own logs. None means no tick has
+        ever been recorded yet (a fresh DB, or the engine has never
+        started) -- distinct from "very stale", which is a real number.
+        """
+        result = await self.session.execute(text("SELECT MAX(updated_at) FROM live_prices"))
+        latest = result.scalar()
+        if latest is None:
+            return None
+        return (utcnow() - latest).total_seconds()
+
     async def get_current_equity(self, initial_balance: float, use_live_prices: bool = False) -> float:
         """
         Single source of truth for "what is the account worth right now":

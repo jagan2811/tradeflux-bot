@@ -75,5 +75,27 @@ class OrderExecution(Base):
     # load that occasionally triggered rate-limiting in the first place.
     last_checked_at = Column(DateTime, nullable=True)
 
+    # First-class relational metadata (S-2 in ORDER_LIFECYCLE_AUDIT.md) --
+    # purely additive, populated at creation time going forward alongside
+    # the existing NXS_EXIT_{position_id}_{leg} client_order_id convention,
+    # which remains the actual matching/parsing path everywhere (e.g.
+    # OrderManager._leg_from_client_order_id, guard_naked_positions) --
+    # this does NOT change fill-matching logic. The point is to stop new
+    # code from needing to regex-parse a string to answer "what leg/OCO
+    # group is this order" -- 'ENTRY' for a position-opening order, 'SL'/
+    # 'TP' for a bracket leg, or an ExitReason value (e.g. 'manual',
+    # 'timeout') for a flatten/close order. NULL for every order created
+    # before this column existed.
+    leg = Column(String(20), nullable=True)
+
+    # Shared identifier linking a position's SL and TP legs together (the
+    # same "pos-{position_id}" string already passed to place_order's
+    # oco_group parameter for PaperBrokerClient's own OCO simulation --
+    # see execution/brokers/paper_broker.py) -- now persisted rather than
+    # only living transiently in memory during placement. NULL for an
+    # entry order or a flatten/close order, neither of which has a
+    # sibling leg to group with.
+    oco_group_id = Column(String(50), nullable=True, index=True)
+
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)

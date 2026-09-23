@@ -1,3 +1,4 @@
+import hmac
 import ipaddress
 from typing import AsyncGenerator
 
@@ -100,6 +101,10 @@ async def verify_api_key(request: Request):
         )
 
     provided = request.headers.get("X-API-Key")
-    if provided != settings.INTERNAL_API_KEY:
+    # Constant-time comparison -- a plain `!=` short-circuits on the first
+    # mismatched byte, which leaks (via response timing) how many leading
+    # characters of a guess were correct. Low real-world risk for a
+    # LAN-only internal tool, but the fix is free.
+    if provided is None or not hmac.compare_digest(provided, settings.INTERNAL_API_KEY):
         logger.warning(f"Rejected request with invalid/missing API key from {request.client.host if request.client else 'unknown'}")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing API key.")
