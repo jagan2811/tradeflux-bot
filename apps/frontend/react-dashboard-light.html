@@ -484,7 +484,7 @@
         };
 
         // --- HEADER W/ THEME TOGGLE ---
-        const Header = ({ onKillModalOpen, onOpenMobileMenu, theme, toggleTheme, logs, unreadAlerts, onClearUnread, onViewAllLogs, killSwitchActive, tradingMode, marketDataAgeSeconds }) => {
+        const Header = ({ onKillModalOpen, onOpenMobileMenu, theme, toggleTheme, logs, unreadAlerts, onClearUnread, onViewAllLogs, killSwitchActive, tradingMode, marketDataAgeSeconds, latencyMs }) => {
             // Past this many seconds since the last tick, treat market
             // data as stale enough to call out -- comfortably above the
             // WS adapters' own 5s reconnect-retry cadence, so a single
@@ -520,7 +520,7 @@
                         </div>
                         <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
                             <div className="hidden md:flex items-center gap-4 text-xs mr-2">
-                                <div><div className="text-slate-500 dark:text-zinc-500">Latency</div><div className="text-slate-800 dark:text-zinc-300 font-mono">24ms</div></div>
+                                <div><div className="text-slate-500 dark:text-zinc-500">Latency</div><div className="text-slate-800 dark:text-zinc-300 font-mono">{latencyMs != null ? `${latencyMs}ms` : '—'}</div></div>
                                 <div><div className="text-slate-500 dark:text-zinc-500">Time (UTC)</div><div className="text-slate-800 dark:text-zinc-300 font-mono">{time}</div></div>
                             </div>
                             <button
@@ -5378,11 +5378,21 @@
             // trading engine's own logs, with no indicator in the UI a
             // WS reconnect loop was silently leaving prices frozen.
             const [marketDataAgeSeconds, setMarketDataAgeSeconds] = useState(null);
+            // Real round-trip time of the /api/health poll itself -- the
+            // header's "Latency" figure used to be a hardcoded "24ms" that
+            // never changed no matter what was actually happening, sitting
+            // right next to genuinely-live indicators (API Connected, Time
+            // UTC) in a way that made it look like real telemetry. This
+            // reuses the SAME poll those already-live indicators come from
+            // rather than adding a second one just to measure timing.
+            const [latencyMs, setLatencyMs] = useState(null);
             const refreshKillSwitchState = async () => {
+                const startedAt = performance.now();
                 try {
                     const res = await fetch('http://localhost:8000/api/health');
                     if (res.ok) {
                         const data = await res.json();
+                        setLatencyMs(Math.round(performance.now() - startedAt));
                         setKillSwitchActive(!!data.kill_switch_active);
                         if (data.trading_mode) setTradingMode(data.trading_mode);
                         setMarketDataAgeSeconds(
@@ -5571,6 +5581,7 @@
                             killSwitchActive={killSwitchActive}
                             tradingMode={tradingMode}
                             marketDataAgeSeconds={marketDataAgeSeconds}
+                            latencyMs={latencyMs}
                         />
                         <MarketTicker
                             prices={prices}
