@@ -1326,12 +1326,11 @@ async def get_recent_trades(session: AsyncSession = Depends(get_db_session), bot
     the current mark price and its P&L is unrealized rather than realized.
     """
     try:
-        # 1000 comfortably covers the fleet's full history at its current
-        # pace (a few hundred positions total) -- raised from 20, which
-        # only ever showed the dashboard's last handful of trades and made
-        # the "Recent Trades" widget's own pagination controls pointless
-        # (nothing to page through beyond what already fit on one page).
-        limit = 200 if bot_id is not None else 1000
+        # The dashboard's Trade History widget wants genuinely ALL trades
+        # (it paginates client-side, same pattern as the Orders tab) --
+        # no LIMIT at all for the fleet-wide view. A bot-scoped request
+        # (Bot Center's "View Details") still caps at 200; that popup was
+        # never meant to page through a single bot's entire history.
         query = """
             SELECT p.id, p.bot_id, p.strategy_id, p.symbol, p.side, p.size, p.avg_entry_price,
                    p.realized_pnl, p.status, p.opened_at, p.closed_at,
@@ -1342,11 +1341,16 @@ async def get_recent_trades(session: AsyncSession = Depends(get_db_session), bot
                AND exit_order.status = 'FILLED'
                AND exit_order.client_order_id LIKE 'NXS_EXIT_%'
         """
-        params = {"limit": limit}
+        params = {}
         if bot_id is not None:
             query += " WHERE p.bot_id = :bot_id"
             params["bot_id"] = bot_id
-        query += " ORDER BY p.opened_at DESC LIMIT :limit"
+        # Most recent first, by when the trade was OPENED -- matches the
+        # widget's default sort (a still-open position sorts by opened_at
+        # too, since it has no closed_at yet).
+        query += " ORDER BY p.opened_at DESC"
+        if bot_id is not None:
+            query += " LIMIT 200"
 
         result = await session.execute(text(query), params)
         rows = result.mappings().fetchall()
