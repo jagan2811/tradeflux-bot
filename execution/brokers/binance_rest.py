@@ -122,6 +122,10 @@ class BinanceRestClient:
         # rounding for you.
         self._symbol_filters: Dict[str, tuple] = {}
 
+        # (value, monotonic_timestamp) -- see get_total_margin_balance_usd's
+        # TTL cache. None until the first successful call.
+        self._equity_cache: Optional[tuple] = None
+
         if not self.api_key:
             logger.warning(
                 "BINANCE_API_KEY is not set. All signed requests will be rejected "
@@ -575,6 +579,15 @@ class BinanceRestClient:
     # no ticker lookup needed for these.
     _USD_STABLES = {"USDT", "USDC", "BUSD", "FDUSD", "DAI"}
 
+    # How long a get_total_margin_balance_usd() result is reused before
+    # re-fetching -- see that method's docstring for why this exists.
+    # 5% daily drawdown doesn't need sub-10-second granularity to protect
+    # capital, and this number is shared by every caller (a cache hit
+    # anywhere satisfies everyone until it expires), so this bounds the
+    # REAL worst-case call rate to this endpoint regardless of how many
+    # callers exist or how often each one asks.
+    _EQUITY_CACHE_TTL_SECONDS = 10.0
+
     async def get_total_margin_balance_usd(self) -> float:
         """
         The account's real cross-asset equity in USD, matching what
@@ -588,7 +601,25 @@ class BinanceRestClient:
         while the account's real combined balance was ~$10,797. This sums
         every asset explicitly instead, pricing non-stable assets off
         their own <ASSET>USDT ticker.
+
+        Cached for _EQUITY_CACHE_TTL_SECONDS: this now backs every
+        risk-critical equity read (monitor_loop's drawdown check every
+        MONITOR_LOOP_INTERVAL_SECONDS=5s, TradingEngine's dynamic-sizing
+        snapshot every 60s, the dashboard's /api/portfolio/summary poll
+        every 15s from every open tab), and each call costs two real,
+        moderately-heavy Binance requests (/fapi/v2/balance +
+        /fapi/v1/ticker/price, the latter returning every symbol's
+        price). Confirmed live: monitor_loop's 5s cadence alone drove
+        this to a 429 rate-limit warning shortly after that equity fix
+        shipped -- this was previously a pure local DB read with no
+        Binance call at all. The cache means every one of those callers
+        shares the same fetch instead of each driving its own.
         """
+        if self._equity_cache is not None:
+            cached_value, cached_at = self._equity_cache
+            if time.monotonic() - cached_at < self._EQUITY_CACHE_TTL_SECONDS:
+                return cached_value
+
         balances = await self._request("GET", "/fapi/v2/balance", {}, retryable=True)
         prices = await self._request("GET", "/fapi/v1/ticker/price", {}, signed=False, retryable=True)
         price_by_symbol = {p["symbol"]: float(p["price"]) for p in prices}
@@ -607,6 +638,8 @@ class BinanceRestClient:
                 logger.warning(f"No USDT ticker for margin asset {asset}; excluding ${value:.4f} from total equity")
                 continue
             total_usd += value * price
+
+        self._equity_cache = (total_usd, time.monotonic())
         return total_usd
 
     async def get_real_equity_usd(self) -> float:

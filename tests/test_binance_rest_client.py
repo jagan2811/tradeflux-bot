@@ -245,3 +245,59 @@ async def test_get_open_orders_survives_algo_book_failure(monkeypatch):
 
     assert len(result) == 1
     assert result[0]["clientOrderId"] == "x"
+
+
+async def test_total_margin_balance_usd_is_cached_within_ttl(monkeypatch):
+    """
+    Regression: get_total_margin_balance_usd() backs every risk-critical
+    equity read (monitor_loop's drawdown check every 5s, the dashboard's
+    portfolio poll, TradingEngine's dynamic-sizing snapshot), each of
+    which used to trigger two real Binance requests per call -- confirmed
+    live, this drove a 429 rate-limit warning shortly after the equity
+    fix that introduced it shipped. A second call within the TTL must
+    reuse the cached result instead of hitting Binance again.
+    """
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if request.url.path == "/fapi/v2/balance":
+            return httpx.Response(200, json=[{"asset": "USDT", "crossWalletBalance": "100.0", "crossUnPnl": "0.0"}])
+        return httpx.Response(200, json=[])
+
+    client = _client_with_transport(handler)
+    first = await client.get_total_margin_balance_usd()
+    second = await client.get_total_margin_balance_usd()
+
+    assert first == pytest.approx(100.0)
+    assert second == pytest.approx(100.0)
+    assert calls["n"] == 2, "the second call must be served from cache, not two more real requests"
+
+
+async def test_total_margin_balance_usd_refetches_after_ttl_expires(monkeypatch):
+    """Once the cache entry is older than the TTL, the next call must hit
+    Binance again rather than serving a stale balance forever."""
+    balances = [
+        [{"asset": "USDT", "crossWalletBalance": "100.0", "crossUnPnl": "0.0"}],
+        [{"asset": "USDT", "crossWalletBalance": "150.0", "crossUnPnl": "0.0"}],
+    ]
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fapi/v2/balance":
+            idx = min(calls["n"], len(balances) - 1)
+            return httpx.Response(200, json=balances[idx])
+        return httpx.Response(200, json=[])
+
+    client = _client_with_transport(handler)
+
+    fake_now = {"t": 1000.0}
+    monkeypatch.setattr("execution.brokers.binance_rest.time.monotonic", lambda: fake_now["t"])
+
+    first = await client.get_total_margin_balance_usd()
+    calls["n"] += 1
+    fake_now["t"] += client._EQUITY_CACHE_TTL_SECONDS + 1  # advance past the TTL
+    second = await client.get_total_margin_balance_usd()
+
+    assert first == pytest.approx(100.0)
+    assert second == pytest.approx(150.0), "a stale cache entry must not be served past its TTL"
