@@ -168,28 +168,26 @@ class RiskLimitsPayload(BaseModel):
     # How many positions may be open across ALL bots at once
     # (RiskEngine.validate_portfolio_exposure) -- a new entry is blocked
     # once this many are already open, regardless of which bot/strategy
-    # generated the signal. Capped at 20 to match the Risk tab's dial
-    # (deliberately tightened from an earlier, much larger cap) -- note
-    # this sits below core/config/settings.py's own MAX_CONCURRENT_POSITIONS
-    # fallback default (40, raised historically for a much larger bot
-    # roster), so the first save from this dashboard control will lower
-    # the live limit the next time trading_engine.py polls it.
-    max_concurrent_positions: int = Field(ge=1, le=20)
-    # Fraction 0-1 (e.g. 0.50 = 50%) of tradeable capacity (equity_baseline
+    # generated the signal. Bounded 1-100 to match the Risk tab's dial.
+    max_concurrent_positions: int = Field(ge=1, le=100)
+    # Fraction 0-1 (e.g. 0.05 = 5%) of tradeable capacity (equity_baseline
     # x leverage) that may be committed across all open positions combined
     # -- "how much margin to use" as a portfolio-wide ceiling, independent
     # of the per-order cap (MAX_NOTIONAL_PER_ORDER_PCT, not dashboard-
-    # editable). Capped at 1.0 (100% of capacity) -- beyond that isn't
-    # "more margin," it's no margin buffer left at all.
-    max_aggregate_notional_pct: float = Field(gt=0.0, le=1.0)
+    # editable). Bounded 1-30% to match the Risk tab's dial -- note this
+    # sits below core/config/settings.py's own MAX_AGGREGATE_NOTIONAL_PCT
+    # fallback default (0.50), so the first save from this dashboard
+    # control will lower the live limit the next time trading_engine.py
+    # polls it.
+    max_aggregate_notional_pct: float = Field(ge=0.01, le=0.30)
     # Fraction 0-1 (e.g. 0.05 = 5%) of the day's starting equity baseline
     # that may be lost before monitor_loop.py's _check_global_drawdown
     # trips the emergency kill switch and flattens every open position.
-    # Bounded 1-20% to match the Risk tab's dial -- below 1% the switch
-    # would trip on ordinary noise, above 20% it stops being an "emergency"
+    # Bounded 1-30% to match the Risk tab's dial -- below 1% the switch
+    # would trip on ordinary noise, above 30% it stops being an "emergency"
     # threshold. Falls back to core/config/settings.py's own
     # MAX_DAILY_DRAWDOWN_PCT (0.05) until a value is saved here.
-    max_daily_drawdown_pct: float = Field(ge=0.01, le=0.20)
+    max_daily_drawdown_pct: float = Field(ge=0.01, le=0.30)
 
 class DynamicSizingPayload(BaseModel):
     enabled: bool

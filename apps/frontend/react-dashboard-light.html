@@ -3768,8 +3768,8 @@
             // _poll_risk_limits, which mirrors the confidence-slider bridge.
             const [maxTrades, setMaxTrades] = useState(10);
             const [savedMaxTrades, setSavedMaxTrades] = useState(10);
-            const [maxMarginPct, setMaxMarginPct] = useState(50);
-            const [savedMaxMarginPct, setSavedMaxMarginPct] = useState(50);
+            const [maxMarginPct, setMaxMarginPct] = useState(5);
+            const [savedMaxMarginPct, setSavedMaxMarginPct] = useState(5);
             // Kill switch drawdown trigger -- whole percent (1-20), fraction
             // 0-1 as stored/served by the API. See monitor_loop.py's
             // _check_global_drawdown, which reads this same system_settings
@@ -3821,17 +3821,17 @@
                         const res = await fetch('http://localhost:8000/api/settings/risk-limits');
                         if (res.ok) {
                             const data = await res.json();
-                            // Clamped to the tank's 1-20 range -- a value
+                            // Clamped to each tank's own range -- a value
                             // saved before that range was introduced (the
-                            // backend's own fallback default is 40) would
-                            // otherwise overflow the fill past 100%.
-                            const trades = Math.max(1, Math.min(20, data.max_concurrent_positions));
+                            // backend's own fallback default for trades is
+                            // 40) would otherwise overflow the fill past 100%.
+                            const trades = Math.max(1, Math.min(100, data.max_concurrent_positions));
                             setMaxTrades(trades);
                             setSavedMaxTrades(trades);
-                            const pct = Math.round(data.max_aggregate_notional_pct * 100);
+                            const pct = Math.max(1, Math.min(30, Math.round(data.max_aggregate_notional_pct * 100)));
                             setMaxMarginPct(pct);
                             setSavedMaxMarginPct(pct);
-                            const drawdownPct = Math.max(1, Math.min(20, Math.round(data.max_daily_drawdown_pct * 100)));
+                            const drawdownPct = Math.max(1, Math.min(30, Math.round(data.max_daily_drawdown_pct * 100)));
                             setKillSwitchPct(drawdownPct);
                             setSavedKillSwitchPct(drawdownPct);
                         }
@@ -4104,10 +4104,10 @@
                                 </div>
                                 <div className="flex items-stretch gap-2">
                                     <div className="flex flex-col justify-between text-[10px] text-slate-400 dark:text-zinc-500 font-mono py-0.5">
-                                        <span>20</span><span>10</span><span>1</span>
+                                        <span>100</span><span>50</span><span>1</span>
                                     </div>
                                     <LiquidTank
-                                        value={maxTrades} min={1} max={20} height={150} width={48}
+                                        value={maxTrades} min={1} max={100} height={150} width={48}
                                         fillColor="linear-gradient(180deg, rgba(37,99,235,.55), rgba(37,99,235,.92))"
                                         glowColor="rgba(37,99,235,.4)"
                                         disabled={isRiskLimitsLoading || isRiskLimitsSaving}
@@ -4122,16 +4122,16 @@
                             <div className="flex flex-col items-center gap-3">
                                 <div className="text-center">
                                     <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300">Max Margin Utilization</h3>
-                                    <span className="block text-2xl font-black number mt-1" style={{ color: isRiskLimitsLoading ? undefined : marginFillColor(maxMarginPct) }}>{isRiskLimitsLoading ? '...' : `${maxMarginPct}%`}</span>
+                                    <span className="block text-2xl font-black number mt-1" style={{ color: isRiskLimitsLoading ? undefined : marginFillColor(((maxMarginPct - 1) / 29) * 100) }}>{isRiskLimitsLoading ? '...' : `${maxMarginPct}%`}</span>
                                 </div>
                                 <div className="flex items-stretch gap-2">
                                     <div className="flex flex-col justify-between text-[10px] text-slate-400 dark:text-zinc-500 font-mono py-0.5">
-                                        <span>100%</span><span>50%</span><span>5%</span>
+                                        <span>30%</span><span>15%</span><span>1%</span>
                                     </div>
                                     <LiquidTank
-                                        value={maxMarginPct} min={5} max={100} step={5} height={150} width={48}
-                                        fillColor={marginFillColor(maxMarginPct)}
-                                        glowColor={marginFillColor(maxMarginPct)}
+                                        value={maxMarginPct} min={1} max={30} step={1} height={150} width={48}
+                                        fillColor={marginFillColor(((maxMarginPct - 1) / 29) * 100)}
+                                        glowColor={marginFillColor(((maxMarginPct - 1) / 29) * 100)}
                                         disabled={isRiskLimitsLoading || isRiskLimitsSaving}
                                         ariaLabel="Max margin utilization"
                                         onChange={setMaxMarginPct}
@@ -4144,16 +4144,16 @@
                             <div className="flex flex-col items-center gap-3">
                                 <div className="text-center">
                                     <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300">Max Daily Drawdown</h3>
-                                    <span className="block text-2xl font-black number mt-1" style={{ color: isRiskLimitsLoading ? undefined : marginFillColor(((killSwitchPct - 1) / 19) * 100) }}>{isRiskLimitsLoading ? '...' : `${killSwitchPct}%`}</span>
+                                    <span className="block text-2xl font-black number mt-1" style={{ color: isRiskLimitsLoading ? undefined : marginFillColor(((killSwitchPct - 1) / 29) * 100) }}>{isRiskLimitsLoading ? '...' : `${killSwitchPct}%`}</span>
                                 </div>
                                 <div className="flex items-stretch gap-2">
                                     <div className="flex flex-col justify-between text-[10px] text-slate-400 dark:text-zinc-500 font-mono py-0.5">
-                                        <span>20%</span><span>10%</span><span>1%</span>
+                                        <span>30%</span><span>15%</span><span>1%</span>
                                     </div>
                                     <LiquidTank
-                                        value={killSwitchPct} min={1} max={20} step={1} height={150} width={48}
-                                        fillColor={marginFillColor(((killSwitchPct - 1) / 19) * 100)}
-                                        glowColor={marginFillColor(((killSwitchPct - 1) / 19) * 100)}
+                                        value={killSwitchPct} min={1} max={30} step={1} height={150} width={48}
+                                        fillColor={marginFillColor(((killSwitchPct - 1) / 29) * 100)}
+                                        glowColor={marginFillColor(((killSwitchPct - 1) / 29) * 100)}
                                         disabled={isRiskLimitsLoading || isRiskLimitsSaving}
                                         ariaLabel="Max daily drawdown before kill switch triggers"
                                         onChange={setKillSwitchPct}
