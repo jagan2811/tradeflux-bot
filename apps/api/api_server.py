@@ -116,6 +116,11 @@ _STRATEGY_PARAM_FIELDS = {
         "macd_fast", "macd_slow", "macd_signal", "rsi_overbought", "rsi_oversold",
         "atr_period", "atr_stop_mult", "target_roi_pct", "min_risk_reward",
     },
+    "GOAL_HUNTER_TRAILING_V1": {
+        "ema_period", "rsi_period", "adx_period", "adx_threshold",
+        "macd_fast", "macd_slow", "macd_signal", "rsi_overbought", "rsi_oversold",
+        "atr_period", "atr_stop_mult", "target_roi_pct", "min_risk_reward",
+    },
 }
 
 # --- PYDANTIC MODELS ---
@@ -603,6 +608,7 @@ _STRATEGY_NAME_PREFIX = {
     "ATR_BREAKOUT_V1":    "ATR Breakout",
     "CONFLUENCE_V1":      "Confluence",
     "GOAL_HUNTER_V1":     "Goal Hunter",
+    "GOAL_HUNTER_TRAILING_V1": "Goal Hunter - Trailing Stop-Loss",
 }
 _BADGE_PALETTE = [
     "bg-fuchsia-500", "bg-lime-600", "bg-rose-500", "bg-violet-600",
@@ -668,17 +674,30 @@ async def create_bot(
         strategy_params=strategy_params or None,
     )
 
+    # GOAL_HUNTER_TRAILING_V1's whole design point is letting a winner run
+    # via a ratcheting stop-loss instead of GoalHunterStrategy's fixed ROI
+    # target (see strategies/goal_hunter_trailing_strategy.py) -- force
+    # trailing_stop_enabled on at creation so it works out of the box,
+    # rather than silently doing nothing until the user finds the toggle
+    # in Bot Settings. It's inert unless stop_loss_enabled is also True
+    # (the trailing ratchet needs the position's current stop-loss as its
+    # baseline -- see TradingEngine._poll_trailing_stops), which the
+    # Create Bot form already defaults to True.
+    trailing_stop_enabled = strategy_id == "GOAL_HUNTER_TRAILING_V1"
+
     await session.execute(text("""
         INSERT INTO bot_configs
             (bot_id, investment_amount, grid_lower, grid_upper, grids,
-             stop_loss_pct, stop_loss_enabled, take_profit_pct, auto_compound, leverage, max_hold_minutes)
-        VALUES (:id, :inv, :gl, :gu, :g, :sl, :sle, :tp, :ac, :lev, :mhm)
+             stop_loss_pct, stop_loss_enabled, take_profit_pct, auto_compound, leverage, max_hold_minutes,
+             trailing_stop_enabled, trailing_stop_activation_pct, trailing_stop_distance_pct)
+        VALUES (:id, :inv, :gl, :gu, :g, :sl, :sle, :tp, :ac, :lev, :mhm, :tse, :tsa, :tsd)
     """), {
         "id": bot.id, "inv": payload.investment_amount,
         "gl": grid_lower, "gu": grid_upper, "g": payload.grids,
         "sl": payload.stop_loss_pct, "sle": payload.stop_loss_enabled, "tp": payload.take_profit_pct,
         "ac": payload.auto_compound, "lev": payload.leverage,
         "mhm": payload.max_hold_minutes,
+        "tse": trailing_stop_enabled, "tsa": 1.0, "tsd": 0.5,
     })
     # New bots start Paused, never Running -- a newly created bot's
     # settings haven't been reviewed yet, so nothing should trade until
@@ -763,6 +782,7 @@ _STRATEGY_DESCRIPTIONS = {
     "ATR_BREAKOUT_V1":    "Volatility Breakout (Donchian + ATR)",
     "CONFLUENCE_V1":      "Multi-Indicator Confluence (EMA + MACD + ADX + RSI)",
     "GOAL_HUNTER_V1":     "Leveraged Fixed-ROI Target (Confluence Entry + ATR Stop)",
+    "GOAL_HUNTER_TRAILING_V1": "Confluence Entry + ATR Stop + Trailing Stop-Loss (No Fixed Target)",
 }
 
 @app.get("/api/strategies/summary")

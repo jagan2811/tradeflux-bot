@@ -13,6 +13,7 @@ from strategies.volume_breakout_strategy import VolumeBreakoutStrategy
 from strategies.atr_breakout_strategy import ATRBreakoutStrategy
 from strategies.confluence_strategy import TrendConfluenceStrategy
 from strategies.goal_hunter_strategy import GoalHunterStrategy
+from strategies.goal_hunter_trailing_strategy import GoalHunterTrailingStrategy
 from core.exceptions import ConfigurationError
 
 
@@ -20,19 +21,20 @@ class StrategyRegistry:
     """Registry pattern to dynamically load and instantiate strategies by name."""
 
     _strategies: Dict[str, Type[BaseStrategy]] = {
-        "EMA_CROSS_V1":        EMACrossStrategy,
-        "SCALPER_PRO_V1":      ScalpingStrategy,
-        "GRID_V1":             GridStrategy,
-        "BOLLINGER_V1":        BollingerBandsStrategy,
-        "MACD_CROSS_V1":       MACDCrossStrategy,
-        "VWAP_REVERSION_V1":   VWAPReversionStrategy,
-        "VWAP_SCALP_V1":       VWAPScalpStrategy,
-        "VWAP_BOUNCE_V1":      VWAPBounceStrategy,
-        "ADX_TREND_V1":        ADXTrendStrategy,
-        "VOLUME_BREAKOUT_V1":  VolumeBreakoutStrategy,
-        "ATR_BREAKOUT_V1":     ATRBreakoutStrategy,
-        "CONFLUENCE_V1":       TrendConfluenceStrategy,
-        "GOAL_HUNTER_V1":      GoalHunterStrategy,
+        "EMA_CROSS_V1":            EMACrossStrategy,
+        "SCALPER_PRO_V1":          ScalpingStrategy,
+        "GRID_V1":                 GridStrategy,
+        "BOLLINGER_V1":            BollingerBandsStrategy,
+        "MACD_CROSS_V1":           MACDCrossStrategy,
+        "VWAP_REVERSION_V1":       VWAPReversionStrategy,
+        "VWAP_SCALP_V1":           VWAPScalpStrategy,
+        "VWAP_BOUNCE_V1":          VWAPBounceStrategy,
+        "ADX_TREND_V1":            ADXTrendStrategy,
+        "VOLUME_BREAKOUT_V1":      VolumeBreakoutStrategy,
+        "ATR_BREAKOUT_V1":         ATRBreakoutStrategy,
+        "CONFLUENCE_V1":           TrendConfluenceStrategy,
+        "GOAL_HUNTER_V1":          GoalHunterStrategy,
+        "GOAL_HUNTER_TRAILING_V1": GoalHunterTrailingStrategy,
     }
 
     @classmethod
