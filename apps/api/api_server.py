@@ -143,7 +143,11 @@ class BotSettingsPayload(BaseModel):
     trailing_stop_activation_pct: float = 1.0
     trailing_stop_distance_pct: float = 0.5
 
+# In-memory only (not DB-backed) -- reset to empty on every api_server.py
+# restart. Rolling window of the most recent signals across all bots, for
+# the dashboard's Live Signals feed and its sidebar badge count.
 RECENT_SIGNALS = []
+RECENT_SIGNALS_MAX = 100
 
 class SignalPayload(BaseModel):
     symbol: str
@@ -317,7 +321,7 @@ async def receive_internal_signal(payload: SignalPayload):
         "traded":    payload.traded,
     }
     RECENT_SIGNALS.insert(0, signal_data)
-    if len(RECENT_SIGNALS) > 30:
+    if len(RECENT_SIGNALS) > RECENT_SIGNALS_MAX:
         RECENT_SIGNALS.pop()
     return {"status": "broadcasted"}
 
