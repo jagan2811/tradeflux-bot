@@ -182,6 +182,14 @@ class RiskLimitsPayload(BaseModel):
     # editable). Capped at 1.0 (100% of capacity) -- beyond that isn't
     # "more margin," it's no margin buffer left at all.
     max_aggregate_notional_pct: float = Field(gt=0.0, le=1.0)
+    # Fraction 0-1 (e.g. 0.05 = 5%) of the day's starting equity baseline
+    # that may be lost before monitor_loop.py's _check_global_drawdown
+    # trips the emergency kill switch and flattens every open position.
+    # Bounded 1-20% to match the Risk tab's dial -- below 1% the switch
+    # would trip on ordinary noise, above 20% it stops being an "emergency"
+    # threshold. Falls back to core/config/settings.py's own
+    # MAX_DAILY_DRAWDOWN_PCT (0.05) until a value is saved here.
+    max_daily_drawdown_pct: float = Field(ge=0.01, le=0.20)
 
 class DynamicSizingPayload(BaseModel):
     enabled: bool
@@ -1062,12 +1070,13 @@ async def get_risk_limits(
     cfg:     Settings     = Depends(get_current_settings),
 ):
     result = await session.execute(
-        text("SELECT key, value FROM system_settings WHERE key IN ('max_concurrent_positions', 'max_aggregate_notional_pct')")
+        text("SELECT key, value FROM system_settings WHERE key IN ('max_concurrent_positions', 'max_aggregate_notional_pct', 'max_daily_drawdown_pct')")
     )
     rows = {r[0]: r[1] for r in result.fetchall()}
     return {
         "max_concurrent_positions": int(rows["max_concurrent_positions"]) if "max_concurrent_positions" in rows else cfg.MAX_CONCURRENT_POSITIONS,
         "max_aggregate_notional_pct": float(rows["max_aggregate_notional_pct"]) if "max_aggregate_notional_pct" in rows else cfg.MAX_AGGREGATE_NOTIONAL_PCT,
+        "max_daily_drawdown_pct": float(rows["max_daily_drawdown_pct"]) if "max_daily_drawdown_pct" in rows else cfg.MAX_DAILY_DRAWDOWN_PCT,
     }
 
 @app.post("/api/settings/risk-limits", dependencies=[Depends(verify_api_key)])
@@ -1077,7 +1086,10 @@ async def set_risk_limits(
 ):
     # trading_engine.py polls this table every 5s (same bridge pattern as
     # the kill switch / min-signal-confidence) so both values take effect
-    # live on the running RiskEngine instance, no restart needed.
+    # live on the running RiskEngine instance, no restart needed. The
+    # drawdown threshold is picked up even faster -- monitor_loop.py's
+    # _check_global_drawdown reads it fresh on every one of its own
+    # MONITOR_LOOP_INTERVAL_SECONDS ticks.
     await session.execute(text("""
         INSERT INTO system_settings (key, value) VALUES ('max_concurrent_positions', :mcp)
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
@@ -1086,15 +1098,21 @@ async def set_risk_limits(
         INSERT INTO system_settings (key, value) VALUES ('max_aggregate_notional_pct', :man)
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
     """), {"man": payload.max_aggregate_notional_pct})
+    await session.execute(text("""
+        INSERT INTO system_settings (key, value) VALUES ('max_daily_drawdown_pct', :mdd)
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+    """), {"mdd": payload.max_daily_drawdown_pct})
     await session.commit()
     logger.info(
         f"Risk limits updated: max_concurrent_positions={payload.max_concurrent_positions}, "
-        f"max_aggregate_notional_pct={payload.max_aggregate_notional_pct:.0%}"
+        f"max_aggregate_notional_pct={payload.max_aggregate_notional_pct:.0%}, "
+        f"max_daily_drawdown_pct={payload.max_daily_drawdown_pct:.0%}"
     )
     return {
         "status": "success",
         "max_concurrent_positions": payload.max_concurrent_positions,
         "max_aggregate_notional_pct": payload.max_aggregate_notional_pct,
+        "max_daily_drawdown_pct": payload.max_daily_drawdown_pct,
     }
 
 @app.get("/api/settings/dynamic-sizing")

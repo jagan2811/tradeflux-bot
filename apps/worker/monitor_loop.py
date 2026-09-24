@@ -82,17 +82,28 @@ class SystemMonitor:
                 if baseline <= 0:
                     return
 
+                # Dashboard-editable (Risk tab's "Max Daily Drawdown" pill,
+                # POST /api/settings/risk-limits) -- read fresh every tick so
+                # a change takes effect within one MONITOR_LOOP_INTERVAL_SECONDS,
+                # no restart needed. Falls back to the static .env default
+                # until a value has ever been saved from the dashboard.
+                limit_row = await session.execute(
+                    text("SELECT value FROM system_settings WHERE key = 'max_daily_drawdown_pct'")
+                )
+                limit_val = limit_row.scalar()
+                max_drawdown_pct = float(limit_val) if limit_val is not None else settings.MAX_DAILY_DRAWDOWN_PCT
+
                 drawdown_pct = (baseline - current_equity) / baseline
-                if drawdown_pct >= settings.MAX_DAILY_DRAWDOWN_PCT:
+                if drawdown_pct >= max_drawdown_pct:
                     logger.critical(
                         f"Daily drawdown breached: {drawdown_pct * 100:.2f}% "
-                        f"(baseline=${baseline:,.2f}, current=${current_equity:,.2f}). Activating kill switch!"
+                        f"(limit {max_drawdown_pct * 100:.0f}%, baseline=${baseline:,.2f}, current=${current_equity:,.2f}). Activating kill switch!"
                     )
                     await self._set_kill_switch_flag(session, active=True)
                 else:
                     logger.debug(
                         f"Drawdown check OK: {drawdown_pct * 100:.2f}% "
-                        f"(limit {settings.MAX_DAILY_DRAWDOWN_PCT * 100:.0f}%, equity=${current_equity:,.2f})"
+                        f"(limit {max_drawdown_pct * 100:.0f}%, equity=${current_equity:,.2f})"
                     )
         except Exception as e:
             logger.error(f"Error checking global drawdown: {e}")

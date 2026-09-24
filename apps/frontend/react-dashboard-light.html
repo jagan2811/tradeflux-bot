@@ -3770,6 +3770,12 @@
             const [savedMaxTrades, setSavedMaxTrades] = useState(10);
             const [maxMarginPct, setMaxMarginPct] = useState(50);
             const [savedMaxMarginPct, setSavedMaxMarginPct] = useState(50);
+            // Kill switch drawdown trigger -- whole percent (1-20), fraction
+            // 0-1 as stored/served by the API. See monitor_loop.py's
+            // _check_global_drawdown, which reads this same system_settings
+            // key fresh on every tick.
+            const [killSwitchPct, setKillSwitchPct] = useState(5);
+            const [savedKillSwitchPct, setSavedKillSwitchPct] = useState(5);
             const [isRiskLimitsLoading, setIsRiskLimitsLoading] = useState(true);
             const [isRiskLimitsSaving, setIsRiskLimitsSaving] = useState(false);
 
@@ -3825,6 +3831,9 @@
                             const pct = Math.round(data.max_aggregate_notional_pct * 100);
                             setMaxMarginPct(pct);
                             setSavedMaxMarginPct(pct);
+                            const drawdownPct = Math.max(1, Math.min(20, Math.round(data.max_daily_drawdown_pct * 100)));
+                            setKillSwitchPct(drawdownPct);
+                            setSavedKillSwitchPct(drawdownPct);
                         }
                     } catch (err) {
                         console.error("Risk limits API error:", err);
@@ -3873,8 +3882,8 @@
                 return () => clearInterval(dynamicSizingInterval);
             }, []);
 
-            const saveRiskLimits = async (trades, marginPct) => {
-                if (trades === savedMaxTrades && marginPct === savedMaxMarginPct) return;
+            const saveRiskLimits = async (trades, marginPct, drawdownPct) => {
+                if (trades === savedMaxTrades && marginPct === savedMaxMarginPct && drawdownPct === savedKillSwitchPct) return;
                 setIsRiskLimitsSaving(true);
                 try {
                     const res = await fetch('http://localhost:8000/api/settings/risk-limits', {
@@ -3883,25 +3892,30 @@
                         body: JSON.stringify({
                             max_concurrent_positions: trades,
                             max_aggregate_notional_pct: marginPct / 100,
+                            max_daily_drawdown_pct: drawdownPct / 100,
                         }),
                     });
                     if (res.ok) {
                         setSavedMaxTrades(trades);
                         setSavedMaxMarginPct(marginPct);
-                        showToast(`Risk limits updated: ${trades} max concurrent trades, ${marginPct}% max margin — live within 5s`);
+                        setSavedKillSwitchPct(drawdownPct);
+                        showToast(`Risk limits updated: ${trades} max concurrent trades, ${marginPct}% max margin, ${drawdownPct}% kill switch — live within 5s`);
                     } else if (res.status === 401 || res.status === 403) {
                         showToast('Failed to save: set the Internal API Key first (top-right key icon).');
                         setMaxTrades(savedMaxTrades);
                         setMaxMarginPct(savedMaxMarginPct);
+                        setKillSwitchPct(savedKillSwitchPct);
                     } else {
                         showToast('Failed to save risk limits');
                         setMaxTrades(savedMaxTrades);
                         setMaxMarginPct(savedMaxMarginPct);
+                        setKillSwitchPct(savedKillSwitchPct);
                     }
                 } catch (err) {
                     showToast('Error connecting to API');
                     setMaxTrades(savedMaxTrades);
                     setMaxMarginPct(savedMaxMarginPct);
+                    setKillSwitchPct(savedKillSwitchPct);
                 } finally {
                     setIsRiskLimitsSaving(false);
                 }
@@ -4082,7 +4096,7 @@
                     <div className="panel rounded-xl p-5 space-y-5 mt-0!">
                         <h2 className="text-sm font-bold text-slate-900 dark:text-white border-b border-slate-200 dark:border-zinc-800 pb-3">Position &amp; Margin Limits</h2>
 
-                        <div className="grid grid-cols-2 gap-4">
+                        <div className="grid grid-cols-3 gap-4">
                             <div className="flex flex-col items-center gap-3">
                                 <div className="text-center">
                                     <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300">Max Concurrent Trades</h3>
@@ -4099,7 +4113,7 @@
                                         disabled={isRiskLimitsLoading || isRiskLimitsSaving}
                                         ariaLabel="Max concurrent trades"
                                         onChange={setMaxTrades}
-                                        onCommit={(v) => saveRiskLimits(v, maxMarginPct)}
+                                        onCommit={(v) => saveRiskLimits(v, maxMarginPct, killSwitchPct)}
                                     />
                                 </div>
                                 <p className="text-[11px] text-slate-500 dark:text-zinc-500 text-center">New entries are blocked once this many positions are open, across every bot combined.</p>
@@ -4121,10 +4135,32 @@
                                         disabled={isRiskLimitsLoading || isRiskLimitsSaving}
                                         ariaLabel="Max margin utilization"
                                         onChange={setMaxMarginPct}
-                                        onCommit={(v) => saveRiskLimits(maxTrades, v)}
+                                        onCommit={(v) => saveRiskLimits(maxTrades, v, killSwitchPct)}
                                     />
                                 </div>
                                 <p className="text-[11px] text-slate-500 dark:text-zinc-500 text-center">Caps total notional across all open positions, as a % of tradeable capacity (equity × leverage). Green = safe, red = maxed out.</p>
+                            </div>
+
+                            <div className="flex flex-col items-center gap-3">
+                                <div className="text-center">
+                                    <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300">Max Daily Drawdown</h3>
+                                    <span className="block text-2xl font-black number mt-1" style={{ color: isRiskLimitsLoading ? undefined : marginFillColor(((killSwitchPct - 1) / 19) * 100) }}>{isRiskLimitsLoading ? '...' : `${killSwitchPct}%`}</span>
+                                </div>
+                                <div className="flex items-stretch gap-2">
+                                    <div className="flex flex-col justify-between text-[10px] text-slate-400 dark:text-zinc-500 font-mono py-0.5">
+                                        <span>20%</span><span>10%</span><span>1%</span>
+                                    </div>
+                                    <LiquidTank
+                                        value={killSwitchPct} min={1} max={20} step={1} height={150} width={48}
+                                        fillColor={marginFillColor(((killSwitchPct - 1) / 19) * 100)}
+                                        glowColor={marginFillColor(((killSwitchPct - 1) / 19) * 100)}
+                                        disabled={isRiskLimitsLoading || isRiskLimitsSaving}
+                                        ariaLabel="Max daily drawdown before kill switch triggers"
+                                        onChange={setKillSwitchPct}
+                                        onCommit={(v) => saveRiskLimits(maxTrades, maxMarginPct, v)}
+                                    />
+                                </div>
+                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 text-center">Once today's equity drops this far below the day's starting balance, the emergency kill switch flattens every open position.</p>
                             </div>
                         </div>
                     </div>
