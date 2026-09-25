@@ -18,6 +18,7 @@ from database.repository import TradingRepository
 from core.config.settings import Settings, settings
 from core.logging import setup_logger
 from core.singleton_lock import register_pid, STALE_AFTER_SECONDS
+from analytics.trade_analytics import compute_trade_analytics
 from scripts.reset_local_state_after_exchange_reset import (
     check_exchange_clear, get_table_counts, kill_switch_is_active, wipe_tables,
 )
@@ -1433,6 +1434,67 @@ async def get_recent_trades(session: AsyncSession = Depends(get_db_session), bot
     except Exception as e:
         logger.error(f"Failed to fetch trades: {e}")
         return []
+
+@app.get("/api/analytics")
+async def get_trade_analytics(
+    session: AsyncSession = Depends(get_db_session),
+    days: int | None = None,
+):
+    """
+    Behavioural analytics for the Analytics tab -- win rate, profit factor,
+    return distribution, fill-time heatmap, per-pair performance, and hold
+    time vs return. `days` limits it to trades closed (and fills made) in
+    the last N days; omitted means since inception.
+
+    P/L here is NET of fees (realized_pnl - commission_paid), so it can
+    differ slightly from Trade History's gross per-trade P/L. Returns are
+    on margin (notional / leverage), matching how Goal Hunter sizes its
+    targets. The computation itself lives in analytics/trade_analytics.py.
+    """
+    cutoff = utcnow() - timedelta(days=days) if days else None
+    params = {"cutoff": cutoff}
+
+    # A deleted bot's bot_configs row is gone with it -- fall back to 5x,
+    # the same default every bot is created with, rather than 1x (which
+    # would understate every return on margin by the leverage factor).
+    closed_rows = (await session.execute(text("""
+        SELECT p.symbol, p.size, p.avg_entry_price, p.realized_pnl, p.commission_paid,
+               p.opened_at, p.closed_at, COALESCE(bc.leverage, 5.0) AS leverage
+        FROM positions p
+        LEFT JOIN bot_configs bc ON bc.bot_id = p.bot_id
+        WHERE p.status = 'CLOSED'
+          AND (CAST(:cutoff AS TIMESTAMP) IS NULL OR p.closed_at >= :cutoff)
+    """), params)).mappings().fetchall()
+
+    fill_rows = (await session.execute(text("""
+        SELECT opened_at AS ts FROM positions
+         WHERE opened_at IS NOT NULL AND (CAST(:cutoff AS TIMESTAMP) IS NULL OR opened_at >= :cutoff)
+        UNION ALL
+        SELECT closed_at AS ts FROM positions
+         WHERE closed_at IS NOT NULL AND (CAST(:cutoff AS TIMESTAMP) IS NULL OR closed_at >= :cutoff)
+    """), params)).fetchall()
+
+    open_count = (await session.execute(text("SELECT COUNT(*) FROM positions WHERE status = 'OPEN'"))).scalar()
+
+    trades = [{
+        "symbol":    r["symbol"],
+        "net_pnl":   float(r["realized_pnl"] or 0.0) - float(r["commission_paid"] or 0.0),
+        "size":      float(r["size"] or 0.0),
+        "entry":     float(r["avg_entry_price"] or 0.0),
+        "leverage":  float(r["leverage"]),
+        "opened_at": r["opened_at"],
+        "closed_at": r["closed_at"],
+    } for r in closed_rows]
+    fill_times = [r[0] for r in fill_rows]
+
+    result = compute_trade_analytics(trades, fill_times)
+    first_activity = min(fill_times) if fill_times else None
+    result["meta"] = {
+        "days": days,
+        "since": first_activity.isoformat() + "Z" if first_activity else None,
+        "open_positions": open_count,
+    }
+    return result
 
 @app.get("/api/orders")
 async def get_orders(session: AsyncSession = Depends(get_db_session), bot_id: int | None = None):

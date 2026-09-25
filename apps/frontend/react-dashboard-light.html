@@ -136,7 +136,8 @@
             Risk: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>,
             Logs: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/>,
             Notes: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>,
-            'Goal Board': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 11l3 3L22 4M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11"/>
+            'Goal Board': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 11l3 3L22 4M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11"/>,
+            Analytics: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 3v18h18M7 15l4-4 3 3 5-6"/>
         };
 
         // --- THEMED SELECT ---
@@ -338,6 +339,7 @@
                 { title: 'MAIN', items: ['Dashboard', 'Live Signals', 'Market Overview', 'Notes', 'Goal Board'] },
                 { title: 'AUTOMATION', items: ['Bot Center'] },
                 { title: 'TRADING', items: ['Positions', 'Orders', 'Strategies'] },
+                { title: 'ANALYTICS', items: ['Analytics'] },
                 { title: 'SYSTEM', items: ['Risk', 'Logs'] }
             ];
             // Below md, this is an off-canvas drawer over the content (fixed,
@@ -5153,6 +5155,380 @@
             );
         };
 
+        // --- ANALYTICS (behavioural study of closed trades) ---
+        // All numbers come from /api/analytics (see analytics/trade_analytics.py):
+        // P/L is net of fees, returns are % of margin, times are UTC.
+        const _ANALYTICS_PERIODS = [
+            { value: 'all', label: 'Since inception' },
+            { value: '30',  label: 'Last 30 days' },
+            { value: '7',   label: 'Last 7 days' },
+            { value: '1',   label: 'Last 24 hours' },
+        ];
+        const _WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+        const _CHART_TICK = { fontSize: 11, fill: '#71717a', fontWeight: 600 };
+        const _CHART_GRID = 'rgba(148, 163, 184, 0.2)';
+
+        const fmtHoldTime = (seconds) => {
+            if (seconds == null) return '—';
+            if (seconds < 60) return `${Math.round(seconds)}s`;
+            if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
+            if (seconds < 86400) {
+                const h = Math.floor(seconds / 3600), m = Math.round((seconds % 3600) / 60);
+                return m ? `${h}h ${m}m` : `${h}h`;
+            }
+            const d = Math.floor(seconds / 86400), h = Math.round((seconds % 86400) / 3600);
+            return h ? `${d}d ${h}h` : `${d}d`;
+        };
+        const fmtSignedPct = (n, digits = 1) => n == null ? '—' : `${n >= 0 ? '+' : '−'}${Math.abs(n).toFixed(digits)}%`;
+        const fmtSignedUsd = (n) => n == null ? '—' : `${n >= 0 ? '+' : '−'}$${Math.abs(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        const pnlTone = (n) => n == null ? 'text-slate-900 dark:text-white' : n >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400';
+
+        const AnalyticsChartTooltip = ({ active, payload, render }) => {
+            if (!active || !payload || !payload.length) return null;
+            return (
+                <div className="rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-xs font-bold text-slate-900 dark:text-white shadow-lg">
+                    {render(payload[0].payload)}
+                </div>
+            );
+        };
+
+        const AnalyticsPanelHeader = ({ icon, title, subtitle, right }) => (
+            <div className="flex items-start justify-between gap-4 mb-5">
+                <div className="flex items-start gap-3 min-w-0">
+                    <div className="w-9 h-9 shrink-0 rounded-lg bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200 dark:border-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
+                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">{icon}</svg>
+                    </div>
+                    <div className="min-w-0">
+                        <h2 className="text-sm font-bold text-slate-900 dark:text-white">{title}</h2>
+                        <p className="text-xs text-slate-500 dark:text-zinc-500 mt-0.5">{subtitle}</p>
+                    </div>
+                </div>
+                {right}
+            </div>
+        );
+
+        const AnalyticsStatRow = ({ label, value, valueClass = 'text-slate-900 dark:text-white' }) => (
+            <div className="flex items-center justify-between gap-4 py-2.5 border-t border-slate-100 dark:border-zinc-800/80 text-sm">
+                <span className="text-slate-500 dark:text-zinc-400">{label}</span>
+                <span className={`font-bold number ${valueClass}`}>{value}</span>
+            </div>
+        );
+
+        const AnalyticsFootStat = ({ label, value, note, valueClass = 'text-slate-900 dark:text-white' }) => (
+            <div className="min-w-0">
+                <div className="text-[11px] text-slate-500 dark:text-zinc-500">{label}</div>
+                <div className={`text-sm font-bold mt-1 truncate ${valueClass}`}>{value}</div>
+                {note && <div className="text-[11px] text-slate-400 dark:text-zinc-600 mt-0.5 truncate">{note}</div>}
+            </div>
+        );
+
+        const TabAnalytics = ({ showToast }) => {
+            const { BarChart, Bar, Cell, LabelList, ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine } = window.Recharts;
+            const [period, setPeriod] = useState('all');
+            const [data, setData] = useState(null);
+            const [isLoading, setIsLoading] = useState(true);
+
+            useEffect(() => {
+                let cancelled = false;
+                const fetchAnalytics = async () => {
+                    try {
+                        const qs = period === 'all' ? '' : `?days=${period}`;
+                        const res = await fetch(`http://localhost:8000/api/analytics${qs}`);
+                        if (res.ok && !cancelled) setData(await res.json());
+                    } catch (err) {
+                        console.error('Analytics fetch error:', err);
+                    } finally {
+                        if (!cancelled) setIsLoading(false);
+                    }
+                };
+                setIsLoading(true);
+                fetchAnalytics();
+                const interval = setInterval(fetchAnalytics, 30000);
+                return () => { cancelled = true; clearInterval(interval); };
+            }, [period]);
+
+            if (!data) {
+                return (
+                    <div className="panel rounded-2xl p-10 text-center text-sm text-slate-500 dark:text-zinc-500">
+                        {isLoading ? 'Loading analytics...' : 'Could not load analytics — check that the API is running.'}
+                    </div>
+                );
+            }
+
+            const { summary: s, distribution: dist, activity: act, pair_performance: pp, hold_vs_return: hvr, meta } = data;
+            const hasTrades = s.closed_trades > 0;
+            const since = meta.since ? new Date(meta.since).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }) : null;
+
+            const profitFactorNote = s.profit_factor == null
+                ? (s.wins > 0 ? 'No losing trades yet' : 'Needs closed trades')
+                : s.profit_factor >= 1.5 ? 'Above 1.5 is healthy'
+                : s.profit_factor >= 1 ? 'Between 1 and 1.5 is a thin edge'
+                : 'Below 1 means losing money';
+            const holdNote = s.avg_hold_winners_seconds != null && s.avg_hold_losers_seconds != null
+                ? (s.avg_hold_losers_seconds < s.avg_hold_winners_seconds ? 'Cutting losses faster than winners' : 'Losers are held longer than winners')
+                : 'Needs both a win and a loss to compare';
+
+            const distInsight = !hasTrades ? 'No closed trades in this period yet.'
+                : dist.win_range_pct && dist.loss_range_pct
+                    ? `Losses range from ${fmtSignedPct(dist.loss_range_pct[0])} to ${fmtSignedPct(dist.loss_range_pct[1])} on margin, while wins range from ${fmtSignedPct(dist.win_range_pct[0])} to ${fmtSignedPct(dist.win_range_pct[1])}.${s.profit_factor != null ? ` Together that gives a profit factor of ${s.profit_factor.toFixed(2)} at a ${s.win_rate.toFixed(0)}% win rate.` : ''}`
+                : dist.win_range_pct
+                    ? `All ${s.closed_trades} closed trades so far were winners, returning ${fmtSignedPct(dist.win_range_pct[0])} to ${fmtSignedPct(dist.win_range_pct[1])} on margin. The distribution will be more telling once some losses are on record.`
+                    : `All ${s.closed_trades} closed trades so far were losses, between ${fmtSignedPct(dist.loss_range_pct[0])} and ${fmtSignedPct(dist.loss_range_pct[1])} on margin.`;
+
+            const maxCell = Math.max(1, ...act.grid.flat());
+            const cellStyle = (count) => count > 0 ? { backgroundColor: `rgba(99, 102, 241, ${0.18 + 0.82 * (count / maxCell)})` } : undefined;
+
+            const correlationLabel = hvr.correlation == null ? 'Needs 3+ trades'
+                : `${hvr.correlation >= 0 ? '+' : '−'}${Math.abs(hvr.correlation).toFixed(2)} · ${Math.abs(hvr.correlation) < 0.3 ? 'weak' : Math.abs(hvr.correlation) < 0.7 ? 'moderate' : 'strong'}`;
+            const scatterPoints = hvr.points.map(p => ({ ...p, hold_hours: p.hold_seconds / 3600 }));
+
+            const handleExport = () => {
+                const summaryRows = [
+                    { Metric: 'Closed trades', Value: s.closed_trades },
+                    { Metric: 'Win rate %', Value: s.win_rate },
+                    { Metric: 'Profit factor', Value: s.profit_factor },
+                    { Metric: 'Net P/L', Value: s.total_pnl },
+                    { Metric: 'Expectancy per trade', Value: s.expectancy },
+                    { Metric: 'Avg hold (minutes)', Value: s.avg_hold_seconds != null ? s.avg_hold_seconds / 60 : null },
+                    { Metric: 'Median return % on margin', Value: dist.median_pct },
+                    { Metric: 'Largest win %', Value: dist.largest_win_pct },
+                    { Metric: 'Largest loss %', Value: dist.largest_loss_pct },
+                ];
+                const pairRows = pp.pairs.map(p => ({
+                    Pair: p.symbol, Trades: p.trades, 'Win rate %': p.win_rate,
+                    'Avg return % (margin)': p.avg_return_pct, 'Total P/L (net)': p.total_pnl,
+                }));
+                const workbook = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(summaryRows), 'Summary');
+                XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(pairRows), 'By Pair');
+                XLSX.writeFile(workbook, `trading-analytics-${new Date().toISOString().slice(0, 10)}.xlsx`);
+                showToast('Analytics exported');
+            };
+
+            const kpiCard = (title, iconPath, value, sub, note, extra) => (
+                <div className="panel rounded-2xl p-5 flex flex-col">
+                    <div className="flex items-start justify-between gap-3">
+                        <span className="text-xs font-bold text-slate-500 dark:text-zinc-400">{title}</span>
+                        <div className="w-8 h-8 rounded-lg bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200 dark:border-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">{iconPath}</svg>
+                        </div>
+                    </div>
+                    <div className="text-2xl font-black text-slate-900 dark:text-white number mt-2">{value}</div>
+                    <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">{sub}</div>
+                    {extra}
+                    <div className="text-[11px] text-slate-400 dark:text-zinc-600 mt-auto pt-3">{note}</div>
+                </div>
+            );
+
+            return (
+                <div className="space-y-5 pb-5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                        <div className="min-w-0">
+                            <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">Trading Analytics</h1>
+                            <p className="text-sm text-slate-500 dark:text-zinc-400 mt-1">
+                                Behavioural study of <strong className="text-slate-900 dark:text-white">{s.closed_trades}</strong> closed trades
+                                {' · '}<strong className="text-slate-900 dark:text-white">{act.total_fills}</strong> fills across <strong className="text-slate-900 dark:text-white">{pp.pairs_traded}</strong> pairs
+                                {since && <> · since <strong className="text-slate-900 dark:text-white">{since}</strong></>}
+                                {' · '}net of fees
+                            </p>
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0">
+                            <ThemedSelect value={period} onChange={setPeriod} options={_ANALYTICS_PERIODS} className="text-sm" />
+                            <button
+                                type="button"
+                                onClick={handleExport}
+                                disabled={!hasTrades}
+                                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
+                                Export
+                            </button>
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-5">
+                        {kpiCard('Win Rate',
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 21a9 9 0 100-18 9 9 0 000 18zm0-4a5 5 0 100-10 5 5 0 000 10zm0-4a1 1 0 100-2 1 1 0 000 2z"/>,
+                            s.win_rate != null ? `${s.win_rate.toFixed(1)}%` : '—',
+                            `${s.wins} wins · ${s.losses} losses`,
+                            meta.open_positions ? `${meta.open_positions} positions still open, not counted` : 'Closed positions only',
+                            <div className="h-1.5 rounded-full bg-red-500/80 overflow-hidden mt-3">
+                                <div className="h-full bg-emerald-500 rounded-full" style={{ width: `${s.win_rate ?? 0}%` }}></div>
+                            </div>
+                        )}
+                        {kpiCard('Profit Factor',
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 6l9-3 9 3M3 6l3 9a3 3 0 006 0L9 6M21 6l-3 9a3 3 0 01-6 0l3-9M12 3v18m-4 0h8"/>,
+                            s.profit_factor != null ? s.profit_factor.toFixed(2) : '—',
+                            'gross profit ÷ gross loss',
+                            profitFactorNote
+                        )}
+                        {kpiCard('Avg. Hold Time',
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>,
+                            fmtHoldTime(s.avg_hold_seconds),
+                            `winners ${fmtHoldTime(s.avg_hold_winners_seconds)} · losers ${fmtHoldTime(s.avg_hold_losers_seconds)}`,
+                            holdNote
+                        )}
+                        {kpiCard('Expectancy',
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6"/>,
+                            <span className={pnlTone(s.expectancy)}>{fmtSignedUsd(s.expectancy)}</span>,
+                            'expected net value per trade',
+                            `Across ${s.closed_trades} closed positions · ${fmtSignedUsd(s.total_pnl)} total`
+                        )}
+                    </div>
+
+                    <div className="panel rounded-2xl p-5">
+                        <AnalyticsPanelHeader
+                            icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/>}
+                            title="Return Distribution"
+                            subtitle="How individual trade outcomes are spread, as % return on margin"
+                        />
+                        <div className="h-[260px] w-full">
+                            <ResponsiveContainer width="100%" height="100%">
+                                <BarChart data={dist.buckets} margin={{ top: 16, right: 8, left: -18, bottom: 0 }}>
+                                    <CartesianGrid strokeDasharray="4 4" vertical={false} stroke={_CHART_GRID} />
+                                    <XAxis dataKey="label" axisLine={false} tickLine={false} tick={_CHART_TICK} interval={0} />
+                                    <YAxis allowDecimals={false} axisLine={false} tickLine={false} tick={_CHART_TICK} />
+                                    <Tooltip cursor={{ fill: 'rgba(148, 163, 184, 0.08)' }} content={<AnalyticsChartTooltip render={(b) => `${b.label}: ${b.count} trade${b.count === 1 ? '' : 's'}`} />} />
+                                    <Bar dataKey="count" radius={[6, 6, 0, 0]} maxBarSize={72}>
+                                        {dist.buckets.map((b, i) => <Cell key={i} fill={b.positive ? '#10b981' : '#ef4444'} />)}
+                                        <LabelList dataKey="count" position="top" style={{ fontSize: 11, fontWeight: 700, fill: '#71717a' }} formatter={(v) => v || ''} />
+                                    </Bar>
+                                </BarChart>
+                            </ResponsiveContainer>
+                        </div>
+                        <p className="text-sm text-slate-600 dark:text-zinc-300 mt-4 mb-2 leading-relaxed max-w-[75ch]">{distInsight}</p>
+                        <AnalyticsStatRow label="Largest win" value={fmtSignedPct(dist.largest_win_pct)} valueClass={pnlTone(dist.largest_win_pct)} />
+                        <AnalyticsStatRow label="Largest loss" value={fmtSignedPct(dist.largest_loss_pct)} valueClass={pnlTone(dist.largest_loss_pct)} />
+                        <AnalyticsStatRow label="Median trade" value={fmtSignedPct(dist.median_pct)} valueClass={pnlTone(dist.median_pct)} />
+                        <AnalyticsStatRow label="Std. deviation" value={dist.std_dev_pct != null ? `${dist.std_dev_pct.toFixed(1)}%` : '—'} />
+                    </div>
+
+                    <div className="panel rounded-2xl p-5">
+                        <AnalyticsPanelHeader
+                            icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/>}
+                            title="Trading Activity"
+                            subtitle="Fills (entries and exits) by hour and weekday, all times UTC"
+                            right={
+                                <div className="hidden sm:flex items-center gap-1.5 text-[10px] text-slate-400 dark:text-zinc-500 shrink-0">
+                                    Fewer
+                                    {[0.18, 0.4, 0.62, 0.84, 1].map(a => <span key={a} className="w-3 h-3 rounded" style={{ backgroundColor: `rgba(99, 102, 241, ${a})` }}></span>)}
+                                    More
+                                </div>
+                            }
+                        />
+                        <div className="overflow-x-auto no-scrollbar">
+                            <div className="min-w-[720px]">
+                                <div className="grid gap-[3px] mb-1" style={{ gridTemplateColumns: '36px repeat(24, minmax(0, 1fr))' }}>
+                                    <div></div>
+                                    {Array.from({ length: 24 }, (_, h) => (
+                                        <div key={h} className="text-[10px] text-slate-400 dark:text-zinc-500 font-mono">{h % 3 === 0 ? String(h).padStart(2, '0') : ''}</div>
+                                    ))}
+                                </div>
+                                {act.grid.map((row, d) => (
+                                    <div key={d} className="grid gap-[3px] mb-[3px]" style={{ gridTemplateColumns: '36px repeat(24, minmax(0, 1fr))' }}>
+                                        <div className="text-[10px] text-slate-400 dark:text-zinc-500 self-center">{_WEEKDAYS[d]}</div>
+                                        {row.map((count, h) => (
+                                            <div
+                                                key={h}
+                                                title={`${_WEEKDAYS[d]} ${String(h).padStart(2, '0')}:00 UTC — ${count} fill${count === 1 ? '' : 's'}`}
+                                                className={`h-6 rounded flex items-center justify-center text-[9px] font-bold number ${count > 0 ? 'text-white' : 'bg-slate-100 dark:bg-zinc-800/60'}`}
+                                                style={cellStyle(count)}
+                                            >
+                                                {count > 0 ? count : ''}
+                                            </div>
+                                        ))}
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mt-5 pt-4 border-t border-slate-100 dark:border-zinc-800/80">
+                            <AnalyticsFootStat label="Busiest hour" value={act.busiest_hour != null ? `${String(act.busiest_hour).padStart(2, '0')}:00 UTC` : '—'} note={act.busiest_hour != null ? `${String((act.busiest_hour + 5) % 24).padStart(2, '0')}:30 IST` : null} />
+                            <AnalyticsFootStat label="Busiest day" value={act.busiest_day || '—'} note={act.busiest_day ? `${act.busiest_day_fills} fills` : null} />
+                            <AnalyticsFootStat label="Weekend share" value={act.weekend_share_pct != null ? `${act.weekend_share_pct.toFixed(0)}%` : '—'} note="Sat + Sun fills" />
+                            <AnalyticsFootStat label="Overnight fills" value={act.overnight_share_pct != null ? `${act.overnight_share_pct.toFixed(0)}%` : '—'} note="00:00–06:00 UTC" />
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 xl:grid-cols-5 gap-5">
+                        <div className="panel rounded-2xl p-5 xl:col-span-3 flex flex-col">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M16 8v8m-4-5v5m-4-2v2m-2 4h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"/>}
+                                title="Performance by Pair"
+                                subtitle="Where your edge actually is"
+                            />
+                            <div className="overflow-x-auto no-scrollbar">
+                                <div className="min-w-[520px]">
+                                    <div className="grid grid-cols-[1.6fr_0.7fr_0.9fr_1fr_1fr] gap-3 px-2 py-2.5 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
+                                        <div>Pair</div><div className="text-right">Trades</div><div className="text-right">Win rate</div><div className="text-right">Avg. return</div><div className="text-right">Total P/L</div>
+                                    </div>
+                                    <div className="max-h-[420px] overflow-y-auto no-scrollbar">
+                                        {pp.pairs.map(p => (
+                                            <div key={p.symbol} className="grid grid-cols-[1.6fr_0.7fr_0.9fr_1fr_1fr] gap-3 items-center px-2 py-2.5 border-b border-slate-100 dark:border-zinc-800/50 text-sm">
+                                                <div className="flex items-center gap-2.5 min-w-0">
+                                                    <div className="w-7 h-7 shrink-0 rounded-lg flex items-center justify-center font-bold text-[9px] bg-indigo-500/20 text-indigo-500">{p.symbol.replace('1000', '').substring(0, 3)}</div>
+                                                    <span className="font-bold text-slate-900 dark:text-white truncate">{p.symbol}</span>
+                                                </div>
+                                                <div className="text-right number text-slate-700 dark:text-zinc-300">{p.trades}</div>
+                                                <div className="text-right number text-slate-700 dark:text-zinc-300">{p.win_rate.toFixed(0)}%</div>
+                                                <div className={`text-right number font-bold ${pnlTone(p.avg_return_pct)}`}>{fmtSignedPct(p.avg_return_pct)}</div>
+                                                <div className={`text-right number font-bold ${pnlTone(p.total_pnl)}`}>{fmtSignedUsd(p.total_pnl)}</div>
+                                            </div>
+                                        ))}
+                                        {!hasTrades && <div className="py-8 text-center text-sm text-slate-500 dark:text-zinc-500">No closed trades in this period yet.</div>}
+                                    </div>
+                                    {hasTrades && (
+                                        <div className="grid grid-cols-[1.6fr_0.7fr_0.9fr_1fr_1fr] gap-3 items-center px-2 py-3 text-sm font-bold text-slate-900 dark:text-white">
+                                            <div>All pairs</div>
+                                            <div className="text-right number">{s.closed_trades}</div>
+                                            <div className="text-right number">{s.win_rate.toFixed(0)}%</div>
+                                            <div className={`text-right number ${pnlTone(pp.avg_return_pct)}`}>{fmtSignedPct(pp.avg_return_pct)}</div>
+                                            <div className={`text-right number ${pnlTone(s.total_pnl)}`}>{fmtSignedUsd(s.total_pnl)}</div>
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mt-auto pt-4 border-t border-slate-100 dark:border-zinc-800/80">
+                                <AnalyticsFootStat label="Best pair" value={pp.best ? pp.best.symbol : '—'} note={pp.best ? `${fmtSignedPct(pp.best.avg_return_pct)} avg` : null} valueClass="text-emerald-600 dark:text-emerald-400" />
+                                <AnalyticsFootStat label="Worst pair" value={pp.worst ? pp.worst.symbol : '—'} note={pp.worst ? `${fmtSignedPct(pp.worst.avg_return_pct)} avg` : null} valueClass={pp.worst && pp.worst.avg_return_pct < 0 ? 'text-red-600 dark:text-red-400' : 'text-slate-900 dark:text-white'} />
+                                <AnalyticsFootStat label="Pairs traded" value={pp.pairs_traded} note={`${pp.profitable_pairs} profitable`} />
+                                <AnalyticsFootStat label="Avg. trades per pair" value={pp.pairs_traded ? (s.closed_trades / pp.pairs_traded).toFixed(1) : '—'} />
+                            </div>
+                        </div>
+
+                        <div className="panel rounded-2xl p-5 xl:col-span-2 flex flex-col">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>}
+                                title="Hold Time vs Return"
+                                subtitle="Does patience pay?"
+                            />
+                            <div className="flex items-center gap-4 text-[11px] text-slate-500 dark:text-zinc-400 mb-2">
+                                <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>Winning trades</span>
+                                <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-red-500"></span>Losing trades</span>
+                            </div>
+                            <div className="h-[260px] w-full">
+                                <ResponsiveContainer width="100%" height="100%">
+                                    <ScatterChart margin={{ top: 8, right: 12, left: -12, bottom: 8 }}>
+                                        <CartesianGrid strokeDasharray="4 4" stroke={_CHART_GRID} />
+                                        <XAxis type="number" dataKey="hold_hours" name="Hold time" axisLine={false} tickLine={false} tick={_CHART_TICK} tickFormatter={(h) => fmtHoldTime(h * 3600)} />
+                                        <YAxis type="number" dataKey="return_pct" name="Return" axisLine={false} tickLine={false} tick={_CHART_TICK} tickFormatter={(v) => `${v.toFixed(0)}%`} />
+                                        <ReferenceLine y={0} stroke="rgba(148, 163, 184, 0.45)" />
+                                        <Tooltip cursor={{ strokeDasharray: '3 3' }} content={<AnalyticsChartTooltip render={(p) => `${p.symbol} · ${fmtHoldTime(p.hold_seconds)} · ${fmtSignedPct(p.return_pct)}`} />} />
+                                        <Scatter data={scatterPoints.filter(p => p.win)} fill="#10b981" />
+                                        <Scatter data={scatterPoints.filter(p => !p.win)} fill="#ef4444" />
+                                    </ScatterChart>
+                                </ResponsiveContainer>
+                            </div>
+                            <div className="mt-auto pt-3">
+                                <AnalyticsStatRow label="Correlation" value={correlationLabel} />
+                                <AnalyticsStatRow label="Best hold band" value={hvr.best_band ? `${hvr.best_band.label} · ${fmtSignedPct(hvr.best_band.avg_return_pct)} avg` : '—'} />
+                                <AnalyticsStatRow label="Worst hold band" value={hvr.worst_band ? `${hvr.worst_band.label} · ${fmtSignedPct(hvr.worst_band.avg_return_pct)} avg` : '—'} />
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
         // --- GOAL BOARD (150-day compounding profit-target tracker) ---
         // Target amounts are pure math (starting capital compounding at a
         // fixed daily rate), computed here rather than fetched -- only
@@ -5781,6 +6157,7 @@
                     case 'Logs':      return <TabLogs logs={logs} showToast={showToast} />;
                     case 'Notes':     return <TabNotes showToast={showToast} />;
                     case 'Goal Board': return <TabGoalBoard showToast={showToast} />;
+                    case 'Analytics': return <TabAnalytics showToast={showToast} />;
                     default:          return <TabDashboard />;
                 }
             };
