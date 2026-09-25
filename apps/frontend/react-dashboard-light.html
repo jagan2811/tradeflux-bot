@@ -1172,6 +1172,10 @@
         const CreateBotDrawer = ({ open, onClose, onCreated, showToast }) => {
             const [form, setForm] = useState(_CREATE_BOT_DEFAULTS);
             const [isCreating, setIsCreating] = useState(false);
+            // Only meaningful while isCreating -- {done, total} for the
+            // Create button's "Creating... N/M" progress readout when
+            // creating many bots (one symbol per sequential API call) at once.
+            const [createProgress, setCreateProgress] = useState({ done: 0, total: 0 });
             // Dynamic Position Sizing (Risk tab) overrides every bot's
             // investment_amount at the engine level regardless of what's
             // saved here, so showing a stale "250" default while it's on
@@ -1293,6 +1297,7 @@
             const handleCreate = async () => {
                 if (form.symbols.length === 0) { showToast('Select at least one symbol'); return; }
                 setIsCreating(true);
+                setCreateProgress({ done: 0, total: form.symbols.length });
                 const succeeded = [];
                 const failed = [];
                 try {
@@ -1301,6 +1306,8 @@
                     // is needless load for a dashboard action, and a clear
                     // per-symbol failure (e.g. one bad symbol among 10) is
                     // easier to attribute this way than from a settled array.
+                    // Being sequential is also what makes a live N/M progress
+                    // count possible in the first place.
                     for (const symbol of form.symbols) {
                         try {
                             const res = await fetch('http://localhost:8000/api/bots', {
@@ -1319,6 +1326,8 @@
                             }
                         } catch (err) {
                             failed.push(`${symbol} (connection error)`);
+                        } finally {
+                            setCreateProgress(prev => ({ ...prev, done: prev.done + 1 }));
                         }
                     }
 
@@ -1851,8 +1860,18 @@
                                 Cancel
                             </button>
                             <button onClick={handleCreate} disabled={isCreating || form.symbols.length === 0}
-                                className="flex-1 h-11 rounded-xl font-bold text-sm bg-brand-green hover:bg-emerald-400 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
-                                {isCreating ? 'Creating...' : form.symbols.length > 1 ? `Create ${form.symbols.length} Bots` : 'Create Bot'}
+                                className="flex-1 h-11 rounded-xl font-bold text-sm bg-brand-green hover:bg-emerald-400 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2">
+                                {isCreating ? (
+                                    <>
+                                        <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
+                                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+                                        </svg>
+                                        {createProgress.total > 1 ? `Creating... ${createProgress.done}/${createProgress.total}` : 'Creating...'}
+                                    </>
+                                ) : (
+                                    form.symbols.length > 1 ? `Create ${form.symbols.length} Bots` : 'Create Bot'
+                                )}
                             </button>
                         </div>
                     </div>
