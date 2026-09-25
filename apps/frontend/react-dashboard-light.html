@@ -2355,12 +2355,26 @@
             const fmtPrice = (n) => n == null ? '—' : `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
             const fmtPnl   = (n) => n == null ? '—' : `${n >= 0 ? '+' : ''}$${n.toFixed(2)}`;
 
+            // Sums whatever the current status filter/search narrows down to
+            // -- e.g. selecting "Loss" sums just the losing trades' P/L, not
+            // the whole table. Open trades carry unrealized P/L (see
+            // /api/trades), so this also works with "Open" selected.
+            const totalPnl = filtered.reduce((sum, t) => sum + (t.pnl || 0), 0);
+
             return (
                 <div className="panel p-5 rounded-2xl flex flex-col w-full">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
                         <div>
-                            <h2 className="text-base font-bold text-slate-900 dark:text-white tracking-tight">Trade History</h2>
-                            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">Complete execution history</p>
+                            <h2 className="text-base font-bold text-slate-900 dark:text-white tracking-tight">Trade History ({filtered.length})</h2>
+                            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                                Complete execution history
+                                {filtered.length > 0 && (
+                                    <>
+                                        {' · '}{statusFilter === 'All Status' ? 'Total' : `${statusFilter} total`} P/L:{' '}
+                                        <span className={`font-bold ${totalPnl >= 0 ? 'text-emerald-600 dark:text-emerald-500' : 'text-red-600 dark:text-red-500'}`}>{fmtPnl(totalPnl)}</span>
+                                    </>
+                                )}
+                            </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-3">
                             <div className="relative">
