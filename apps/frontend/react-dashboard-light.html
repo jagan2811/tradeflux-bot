@@ -1726,8 +1726,11 @@
                             {(form.strategy === 'GOAL_HUNTER_V1' || form.strategy === 'GOAL_HUNTER_TRAILING_V1') && (
                                 <div className="grid grid-cols-2 gap-4">
                                     <div>
-                                        <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">
-                                            {form.strategy === 'GOAL_HUNTER_TRAILING_V1' ? 'Take-Profit Ceiling % (on margin, trailing stop does the real exit)' : 'Target ROI % per Trade (on margin)'}
+                                        <label
+                                            className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5"
+                                            title={form.strategy === 'GOAL_HUNTER_TRAILING_V1' ? 'On margin. The trailing stop-loss does the real exit -- this is just a wide safety ceiling.' : undefined}
+                                        >
+                                            {form.strategy === 'GOAL_HUNTER_TRAILING_V1' ? 'Take-Profit Ceiling %' : 'Target ROI % per Trade (on margin)'}
                                         </label>
                                         <input type="number" step="0.1" value={form.target_roi_pct}
                                             onChange={e => setField('target_roi_pct', e.target.value)} className={inputCls} />
