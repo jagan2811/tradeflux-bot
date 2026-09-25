@@ -17,7 +17,7 @@ from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
 from core.config.settings import Settings, settings
 from core.logging import setup_logger
-from core.singleton_lock import register_pid
+from core.singleton_lock import register_pid, STALE_AFTER_SECONDS
 from scripts.reset_local_state_after_exchange_reset import (
     check_exchange_clear, get_table_counts, kill_switch_is_active, wipe_tables,
 )
@@ -1825,6 +1825,51 @@ _RESTARTABLE_PROCESSES = {
     "monitor_loop":   [sys.executable, "-m", "apps.worker.monitor_loop"],
     "api_server":     [sys.executable, "-m", "uvicorn", "apps.api.api_server:app", "--host", "0.0.0.0", "--port", "8000"],
 }
+
+@app.get("/api/system/engine-status")
+async def get_engine_status(session: AsyncSession = Depends(get_db_session)):
+    """
+    Powers the Logs tab's engine-status readout -- whether trading_engine,
+    monitor_loop, and this api_server are actually alive right now, not
+    just whether the dashboard can reach the API (which only proves
+    api_server is up; the other two can silently die -- e.g. crashing on
+    startup, or an OS-level launch failure -- while api_server keeps
+    answering requests fine).
+
+    "Running" reuses claim_singleton's own STALE_AFTER_SECONDS window: a
+    heartbeat older than that is exactly what singleton_lock.py itself
+    would treat as claimable-by-a-new-instance, i.e. functionally dead.
+    api_server has no periodic heartbeat_loop of its own (register_pid
+    writes once at startup, see its docstring) -- it's hardcoded running
+    here since this endpoint only runs at all because api_server is up.
+    """
+    rows = (await session.execute(text(
+        "SELECT process_name, pid, started_at, "
+        "EXTRACT(EPOCH FROM (NOW() - updated_at)) AS heartbeat_age_seconds "
+        "FROM process_heartbeats"
+    ))).mappings().fetchall()
+    by_name = {r["process_name"]: r for r in rows}
+
+    engines = []
+    for name in _RESTARTABLE_PROCESSES:
+        row = by_name.get(name)
+        if row is None:
+            engines.append({
+                "name": name, "running": False, "pid": None,
+                "started_at": None, "heartbeat_age_seconds": None,
+            })
+        elif name == "api_server":
+            engines.append({
+                "name": name, "running": True, "pid": row["pid"],
+                "started_at": row["started_at"].isoformat() + "Z", "heartbeat_age_seconds": None,
+            })
+        else:
+            age = float(row["heartbeat_age_seconds"])
+            engines.append({
+                "name": name, "running": age < STALE_AFTER_SECONDS, "pid": row["pid"],
+                "started_at": row["started_at"].isoformat() + "Z", "heartbeat_age_seconds": round(age, 1),
+            })
+    return {"engines": engines}
 
 @app.post("/api/system/restart-all")
 async def restart_all_processes(

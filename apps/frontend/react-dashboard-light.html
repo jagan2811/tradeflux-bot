@@ -4568,6 +4568,34 @@
             const [confirmRestart, setConfirmRestart] = useState(false);
             const [isRestarting, setIsRestarting] = useState(false);
 
+            // Engine status -- see /api/system/engine-status's own docstring
+            // for why this can't just be inferred from the dashboard being
+            // reachable (that only proves api_server itself is up).
+            const [engines, setEngines] = useState(null);
+            const [isEnginesLoading, setIsEnginesLoading] = useState(true);
+
+            useEffect(() => {
+                const fetchEngineStatus = async () => {
+                    try {
+                        const res = await fetch('http://localhost:8000/api/system/engine-status');
+                        if (res.ok) setEngines((await res.json()).engines);
+                    } catch (err) {
+                        console.error('Engine status fetch error:', err);
+                    } finally {
+                        setIsEnginesLoading(false);
+                    }
+                };
+                fetchEngineStatus();
+                const interval = setInterval(fetchEngineStatus, 5000);
+                return () => clearInterval(interval);
+            }, []);
+
+            const _ENGINE_LABELS = {
+                trading_engine: 'Trading Engine',
+                monitor_loop:   'Monitor Loop',
+                api_server:     'API Server',
+            };
+
             // Reset Account: a guided multi-step flow, not a single click --
             // Binance's testnet/demo balance reset is a website-only feature
             // (no REST endpoint for it), so this can't skip the "go do it on
@@ -4689,6 +4717,35 @@
 
             return (
                 <div className="space-y-5 h-full flex flex-col">
+                    <div className="panel rounded-xl p-4 shrink-0">
+                        <h2 className="text-sm font-bold text-slate-900 dark:text-white mb-3">Engine Status</h2>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            {(isEnginesLoading ? Object.keys(_ENGINE_LABELS).map(name => ({ name, running: null })) : (engines || []))
+                                .map(engine => {
+                                    const isUnknown = engine.running === null;
+                                    const statusColor = isUnknown ? 'bg-slate-300 dark:bg-zinc-700' : engine.running ? 'bg-emerald-500' : 'bg-red-500';
+                                    return (
+                                        <div key={engine.name} className="flex items-center justify-between gap-3 p-3 rounded-lg bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-800">
+                                            <div className="min-w-0">
+                                                <div className="text-xs font-bold text-slate-900 dark:text-white">{_ENGINE_LABELS[engine.name] || engine.name}</div>
+                                                <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5">
+                                                    {isUnknown ? 'Checking...' : engine.running
+                                                        ? (engine.pid ? `PID ${engine.pid}` : 'Running')
+                                                        : 'Not running'}
+                                                </div>
+                                            </div>
+                                            <div className="flex items-center gap-1.5 shrink-0">
+                                                <span className={`w-2 h-2 rounded-full ${statusColor} ${engine.running ? 'live-dot' : ''}`}></span>
+                                                <span className={`text-[10px] font-bold ${isUnknown ? 'text-slate-400 dark:text-zinc-500' : engine.running ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
+                                                    {isUnknown ? '—' : engine.running ? 'Running' : 'Stopped'}
+                                                </span>
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                        </div>
+                    </div>
+
                     <div className="panel rounded-xl p-4 flex items-center justify-between gap-4 shrink-0">
                         <div className="min-w-0">
                             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Restart All Engines</h2>
