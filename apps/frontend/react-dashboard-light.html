@@ -137,7 +137,8 @@
             Logs: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/>,
             Notes: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>,
             'Goal Board': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 11l3 3L22 4M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11"/>,
-            Analytics: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 3v18h18M7 15l4-4 3 3 5-6"/>
+            Analytics: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 3v18h18M7 15l4-4 3 3 5-6"/>,
+            'Portfolio Analytics': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 3.055A9.001 9.001 0 1020.945 13H11V3.055zM20.488 9H15V3.512A9.025 9.025 0 0120.488 9z"/>
         };
 
         // --- THEMED SELECT ---
@@ -339,7 +340,7 @@
                 { title: 'MAIN', items: ['Dashboard', 'Live Signals', 'Market Overview', 'Notes', 'Goal Board'] },
                 { title: 'AUTOMATION', items: ['Bot Center'] },
                 { title: 'TRADING', items: ['Positions', 'Orders', 'Strategies'] },
-                { title: 'ANALYTICS', items: ['Analytics'] },
+                { title: 'ANALYTICS', items: ['Analytics', 'Portfolio Analytics'] },
                 { title: 'SYSTEM', items: ['Risk', 'Logs'] }
             ];
             // Below md, this is an off-canvas drawer over the content (fixed,
@@ -5529,6 +5530,369 @@
             );
         };
 
+        // --- PORTFOLIO ANALYTICS (portfolio vs benchmarks) ---
+        // Backed by /api/portfolio/analytics (analytics/portfolio_analytics.py):
+        // values are the bot's own ledger, benchmarks are BTC and a 60/40
+        // BTC/ETH buy-and-hold index, ratios need 14+ daily returns.
+        const _PORTFOLIO_PERIODS = [
+            { value: 'all', label: 'Since inception' },
+            { value: '90',  label: 'Last 90 days' },
+            { value: '30',  label: 'Last 30 days' },
+            { value: '7',   label: 'Last 7 days' },
+        ];
+        const _MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        const _SERIES_COLORS = { portfolio: '#6366f1', bitcoin: '#f59e0b', index: '#71717a' };
+        const fmtPp = (n) => n == null ? '—' : `${n >= 0 ? '+' : '−'}${Math.abs(n).toFixed(Math.abs(n) < 1 ? 2 : 1)}pp`;
+        const fmtUsdPlain = (n) => n == null ? '—' : `$${Math.round(n).toLocaleString()}`;
+
+        const TabPortfolioAnalytics = ({ showToast }) => {
+            const { LineChart, Line, BarChart, Bar, Cell, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine } = window.Recharts;
+            const [period, setPeriod] = useState('all');
+            const [data, setData] = useState(null);
+            const [isLoading, setIsLoading] = useState(true);
+
+            useEffect(() => {
+                let cancelled = false;
+                const fetchData = async () => {
+                    try {
+                        const qs = period === 'all' ? '' : `?days=${period}`;
+                        const res = await fetch(`http://localhost:8000/api/portfolio/analytics${qs}`);
+                        if (res.ok && !cancelled) setData(await res.json());
+                    } catch (err) {
+                        console.error('Portfolio analytics fetch error:', err);
+                    } finally {
+                        if (!cancelled) setIsLoading(false);
+                    }
+                };
+                setIsLoading(true);
+                fetchData();
+                const interval = setInterval(fetchData, 60000);
+                return () => { cancelled = true; clearInterval(interval); };
+            }, [period]);
+
+            if (!data || data.empty) {
+                return (
+                    <div className="panel rounded-2xl p-10 text-center text-sm text-slate-500 dark:text-zinc-500">
+                        {isLoading ? 'Loading portfolio analytics...' : data && data.empty ? 'No trades yet — portfolio analytics start with the first position.' : 'Could not load portfolio analytics — check that the API is running.'}
+                    </div>
+                );
+            }
+
+            const { span, values: v, growth, portfolio: p, bitcoin: b, monthly: mo, attribution: at, meta } = data;
+            const ratiosReady = span.daily_returns >= span.min_returns_for_ratios;
+            const cagrReady = span.days >= span.min_days_for_cagr;
+            const shortSpan = span.days < 2;
+            const startLabel = new Date(span.start).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+            const spanLabel = span.days >= 1 ? `${Math.floor(span.days)} day${Math.floor(span.days) === 1 ? '' : 's'}` : `${Math.max(1, Math.round(span.days * 24))} hour${Math.round(span.days * 24) === 1 ? '' : 's'}`;
+            const vsBtc = b.total_return_pct != null ? p.total_return_pct - b.total_return_pct : null;
+            const diff = (a, c) => a != null && c != null ? a - c : null;
+
+            const fmtAxisTime = (iso) => {
+                const d = new Date(iso);
+                return shortSpan
+                    ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' })
+                    : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
+            };
+
+            // Monthly heatmap colour scale follows the largest monthly move
+            // on record (floored at 1%) so small early months still read.
+            const monthScale = Math.max(1, ...mo.months.map(m => Math.abs(m.return_pct)));
+            const monthCell = (r) => ({ backgroundColor: r >= 0 ? `rgba(16, 185, 129, ${0.2 + 0.8 * Math.min(1, r / monthScale)})` : `rgba(239, 68, 68, ${0.2 + 0.8 * Math.min(1, -r / monthScale)})` });
+            const monthLookup = {};
+            mo.months.forEach(m => { monthLookup[`${m.year}-${m.month}`] = m.return_pct; });
+
+            const attributionRows = [
+                { label: 'Selection', value: at.selection_pct, note: ratiosReady ? null : `needs ${span.min_returns_for_ratios}+ daily returns` },
+                { label: 'Market beta', value: at.market_pct, note: ratiosReady ? null : `needs ${span.min_returns_for_ratios}+ daily returns` },
+                { label: 'Fees & funding', value: at.costs_pct },
+                { label: 'Total', value: at.total_pct, total: true },
+            ];
+            if (!ratiosReady) attributionRows.splice(0, 2, { label: 'Before costs', value: at.gross_pct });
+            const chartRows = attributionRows.filter(r => r.value != null);
+
+            const benchmarkRows = [
+                { label: 'Total return', sub: span.days >= 1 ? 'Over the period' : 'Since inception', value: fmtSignedPct(p.total_return_pct, 2), diff: fmtPp(vsBtc), good: vsBtc },
+                { label: 'Annualised', sub: cagrReady ? 'CAGR' : `CAGR · needs ${span.min_days_for_cagr}+ days`, value: fmtSignedPct(p.annualised_pct), diff: fmtPp(diff(p.annualised_pct, b.annualised_pct)), good: diff(p.annualised_pct, b.annualised_pct) },
+                { label: 'Volatility', sub: 'Annualised, daily returns', value: p.volatility_pct != null ? `${p.volatility_pct.toFixed(1)}%` : '—', diff: fmtPp(diff(p.volatility_pct, b.volatility_pct)), good: diff(b.volatility_pct, p.volatility_pct) },
+                { label: 'Max drawdown', sub: 'Peak to trough', value: p.max_drawdown_pct < 0 ? fmtSignedPct(p.max_drawdown_pct) : '0.0%', diff: fmtPp(diff(p.max_drawdown_pct, b.max_drawdown_pct)), good: diff(p.max_drawdown_pct, b.max_drawdown_pct) },
+                { label: 'Sharpe ratio', sub: 'Risk-adjusted, 0% risk-free', value: p.sharpe != null ? p.sharpe.toFixed(2) : '—', diff: diff(p.sharpe, b.sharpe) != null ? `${diff(p.sharpe, b.sharpe) >= 0 ? '+' : '−'}${Math.abs(diff(p.sharpe, b.sharpe)).toFixed(2)}` : '—', good: diff(p.sharpe, b.sharpe) },
+                { label: 'Positive days', sub: span.days < 1 ? 'Partial first day only' : `${span.daily_returns} day${span.daily_returns === 1 ? '' : 's'} measured`, value: p.positive_days_pct != null ? `${p.positive_days_pct.toFixed(0)}%` : '—', diff: fmtPp(diff(p.positive_days_pct, b.positive_days_pct)), good: diff(p.positive_days_pct, b.positive_days_pct) },
+            ];
+
+            const benchmarkInsight = b.total_return_pct == null
+                ? 'No Bitcoin price history covers this period yet, so the comparison is unavailable.'
+                : `The portfolio ${vsBtc >= 0 ? 'beat' : 'trailed'} Bitcoin by ${fmtPp(Math.abs(vsBtc)).replace(/^[+−]/, '')} over the period (${fmtSignedPct(p.total_return_pct, 2)} vs ${fmtSignedPct(b.total_return_pct, 2)}).`
+                  + (ratiosReady && p.sharpe != null && b.sharpe != null
+                      ? ` Its Sharpe ratio is ${p.sharpe >= b.sharpe ? 'higher' : 'lower'} (${p.sharpe.toFixed(2)} vs ${b.sharpe.toFixed(2)}), so it earned ${p.sharpe >= b.sharpe ? 'more' : 'less'} per unit of risk.`
+                      : ` Risk comparisons need ${span.min_returns_for_ratios}+ daily returns — ${span.daily_returns} so far.`);
+
+            const attributionInsight = ratiosReady && at.market_pct != null
+                ? `${fmtPp(at.market_pct)} of the return is explained by Bitcoin exposure (beta ${data.beta.toFixed(2)} × BTC's ${fmtSignedPct(b.total_return_pct)}). Selection added ${fmtPp(at.selection_pct)} on top, and fees and funding cost ${fmtPp(-at.costs_pct).replace(/^\+/, '')}.`
+                : `Trading returned ${fmtPp(at.gross_pct)} before costs; fees and funding took ${fmtPp(-at.costs_pct).replace(/^\+/, '')}, leaving ${fmtPp(at.total_pct)}. Splitting the rest into market beta and selection needs ${span.min_returns_for_ratios}+ daily returns.`;
+
+            const handleReport = () => {
+                const summary = [
+                    { Metric: 'Period start (UTC)', Portfolio: span.start, Bitcoin: '' },
+                    { Metric: 'Total return %', Portfolio: p.total_return_pct, Bitcoin: b.total_return_pct },
+                    { Metric: 'Annualised %', Portfolio: p.annualised_pct, Bitcoin: b.annualised_pct },
+                    { Metric: 'Volatility %', Portfolio: p.volatility_pct, Bitcoin: b.volatility_pct },
+                    { Metric: 'Max drawdown %', Portfolio: p.max_drawdown_pct, Bitcoin: b.max_drawdown_pct },
+                    { Metric: 'Sharpe', Portfolio: p.sharpe, Bitcoin: b.sharpe },
+                    { Metric: 'Beta vs BTC', Portfolio: data.beta, Bitcoin: '' },
+                    { Metric: 'Alpha %', Portfolio: data.alpha_pct, Bitcoin: '' },
+                    { Metric: 'Fees paid', Portfolio: at.fees, Bitcoin: '' },
+                    { Metric: 'Net funding', Portfolio: at.funding, Bitcoin: '' },
+                ];
+                const growthRows = growth.map(g => ({ 'Time (UTC)': g.time, Portfolio: g.portfolio, Bitcoin: g.bitcoin, '60/40 index': g.index }));
+                const monthRows = mo.months.map(m => ({ Year: m.year, Month: _MONTHS[m.month - 1], 'Return %': m.return_pct }));
+                const workbook = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(summary), 'Summary');
+                XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(growthRows), 'Growth of 10k');
+                XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(monthRows), 'Monthly');
+                XLSX.writeFile(workbook, `portfolio-analytics-${new Date().toISOString().slice(0, 10)}.xlsx`);
+                showToast('Portfolio report exported');
+            };
+
+            const kpiCard = (title, iconPath, value, sub, note, extra) => (
+                <div className="panel rounded-2xl p-5 flex flex-col">
+                    <div className="flex items-start justify-between gap-3">
+                        <span className="text-xs font-bold text-slate-500 dark:text-zinc-400">{title}</span>
+                        <div className="w-8 h-8 rounded-lg bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200 dark:border-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">{iconPath}</svg>
+                        </div>
+                    </div>
+                    <div className="text-2xl font-black text-slate-900 dark:text-white number mt-2">{value}</div>
+                    <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">{sub}</div>
+                    {extra}
+                    {note && <div className="text-[11px] text-slate-400 dark:text-zinc-600 mt-auto pt-3">{note}</div>}
+                </div>
+            );
+
+            return (
+                <div className="space-y-5 pb-5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                        <div className="min-w-0">
+                            <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">Portfolio Analytics</h1>
+                            <p className="text-sm text-slate-500 dark:text-zinc-400 mt-1">
+                                Performance study since <strong className="text-slate-900 dark:text-white">{startLabel}</strong>
+                                {' · '}<strong className="text-slate-900 dark:text-white">{spanLabel}</strong>
+                                {' · '}benchmarked against BTC and a 60/40 BTC/ETH index
+                            </p>
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0">
+                            <ThemedSelect value={period} onChange={setPeriod} options={_PORTFOLIO_PERIODS} className="text-sm" />
+                            <button
+                                type="button"
+                                onClick={handleReport}
+                                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors flex items-center gap-1.5"
+                            >
+                                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
+                                Report
+                            </button>
+                        </div>
+                    </div>
+
+                    {!ratiosReady && (
+                        <div className="flex items-start gap-3 p-3.5 rounded-xl border border-amber-200 dark:border-amber-500/25 bg-amber-50 dark:bg-amber-500/5 text-xs text-amber-800 dark:text-amber-300/90 leading-relaxed">
+                            <svg className="w-4 h-4 shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+                            <span>
+                                Only {spanLabel} of history so far ({span.daily_returns} daily return{span.daily_returns === 1 ? '' : 's'}). Volatility, Sharpe, beta, alpha and the market/selection split appear after {span.min_returns_for_ratios} daily returns; annualised figures after {span.min_days_for_cagr} days. Values are the bot's own ledger from a {fmtUsdPlain(meta.starting_balance)} starting balance, not the Binance balance.
+                            </span>
+                        </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-5">
+                        {kpiCard('Total Return',
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6"/>,
+                            <span className={pnlTone(p.total_return_pct)}>{fmtSignedPct(p.total_return_pct, 2)}</span>,
+                            <span><span className={pnlTone(vsBtc)}>{fmtPp(vsBtc)}</span> vs BTC</span>,
+                            null,
+                            <div className="h-10 mt-3 -mx-1">
+                                <ResponsiveContainer width="100%" height="100%">
+                                    <LineChart data={growth}>
+                                        <YAxis hide domain={['dataMin', 'dataMax']} />
+                                        <Line type="monotone" dataKey="portfolio" stroke="#10b981" strokeWidth={2} dot={false} isAnimationActive={false} />
+                                    </LineChart>
+                                </ResponsiveContainer>
+                            </div>
+                        )}
+                        {kpiCard('Annualised',
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/>,
+                            p.annualised_pct != null ? <span className={pnlTone(p.annualised_pct)}>{fmtSignedPct(p.annualised_pct)}</span> : '—',
+                            cagrReady ? `CAGR over ${(span.days / 365).toFixed(1)} years` : `Needs ${span.min_days_for_cagr}+ days of history`,
+                            b.annualised_pct != null ? `BTC equivalent ${fmtSignedPct(b.annualised_pct)}` : 'Annualising a short period overstates it'
+                        )}
+                        {kpiCard('Sharpe Ratio',
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 6l9-3 9 3M3 6l3 9a3 3 0 006 0L9 6M21 6l-3 9a3 3 0 01-6 0l3-9M12 3v18m-4 0h8"/>,
+                            p.sharpe != null ? p.sharpe.toFixed(2) : '—',
+                            'risk-adjusted return',
+                            ratiosReady ? (p.sharpe != null && p.sharpe >= 1 ? 'Above 1.0 is considered good' : 'Below 1.0 is a weak risk-adjusted return') : `Needs ${span.min_returns_for_ratios}+ daily returns (${span.daily_returns} so far)`
+                        )}
+                        {kpiCard('Alpha',
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 21a9 9 0 100-18 9 9 0 000 18zm0-4a5 5 0 100-10 5 5 0 000 10zm0-4a1 1 0 100-2 1 1 0 000 2z"/>,
+                            data.alpha_pct != null ? <span className={pnlTone(data.alpha_pct)}>{fmtSignedPct(data.alpha_pct)}</span> : '—',
+                            'excess over beta-adjusted BTC',
+                            data.beta != null ? `Beta ${data.beta.toFixed(2)}` : `Needs ${span.min_returns_for_ratios}+ daily returns`
+                        )}
+                    </div>
+
+                    <div className="panel rounded-2xl p-5">
+                        <AnalyticsPanelHeader
+                            icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M7 12l3-3 3 3 4-4M8 21l4-4 4 4M3 4h18M4 4h16v12a1 1 0 01-1 1H5a1 1 0 01-1-1V4z"/>}
+                            title="Growth of $10,000"
+                            subtitle="Your portfolio against two benchmarks, rebased to a common start"
+                            right={
+                                <div className="hidden sm:flex items-center gap-4 text-[11px] text-slate-500 dark:text-zinc-400 shrink-0">
+                                    <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: _SERIES_COLORS.portfolio }}></span>Portfolio</span>
+                                    <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: _SERIES_COLORS.bitcoin }}></span>Bitcoin</span>
+                                    <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: _SERIES_COLORS.index }}></span>60/40 index</span>
+                                </div>
+                            }
+                        />
+                        <div className="h-[300px] w-full">
+                            <ResponsiveContainer width="100%" height="100%">
+                                <LineChart data={growth} margin={{ top: 8, right: 12, left: 4, bottom: 0 }}>
+                                    <CartesianGrid strokeDasharray="4 4" vertical={false} stroke={_CHART_GRID} />
+                                    <XAxis dataKey="time" axisLine={false} tickLine={false} tick={_CHART_TICK} tickFormatter={fmtAxisTime} minTickGap={40} />
+                                    <YAxis axisLine={false} tickLine={false} tick={_CHART_TICK} domain={['auto', 'auto']} tickFormatter={(val) => `$${Math.round(val).toLocaleString()}`} width={70} />
+                                    <Tooltip content={<AnalyticsChartTooltip render={(g) => (
+                                        <div className="space-y-0.5">
+                                            <div className="text-slate-500 dark:text-zinc-400 font-medium">{new Date(g.time).toLocaleString(undefined, { timeZone: 'UTC', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false })} UTC</div>
+                                            <div style={{ color: _SERIES_COLORS.portfolio }}>Portfolio {fmtUsdPlain(g.portfolio)}</div>
+                                            {g.bitcoin != null && <div style={{ color: _SERIES_COLORS.bitcoin }}>Bitcoin {fmtUsdPlain(g.bitcoin)}</div>}
+                                            {g.index != null && <div className="text-slate-500 dark:text-zinc-400">60/40 index {fmtUsdPlain(g.index)}</div>}
+                                        </div>
+                                    )} />} />
+                                    <Line type="monotone" dataKey="index" stroke={_SERIES_COLORS.index} strokeWidth={2} strokeDasharray="4 4" dot={false} isAnimationActive={false} connectNulls />
+                                    <Line type="monotone" dataKey="bitcoin" stroke={_SERIES_COLORS.bitcoin} strokeWidth={2} dot={false} isAnimationActive={false} connectNulls />
+                                    <Line type="monotone" dataKey="portfolio" stroke={_SERIES_COLORS.portfolio} strokeWidth={2.5} dot={false} isAnimationActive={false} />
+                                </LineChart>
+                            </ResponsiveContainer>
+                        </div>
+                        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mt-5 pt-4 border-t border-slate-100 dark:border-zinc-800/80">
+                            <AnalyticsFootStat label="Portfolio value" value={fmtUsdPlain(v.growth_portfolio)} valueClass={pnlTone(v.growth_portfolio - 10000)} note={`Ledger ${fmtSignedUsd(v.end - v.start)}`} />
+                            <AnalyticsFootStat label="Bitcoin" value={fmtUsdPlain(v.growth_bitcoin)} />
+                            <AnalyticsFootStat label="60/40 index" value={fmtUsdPlain(v.growth_index)} />
+                            <AnalyticsFootStat label="Outperformance vs BTC" value={v.growth_bitcoin != null ? fmtSignedUsd(v.growth_portfolio - v.growth_bitcoin) : '—'} valueClass={pnlTone(v.growth_bitcoin != null ? v.growth_portfolio - v.growth_bitcoin : null)} />
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 xl:grid-cols-5 gap-5">
+                        <div className="panel rounded-2xl p-5 xl:col-span-2 flex flex-col">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 6l9-3 9 3M3 6l3 9a3 3 0 006 0L9 6M21 6l-3 9a3 3 0 01-6 0l3-9M12 3v18m-4 0h8"/>}
+                                title="Versus Benchmarks"
+                                subtitle="Return and risk side by side, against Bitcoin"
+                            />
+                            <div className="grid grid-cols-[1fr_auto_auto] gap-x-6 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase pb-2">
+                                <div></div><div className="text-right">Portfolio</div><div className="text-right w-16">vs BTC</div>
+                            </div>
+                            {benchmarkRows.map(row => (
+                                <div key={row.label} className="grid grid-cols-[1fr_auto_auto] gap-x-6 items-center py-2.5 border-t border-slate-100 dark:border-zinc-800/80">
+                                    <div className="min-w-0">
+                                        <div className="text-sm font-bold text-slate-900 dark:text-white">{row.label}</div>
+                                        <div className="text-[11px] text-slate-500 dark:text-zinc-500">{row.sub}</div>
+                                    </div>
+                                    <div className="text-sm font-bold number text-slate-900 dark:text-white text-right">{row.value}</div>
+                                    <div className={`text-sm font-bold number text-right w-16 ${row.good == null ? 'text-slate-400 dark:text-zinc-500' : row.good >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>{row.diff}</div>
+                                </div>
+                            ))}
+                            <p className="text-sm text-slate-600 dark:text-zinc-300 leading-relaxed mt-4 pt-4 border-t border-slate-100 dark:border-zinc-800/80">{benchmarkInsight}</p>
+                            <div className="flex items-end justify-between gap-4 mt-auto pt-4">
+                                <AnalyticsFootStat label="Benchmark" value="Bitcoin (BTCUSDT)" />
+                                <div className="text-right">
+                                    <div className="text-[11px] text-slate-500 dark:text-zinc-500">Tracking error</div>
+                                    <div className="text-sm font-bold mt-1 text-slate-900 dark:text-white">{data.tracking_error_pct != null ? `${data.tracking_error_pct.toFixed(1)}%` : '—'}</div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="panel rounded-2xl p-5 xl:col-span-3 flex flex-col">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/>}
+                                title="Monthly Returns"
+                                subtitle="Every month since inception, colour-scaled to the largest move"
+                            />
+                            <div className="overflow-x-auto no-scrollbar">
+                                <div className="min-w-[560px]">
+                                    <div className="grid gap-1 mb-1" style={{ gridTemplateColumns: '40px repeat(12, minmax(0, 1fr))' }}>
+                                        <div></div>
+                                        {_MONTHS.map(m => <div key={m} className="text-[10px] text-center text-slate-400 dark:text-zinc-500">{m}</div>)}
+                                    </div>
+                                    {mo.years.map(y => (
+                                        <div key={y.year} className="grid gap-1 mb-1" style={{ gridTemplateColumns: '40px repeat(12, minmax(0, 1fr))' }}>
+                                            <div className="text-[11px] text-slate-500 dark:text-zinc-400 self-center">{y.year}</div>
+                                            {_MONTHS.map((_, i) => {
+                                                const r = monthLookup[`${y.year}-${i + 1}`];
+                                                return (
+                                                    <div key={i}
+                                                        title={r != null ? `${_MONTHS[i]} ${y.year}: ${fmtSignedPct(r, 2)}` : undefined}
+                                                        className={`h-9 rounded-md flex items-center justify-center text-[11px] font-bold number ${r != null ? 'text-white' : 'bg-slate-100 dark:bg-zinc-800/60 text-slate-300 dark:text-zinc-600'}`}
+                                                        style={r != null ? monthCell(r) : undefined}
+                                                    >
+                                                        {r != null ? `${r >= 0 ? '+' : '−'}${Math.abs(r).toFixed(1)}` : '—'}
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                            <div className="text-xs font-bold text-slate-900 dark:text-white mt-5 mb-1">By year</div>
+                            {mo.years.map(y => (
+                                <div key={y.year} className="flex items-center justify-between gap-4 py-2.5 border-t border-slate-100 dark:border-zinc-800/80">
+                                    <div>
+                                        <div className="text-sm font-bold text-slate-900 dark:text-white">{y.year}</div>
+                                        <div className="text-[11px] text-slate-500 dark:text-zinc-500">{y.months} month{y.months === 1 ? '' : 's'}</div>
+                                    </div>
+                                    <div className="flex items-center gap-6">
+                                        <span className={`text-sm font-bold number ${pnlTone(y.return_pct)}`}>{fmtSignedPct(y.return_pct, 2)}</span>
+                                        <span className="text-xs text-slate-500 dark:text-zinc-400 w-16 text-right">{y.up} / {y.months} up</span>
+                                    </div>
+                                </div>
+                            ))}
+                            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mt-auto pt-4 border-t border-slate-100 dark:border-zinc-800/80">
+                                <AnalyticsFootStat label="Best month" value={mo.best ? fmtSignedPct(mo.best.return_pct, 2) : '—'} valueClass={pnlTone(mo.best ? mo.best.return_pct : null)} note={mo.best ? `${_MONTHS[mo.best.month - 1]} ${mo.best.year}` : null} />
+                                <AnalyticsFootStat label="Worst month" value={mo.worst ? fmtSignedPct(mo.worst.return_pct, 2) : '—'} valueClass={pnlTone(mo.worst ? mo.worst.return_pct : null)} note={mo.worst ? `${_MONTHS[mo.worst.month - 1]} ${mo.worst.year}` : 'Needs 2+ months'} />
+                                <AnalyticsFootStat label="Positive months" value={`${mo.positive_months} / ${mo.total_months}`} note={mo.total_months ? `${(mo.positive_months / mo.total_months * 100).toFixed(0)}% of months` : null} />
+                                <AnalyticsFootStat label="Avg. month" value={fmtSignedPct(mo.avg_pct, 2)} valueClass={pnlTone(mo.avg_pct)} note={mo.median_pct != null ? `median ${fmtSignedPct(mo.median_pct, 2)}` : null} />
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="panel rounded-2xl p-5">
+                        <AnalyticsPanelHeader
+                            icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h10M4 12h16M4 18h7"/>}
+                            title="Return Attribution"
+                            subtitle={`Where the ${fmtSignedPct(at.total_pct, 2)} came from, in percentage points of starting value`}
+                        />
+                        <div className="w-full" style={{ height: `${chartRows.length * 44 + 30}px` }}>
+                            <ResponsiveContainer width="100%" height="100%">
+                                <BarChart data={chartRows} layout="vertical" margin={{ top: 0, right: 16, left: 8, bottom: 0 }}>
+                                    <CartesianGrid strokeDasharray="4 4" horizontal={false} stroke={_CHART_GRID} />
+                                    <XAxis type="number" axisLine={false} tickLine={false} tick={_CHART_TICK} tickFormatter={(val) => `${val >= 0 ? '+' : '−'}${Math.abs(val).toFixed(2)}pp`} />
+                                    <YAxis type="category" dataKey="label" axisLine={false} tickLine={false} tick={_CHART_TICK} width={110} />
+                                    <ReferenceLine x={0} stroke="rgba(148, 163, 184, 0.45)" />
+                                    <Tooltip cursor={{ fill: 'rgba(148, 163, 184, 0.08)' }} content={<AnalyticsChartTooltip render={(r) => `${r.label}: ${fmtPp(r.value)}`} />} />
+                                    <Bar dataKey="value" radius={4} maxBarSize={22} isAnimationActive={false}>
+                                        {chartRows.map((r, i) => <Cell key={i} fill={r.total ? '#6366f1' : r.value >= 0 ? '#10b981' : '#ef4444'} />)}
+                                    </Bar>
+                                </BarChart>
+                            </ResponsiveContainer>
+                        </div>
+                        <p className="text-sm text-slate-600 dark:text-zinc-300 leading-relaxed mt-4 mb-2 max-w-[80ch]">{attributionInsight}</p>
+                        {attributionRows.map(r => (
+                            <AnalyticsStatRow key={r.label}
+                                label={r.label === 'Fees & funding' ? `Fees & funding (${fmtSignedUsd(-at.fees + at.funding)})` : r.label}
+                                value={r.value != null ? fmtPp(r.value) : (r.note || '—')}
+                                valueClass={r.value != null ? pnlTone(r.value) : 'text-slate-400 dark:text-zinc-500 font-medium'}
+                            />
+                        ))}
+                    </div>
+                </div>
+            );
+        };
+
         // --- GOAL BOARD (150-day compounding profit-target tracker) ---
         // Target amounts are pure math (starting capital compounding at a
         // fixed daily rate), computed here rather than fetched -- only
@@ -6158,6 +6522,7 @@
                     case 'Notes':     return <TabNotes showToast={showToast} />;
                     case 'Goal Board': return <TabGoalBoard showToast={showToast} />;
                     case 'Analytics': return <TabAnalytics showToast={showToast} />;
+                    case 'Portfolio Analytics': return <TabPortfolioAnalytics showToast={showToast} />;
                     default:          return <TabDashboard />;
                 }
             };

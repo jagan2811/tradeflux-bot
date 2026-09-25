@@ -19,6 +19,7 @@ from core.config.settings import Settings, settings
 from core.logging import setup_logger
 from core.singleton_lock import register_pid, STALE_AFTER_SECONDS
 from analytics.trade_analytics import compute_trade_analytics
+from analytics.portfolio_analytics import build_daily_series, compute_portfolio_analytics
 from scripts.reset_local_state_after_exchange_reset import (
     check_exchange_clear, get_table_counts, kill_switch_is_active, wipe_tables,
 )
@@ -1493,6 +1494,86 @@ async def get_trade_analytics(
         "days": days,
         "since": first_activity.isoformat() + "Z" if first_activity else None,
         "open_positions": open_count,
+    }
+    return result
+
+@app.get("/api/portfolio/analytics")
+async def get_portfolio_analytics(
+    session: AsyncSession = Depends(get_db_session),
+    cfg:     Settings     = Depends(get_current_settings),
+    days:    int | None   = None,
+):
+    """
+    Portfolio-level performance for the Portfolio Analytics tab: growth vs
+    Bitcoin and a 60/40 BTC/ETH index, return and risk ratios, monthly
+    returns, and return attribution. `days` limits it to the last N days;
+    omitted means since the first trade.
+
+    Values come from the bot's own ledger -- starting balance + realized
+    P/L - fees + funding, plus unrealized P/L at "now" -- the same basis as
+    TradingRepository.get_current_equity, NOT the real Binance balance
+    (which also carries testnet history from before any local reset, so it
+    can't be used to measure these trades' returns). The math lives in
+    analytics/portfolio_analytics.py.
+    """
+    inception = (await session.execute(text("SELECT MIN(opened_at) FROM positions"))).scalar()
+    if inception is None:
+        return {"empty": True}
+
+    now = utcnow()
+
+    realized_rows =(await session.execute(text("""
+        SELECT COALESCE(closed_at, updated_at) AS ts, realized_pnl AS delta
+        FROM positions WHERE realized_pnl <> 0
+    """))).fetchall()
+    fee_rows = (await session.execute(text("""
+        SELECT updated_at AS ts, commission_paid AS fee
+        FROM order_executions WHERE commission_paid > 0
+    """))).fetchall()
+    funding_rows = (await session.execute(text(
+        "SELECT income_time AS ts, income FROM funding_fee_events"
+    ))).fetchall()
+
+    events = (
+        [(r[0], float(r[1])) for r in realized_rows]
+        + [(r[0], -float(r[1])) for r in fee_rows]
+        + [(r[0], float(r[1])) for r in funding_rows]
+    )
+    # An entry fill's fee is stamped a few ms before its position row's
+    # opened_at -- start at the earliest fill so those fees fall inside
+    # the window instead of silently shrinking the starting value. Funding
+    # is deliberately NOT considered: Binance's funding history can predate
+    # every position in this DB (e.g. after a local reset), and those
+    # charges belong in the starting value, not the return of these trades.
+    inception = min([inception] + [r[0] for r in fee_rows])
+    start_time = max(inception, now - timedelta(days=days)) if days else inception
+    repo = TradingRepository(session)
+    end_value = await repo.get_current_equity(cfg.INITIAL_PAPER_BALANCE, use_live_prices=True)
+    start_value = cfg.INITIAL_PAPER_BALANCE + sum(d for ts, d in events if ts < start_time)
+    points = build_daily_series(start_time, start_value, now, end_value, events)
+
+    in_window = lambda ts: start_time <= ts < now
+    fees = sum(float(r[1]) for r in fee_rows if in_window(r[0]))
+    funding = sum(float(r[1]) for r in funding_rows if in_window(r[0]))
+
+    # One close per hour is plenty to value daily points, and keeps a
+    # multi-month window from pulling hundreds of thousands of 1m candles.
+    async def hourly_closes(symbol: str):
+        rows = (await session.execute(text("""
+            SELECT DISTINCT ON (date_trunc('hour', timestamp)) timestamp, close
+            FROM candlesticks
+            WHERE symbol = :symbol AND interval = '1m' AND timestamp >= :since
+            ORDER BY date_trunc('hour', timestamp), timestamp DESC
+        """), {"symbol": symbol, "since": start_time - timedelta(days=1)})).fetchall()
+        return [(r[0], float(r[1])) for r in rows]
+
+    result = compute_portfolio_analytics(
+        points, await hourly_closes("BTCUSDT"), await hourly_closes("ETHUSDT"), fees, funding,
+    )
+    result["meta"] = {
+        "days": days,
+        "inception": inception.isoformat() + "Z",
+        "starting_balance": cfg.INITIAL_PAPER_BALANCE,
     }
     return result
 
