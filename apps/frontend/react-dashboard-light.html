@@ -4903,6 +4903,31 @@
             const startEdit = (note) => { setEditingId(note.id); setEditingContent(note.content); };
             const cancelEdit = () => { setEditingId(null); setEditingContent(''); };
 
+            const handleCopy = async (content) => {
+                try {
+                    if (navigator.clipboard && window.isSecureContext) {
+                        await navigator.clipboard.writeText(content);
+                    } else {
+                        // Fallback for a non-secure context (e.g. this file
+                        // opened directly as file:// rather than served over
+                        // http/https) -- navigator.clipboard is only
+                        // available in secure contexts.
+                        const textarea = document.createElement('textarea');
+                        textarea.value = content;
+                        textarea.style.position = 'fixed';
+                        textarea.style.opacity = '0';
+                        document.body.appendChild(textarea);
+                        textarea.focus();
+                        textarea.select();
+                        document.execCommand('copy');
+                        document.body.removeChild(textarea);
+                    }
+                    showToast('Note copied to clipboard');
+                } catch (err) {
+                    showToast('Failed to copy note');
+                }
+            };
+
             const saveEdit = async (id) => {
                 const content = editingContent.trim();
                 if (!content) return;
@@ -5017,6 +5042,10 @@
                                             </>
                                         ) : (
                                             <>
+                                                <button onClick={() => handleCopy(note.content)} className="flex-1 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 text-xs font-bold hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors flex items-center justify-center gap-1.5">
+                                                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/></svg>
+                                                    Copy
+                                                </button>
                                                 <button onClick={() => startEdit(note)} className="flex-1 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 text-xs font-bold hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">
                                                     Edit
                                                 </button>
