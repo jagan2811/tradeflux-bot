@@ -340,7 +340,8 @@
         const Sidebar = ({ activeTab, setActiveTab, liveSignalsCount = 0, positionsCount = 0, mobileOpen = false, onMobileClose = () => {} }) => {
             const [isCollapsed, setIsCollapsed] = useState(false);
             const navGroups = [
-                { title: 'MAIN', items: ['Dashboard', 'Live Signals', 'Market Overview', 'Notes', 'Goal Board'] },
+                { title: 'MAIN', items: ['Dashboard', 'Live Signals', 'Notes', 'Goal Board'] },
+                { title: 'MARKETS', items: ['Market Overview'] },
                 { title: 'TRADING', items: ['Bot Center', 'Positions', 'Orders', 'Order History', 'Trade History', 'Strategies'] },
                 { title: 'ANALYTICS', items: ['Trading Analytics', 'Portfolio Analytics'] },
                 { title: 'SYSTEM', items: ['Risk', 'Logs'] }
