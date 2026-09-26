@@ -2258,6 +2258,19 @@
             return { backgroundColor: change >= 0 ? `rgba(16, 185, 129, ${a})` : `rgba(239, 68, 68, ${a})` };
         };
 
+        // Pill-style option switch (the equity chart's 1D/1W/1M/1Y look).
+        // `fill` stretches the buttons across the full width.
+        const SegmentedControl = ({ options, value, onChange, size = 'md', fill = false, className = '' }) => (
+            <div className={`flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-zinc-900/60 border border-slate-200 dark:border-zinc-800 ${className}`} role="group">
+                {options.map(o => (
+                    <button key={o} type="button" onClick={() => onChange(o)} aria-pressed={value === o}
+                        className={`${fill ? 'flex-1' : ''} ${size === 'sm' ? 'px-1.5 py-0.5 text-[10px]' : 'px-3 py-1 text-xs'} rounded-md font-bold transition-colors ${value === o ? 'bg-white dark:bg-zinc-700 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'}`}>
+                        {o}
+                    </button>
+                ))}
+            </div>
+        );
+
         const DashCard = ({ children, className = '' }) => (
             <div className={`panel rounded-2xl p-5 ${className}`}>{children}</div>
         );
@@ -2267,7 +2280,7 @@
 
         // Trade count and fees over a picked window for the Dashboard's
         // Trades and Fees cards (each card keeps its own period).
-        const _DASHBOARD_PERIODS = ['1D', '1W', '1M', 'YTD', '1Y', 'ALL'].map(p => ({ value: p, label: p }));
+        const _DASHBOARD_PERIODS = ['1D', '1W', '1M', 'YTD', '1Y', 'ALL'];
         const useDashboardPeriodStats = (period) => {
             const [stats, setStats] = useState(null);
             useEffect(() => {
@@ -2399,21 +2412,23 @@
                     : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
             };
 
-            const statCard = (label, value, sub, subTone, iconPath, iconClass, right = null) => (
-                <DashCard className="relative flex items-center gap-4">
-                    <div className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${iconClass}`}>
-                        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">{iconPath}</svg>
+            const statCard = (label, value, sub, subTone, iconPath, iconClass, footer = null) => (
+                <DashCard className="flex flex-col justify-center gap-3">
+                    <div className="flex items-center gap-4">
+                        <div className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${iconClass}`}>
+                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">{iconPath}</svg>
+                        </div>
+                        <div className="min-w-0 flex-1">
+                            <div className="text-[10px] font-bold tracking-wider uppercase text-slate-500 dark:text-zinc-500">{label}</div>
+                            <div className="text-xl font-black text-slate-900 dark:text-white number truncate">{value}</div>
+                            <div className={`text-[11px] font-bold mt-0.5 truncate ${subTone}`}>{sub}</div>
+                        </div>
                     </div>
-                    <div className="min-w-0 flex-1">
-                        <div className="text-[10px] font-bold tracking-wider uppercase text-slate-500 dark:text-zinc-500">{label}</div>
-                        <div className="text-xl font-black text-slate-900 dark:text-white number truncate">{value}</div>
-                        <div className={`text-[11px] font-bold mt-0.5 truncate ${subTone}`}>{sub}</div>
-                    </div>
-                    {right && <div className="absolute top-3 right-3">{right}</div>}
+                    {footer}
                 </DashCard>
             );
             const periodPicker = (value, onChange) => (
-                <ThemedSelect value={value} onChange={onChange} options={_DASHBOARD_PERIODS} className="text-[10px] px-1.5 py-0.5" />
+                <SegmentedControl options={_DASHBOARD_PERIODS} value={value} onChange={onChange} size="sm" fill />
             );
 
             return (
@@ -2501,14 +2516,7 @@
                                         </div>
                                     )}
                                 </div>
-                                <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-zinc-900/60 border border-slate-200 dark:border-zinc-800 self-start">
-                                    {_EQUITY_RANGES.map(r => (
-                                        <button key={r} type="button" onClick={() => setRange(r)}
-                                            className={`px-3 py-1 rounded-md text-xs font-bold transition-colors ${range === r ? 'bg-white dark:bg-zinc-700 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'}`}>
-                                            {r}
-                                        </button>
-                                    ))}
-                                </div>
+                                <SegmentedControl options={_EQUITY_RANGES} value={range} onChange={setRange} className="self-start" />
                             </div>
                             <div className="h-[260px] w-full mt-4">
                                 <ResponsiveContainer width="100%" height="100%">
