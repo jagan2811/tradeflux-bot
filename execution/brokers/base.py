@@ -125,6 +125,19 @@ class BrokerClient(ABC):
         """
         return []
 
+    async def get_account_trades(self, symbol: str, start_time_ms: int) -> List[Dict[str, Any]]:
+        """
+        This account's own fills for `symbol` since start_time_ms, oldest
+        first, each carrying side, qty, price, commission, time (ms) and
+        orderId -- OrderManager.recover_closed_position uses these to book
+        a close the OMS never saw (a position the broker reports flat
+        while the ledger still has it open). Returns [] here: the paper
+        broker settles every fill through the normal execution-report
+        path, so there is nothing to recover. LiveBrokerClient overrides
+        this with Binance's /fapi/v1/userTrades.
+        """
+        return []
+
     async def get_min_notional(self, symbol: str) -> float:
         """
         The minimum tradable order notional for this symbol. Not abstract:

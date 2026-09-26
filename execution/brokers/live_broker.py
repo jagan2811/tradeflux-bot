@@ -102,3 +102,6 @@ class LiveBrokerClient(BrokerClient):
 
     async def get_funding_fee_history(self, start_time_ms: Optional[int] = None) -> List[Dict[str, Any]]:
         return await self.rest.get_income_history(income_type="FUNDING_FEE", start_time_ms=start_time_ms)
+
+    async def get_account_trades(self, symbol: str, start_time_ms: int) -> List[Dict[str, Any]]:
+        return await self.rest.get_account_trades(symbol, start_time_ms)

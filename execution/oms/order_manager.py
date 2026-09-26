@@ -8,7 +8,7 @@ from core.config.settings import settings
 from core.exceptions import RiskViolationError, ExecutionError, OrderNotFoundError, ReduceOnlyRejectedError
 from core.logging import setup_logger, notify
 from core.alerting import send_alert
-from core.time_utils import utcnow
+from core.time_utils import utcnow, utcfromtimestamp, to_epoch_ms
 from core.models.enums import OrderSide, OrderType, OrderStatus, PositionSide, PositionStatus, ExitReason
 from core.models.events import SignalEvent, ExecutionReportEvent
 
@@ -21,6 +21,7 @@ from execution.oms.idempotency import IdempotencyKeyGenerator
 from execution.oms.state_machine import OrderStateMachine
 from execution.oms.position_store import PositionStore, PositionSnapshot
 from execution.oms.locks import PerKeyLock
+from execution.oms.recovery import match_closing_fills
 from risk.risk_manager import RiskManager
 
 logger = setup_logger("OrderManager")
@@ -1358,6 +1359,103 @@ class OrderManager:
         for sibling in siblings:
             await self._cancel_and_mark(symbol, sibling.client_order_id, "sibling bracket order")
 
+    async def recover_closed_position(self, snap: PositionSnapshot) -> bool:
+        """
+        Books the close of a position the broker reports flat but our
+        ledger still has open -- an exit fill the OMS never applied.
+        Confirmed live: take-profit orders wrongly marked EXPIRED (see
+        _reconcile_one_order_locked) stayed live on Binance, fired, and
+        their fills were dropped; six positions then sat "open" for hours
+        while the naked-position guard re-placed TPs every minute.
+
+        Finds the closing fills in the broker's own trade history since the
+        position opened (execution/oms/recovery.py), books them exactly
+        like _handle_exit_fill would have (realized P/L net of the exit fee,
+        closed at the real fill time) with a FILLED ..._RECOVERED order row
+        for the audit trail, then cancels anything still resting for the
+        position on either side. Returns False -- touching nothing -- when
+        the fills don't account for the whole position, so a genuinely
+        unexplained mismatch still goes to manual review.
+        """
+        async with self._locks.get(snap.bot_id, snap.symbol):
+            async with AsyncSessionLocal() as session:
+                position = await session.get(Position, snap.id)
+            if position is None or position.status != PositionStatus.OPEN or position.opened_at is None:
+                return False
+
+            side = position.side.value if hasattr(position.side, "value") else position.side
+            trades = await self.broker.get_account_trades(position.symbol, to_epoch_ms(position.opened_at) - 5000)
+            closing = match_closing_fills(side, float(position.size), trades)
+            if closing is None:
+                return False
+
+            direction = 1.0 if side == PositionSide.LONG.value else -1.0
+            realized_delta = direction * (closing.avg_price - position.avg_entry_price) * closing.quantity - closing.fee
+            closed_at = utcfromtimestamp(closing.last_time_ms / 1000.0)
+            exit_side = OrderSide.SELL if side == PositionSide.LONG.value else OrderSide.BUY
+
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                await repo.create_pending_order({
+                    "client_order_id": IdempotencyKeyGenerator.generate_exit_order_id(position.id, "RECOVERED"),
+                    "exchange_order_id": ",".join(closing.order_ids)[:50],
+                    "bot_id": position.bot_id,
+                    "strategy_id": position.strategy_id,
+                    "symbol": position.symbol,
+                    "side": exit_side,
+                    "order_type": OrderType.MARKET,
+                    "status": OrderStatus.FILLED,
+                    "price": closing.avg_price,
+                    "quantity": closing.quantity,
+                    "filled_quantity": closing.quantity,
+                    "avg_fill_price": closing.avg_price,
+                    "commission_paid": closing.fee,
+                    "commission_asset": "USDT",
+                    "position_id": position.id,
+                    "leg": "RECOVERED",
+                    "review_reason": "exit fill recovered from broker trade history",
+                    "created_at": closed_at,
+                    "updated_at": closed_at,
+                })
+                await repo.close_position(position.id, realized_delta, closed_at=closed_at)
+            self.position_store.remove(snap.bot_id, snap.symbol)
+
+        await self._cancel_position_leftovers(position.id, position.symbol)
+        fee_note = f" (fees in {', '.join(closing.non_usd_fee_assets)} not included)" if closing.non_usd_fee_assets else ""
+        message = (
+            f"pos={position.id} {position.symbol} bot={position.bot_id}: broker closed it at "
+            f"{closing.avg_price:.6g} on {closed_at:%Y-%m-%d %H:%M:%S} UTC but the fill was never applied -- "
+            f"booked now, realized PnL {realized_delta:+.4f}{fee_note}."
+        )
+        logger.warning(f"[POSITION RECOVERED] {message}")
+        notify("WARNING", f"Recovered missed close: {position.symbol} (pos={position.id}) realized PnL {realized_delta:+.4f}")
+        await send_alert("Missed Position Close Recovered", message)
+        return True
+
+    async def _cancel_position_leftovers(self, position_id: int, symbol: str) -> None:
+        """Cancels every order still live for a closed position: DB rows in
+        a non-terminal state, plus broker-side orders in the position's
+        NXS_EXIT_{id}_ id family that our DB no longer tracks as open (the
+        wrongly-EXPIRED ones) -- all reduce-only, but left resting they
+        would act on the next position opened in the same symbol."""
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            db_open = [o for o in await repo.get_open_orders(symbol=symbol) if o.position_id == position_id]
+        for order in db_open:
+            await self._cancel_and_mark(symbol, order.client_order_id, "leftover order for recovered position")
+
+        prefix = f"NXS_EXIT_{position_id}_"
+        tracked = {o.client_order_id for o in db_open}
+        try:
+            broker_open = await self.broker.get_open_orders(symbol)
+        except Exception as e:
+            logger.warning(f"Could not list broker orders for {symbol} while cleaning up pos={position_id}: {e}")
+            return
+        for o in broker_open:
+            client_order_id = o.get("clientOrderId") or o.get("client_order_id") or ""
+            if client_order_id.startswith(prefix) and client_order_id not in tracked:
+                await self._cancel_and_mark(symbol, client_order_id, "untracked leftover order for recovered position")
+
     async def _handle_exit_partial_fill(
         self, order, event: ExecutionReportEvent, previous_filled_quantity: float
     ) -> None:
@@ -1704,6 +1802,32 @@ class OrderManager:
                 async with AsyncSessionLocal() as session:
                     repo = TradingRepository(session)
                     await repo.update_order(order.client_order_id, dead_check_count=new_count)
+                return
+
+            if order.exchange_order_id:
+                # Binance acknowledged this order (it has an exchange id), so
+                # "never reached the exchange" is false. Confirmed live:
+                # lookups occasionally answer "not found" for bracket orders
+                # that are genuinely resting, and expiring them made the
+                # naked-position guard stack up replacement TPs while the
+                # original stayed live -- when it fired, its fill arrived
+                # for an EXPIRED row and was dropped, leaving the position
+                # open in our ledger but flat on Binance. Keep it open and
+                # back off to the slow recheck cadence instead; a position
+                # that really did close is booked by recover_closed_position.
+                if new_count == self._DEAD_CHECK_THRESHOLD:
+                    logger.warning(
+                        f"[RECONCILE] {order.client_order_id} (exchange id {order.exchange_order_id}) not "
+                        f"found by broker lookups {new_count}x -- it was acknowledged, so keeping it open."
+                    )
+                async with AsyncSessionLocal() as session:
+                    repo = TradingRepository(session)
+                    await repo.update_order(
+                        order.client_order_id,
+                        dead_check_count=new_count,
+                        last_checked_at=utcnow(),
+                        review_reason="broker lookups can't find this acknowledged order -- kept open",
+                    )
                 return
 
             logger.critical(

@@ -14,7 +14,7 @@ from sqlalchemy import text
 from core.exceptions import ExecutionError, ReduceOnlyRejectedError
 from core.models.enums import OrderSide, OrderType, OrderStatus, ExitReason, PositionSide, PositionStatus
 from core.models.events import SignalEvent, ExecutionReportEvent
-from core.time_utils import utcnow
+from core.time_utils import utcnow, to_epoch_ms
 from database.repository import TradingRepository
 from database.models.position import Position
 from execution.brokers.paper_broker import PaperBrokerClient
@@ -1360,7 +1360,23 @@ async def test_resolve_stale_orders_requires_repeated_misses_before_expiring_an_
         assert order.status == OrderStatus.NEW, f"should not expire before {om._DEAD_CHECK_THRESHOLD} misses"
         assert order.dead_check_count == expected_miss_count
 
-    # The broker's threshold-th consecutive "not found" now retires it.
+    # The broker acknowledged this order (it has an exchange id), so even
+    # the threshold-th "not found" must not retire it -- confirmed live,
+    # expiring an acknowledged bracket let its later fill be dropped.
+    await om.resolve_stale_orders()
+    db_session.expire_all()
+    order = await repo.get_order_by_client_id(sl_client_order_id)
+    assert order.exchange_order_id
+    assert order.status == OrderStatus.NEW
+    assert order.dead_check_count == om._DEAD_CHECK_THRESHOLD
+    assert "kept open" in (order.review_reason or "")
+
+    # An order the broker never acknowledged is still retired at the threshold.
+    await db_session.execute(text(
+        "UPDATE order_executions SET exchange_order_id = NULL, dead_check_count = :n, last_checked_at = NULL "
+        "WHERE client_order_id = :cid"
+    ), {"n": om._DEAD_CHECK_THRESHOLD - 1, "cid": sl_client_order_id})
+    await db_session.commit()
     await om.resolve_stale_orders()
     db_session.expire_all()
     order = await repo.get_order_by_client_id(sl_client_order_id)
@@ -2283,3 +2299,75 @@ async def test_concurrent_close_and_take_profit_update_do_not_corrupt_state(om, 
         base = o.client_order_id.split("_R")[0]
         assert base not in seen_bases, f"duplicate live order family: {o.client_order_id}"
         seen_bases.add(base)
+
+
+async def test_recover_closed_position_books_a_missed_exit_fill(om, db_session):
+    """
+    A position the broker reports flat while our ledger still has it open
+    (its exit fill was dropped) is booked from the broker's own trade
+    history: realized PnL net of the exit fee, closed at the real fill
+    time, a FILLED ..._RECOVERED order row, and every order still live for
+    it cancelled.
+    """
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None
+
+    fill_ms = to_epoch_ms(utcnow() + timedelta(minutes=5))
+
+    async def trades(symbol, start_time_ms):
+        return [
+            {"side": "BUY", "qty": "1.0", "price": "100.0", "commission": "0.05", "commissionAsset": "USDT", "time": start_time_ms + 5000, "orderId": 1},
+            {"side": "SELL", "qty": "1.0", "price": "108.0", "commission": "0.06", "commissionAsset": "USDT", "time": fill_ms, "orderId": 2},
+        ]
+
+    broker.get_account_trades = trades
+    assert await om.recover_closed_position(snap) is True
+    await _drain(broker)
+
+    db_session.expire_all()
+    position = await db_session.get(Position, snap.id)
+    assert position.status == PositionStatus.CLOSED
+    assert position.realized_pnl == pytest.approx(8.0 - 0.06)
+    assert abs((position.closed_at - (utcnow() + timedelta(minutes=5))).total_seconds()) < 5
+    assert om.position_store.get(999, "BTCUSDT") is None
+
+    repo = TradingRepository(db_session)
+    recovered = await repo.get_order_by_client_id(f"NXS_EXIT_{snap.id}_RECOVERED")
+    assert recovered.status == OrderStatus.FILLED
+    assert recovered.avg_fill_price == pytest.approx(108.0)
+    assert recovered.commission_paid == pytest.approx(0.06)
+    still_open = [o for o in await repo.get_open_orders(symbol="BTCUSDT") if o.position_id == snap.id]
+    assert still_open == []
+    assert not any(cid.startswith(f"NXS_EXIT_{snap.id}_") for cid in broker.resting_orders)
+
+
+async def test_recover_closed_position_leaves_an_unexplained_mismatch_alone(om, db_session):
+    broker = om.broker
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+    snap = om.position_store.get(999, "BTCUSDT")
+
+    async def partial(symbol, start_time_ms):
+        return [{"side": "SELL", "qty": "0.4", "price": "108.0", "commission": "0.02", "commissionAsset": "USDT", "time": start_time_ms + 9000, "orderId": 3}]
+
+    broker.get_account_trades = partial
+    assert await om.recover_closed_position(snap) is False
+    db_session.expire_all()
+    position = await db_session.get(Position, snap.id)
+    assert position.status == PositionStatus.OPEN
+    assert om.position_store.get(999, "BTCUSDT") is not None

@@ -887,6 +887,16 @@ class TradingEngine:
                             f"[LEDGER MISMATCH] (grace {streak}/{settings.POSITION_MISMATCH_ALERT_AFTER_CHECKS}) {message}"
                         )
                     else:
+                        # Broker flat, ledger open: an exit fill we never
+                        # applied. Book it from the broker's own trade
+                        # history if the fills account for the position;
+                        # anything else still needs a human.
+                        if not real:
+                            try:
+                                if await self.order_manager.recover_closed_position(snap):
+                                    continue
+                            except Exception as e:
+                                logger.error(f"Recovering pos={snap.id} {snap.symbol} from broker fills failed: {e}")
                         logger.critical(f"[LEDGER MISMATCH] {message} Needs manual review.")
                         await send_alert("Position Ledger Mismatch Detected", message)
             except Exception as e:

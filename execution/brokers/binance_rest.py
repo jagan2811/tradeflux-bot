@@ -532,6 +532,13 @@ class BinanceRestClient:
     async def get_positions(self) -> List[dict]:
         return await self._request("GET", "/fapi/v2/positionRisk", {}, retryable=True)
 
+    async def get_account_trades(self, symbol: str, start_time_ms: int) -> List[dict]:
+        """This account's fills for `symbol` since start_time_ms (Binance
+        caps the window at 7 days), oldest first."""
+        params = {"symbol": symbol.upper(), "startTime": int(start_time_ms), "limit": 1000}
+        trades = await self._request("GET", "/fapi/v1/userTrades", params, retryable=True)
+        return sorted(trades, key=lambda t: t["time"])
+
     async def get_account_balance(self) -> list:
         return await self._request("GET", "/fapi/v2/balance", {}, retryable=True)
 

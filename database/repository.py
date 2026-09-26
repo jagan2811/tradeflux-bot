@@ -305,13 +305,15 @@ class TradingRepository:
         )
         await self.session.commit()
 
-    async def close_position(self, position_id: int, realized_pnl_delta: float) -> None:
+    async def close_position(self, position_id: int, realized_pnl_delta: float, closed_at=None) -> None:
+        """`closed_at` defaults to now; pass the real fill time when booking
+        a close after the fact (OrderManager.recover_closed_position)."""
         position = await self.session.get(Position, position_id)
         if position is None:
             return
         position.realized_pnl += realized_pnl_delta
         position.status = PositionStatus.CLOSED
-        position.closed_at = utcnow()
+        position.closed_at = closed_at or utcnow()
         position.updated_at = utcnow()
         await self.session.commit()
 
