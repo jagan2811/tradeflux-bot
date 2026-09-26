@@ -2,7 +2,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from analytics.dashboard import summarize_holdings, summarize_monthly_pnl
+from analytics.dashboard import summarize_holdings, summarize_monthly_pnl, summarize_pnl_composition
 from analytics.portfolio_analytics import build_daily_series
 
 
@@ -67,3 +67,26 @@ def test_series_supports_hourly_steps():
     pts = build_daily_series(start, 100.0, end, 103.0, [(datetime(2026, 9, 26, 10, 15), 2.0)], step=timedelta(hours=1))
     assert [p[0] for p in pts] == [start, datetime(2026, 9, 26, 10), datetime(2026, 9, 26, 11), datetime(2026, 9, 26, 12), end]
     assert [p[1] for p in pts] == [100.0, 100.0, 102.0, 102.0, 103.0]
+
+
+def test_pnl_composition_splits_realized_and_unrealized():
+    closed = [{"net_pnl": 5.0}, {"net_pnl": -2.0}, {"net_pnl": 3.0}]
+    positions = [
+        {"side": "LONG", "size": 2.0, "entry": 10.0, "mark": 11.0},   # +2
+        {"side": "SHORT", "size": 1.0, "entry": 10.0, "mark": 10.5},  # -0.5
+        {"side": "LONG", "size": 1.0, "entry": 10.0, "mark": None},   # unknown -> skipped
+    ]
+    c = summarize_pnl_composition(closed, positions)
+    assert c["realized_gains"] == pytest.approx(8.0)
+    assert c["realized_losses"] == pytest.approx(-2.0)
+    assert c["unrealized_gains"] == pytest.approx(2.0)
+    assert c["unrealized_losses"] == pytest.approx(-0.5)
+    assert c["total"] == pytest.approx(7.5)
+    assert c["win_rate"] == pytest.approx(200 / 3)
+    assert c["largest_gain"] == 5.0 and c["largest_loss"] == -2.0
+
+
+def test_pnl_composition_with_no_history():
+    c = summarize_pnl_composition([], [])
+    assert c["total"] == 0 and c["win_rate"] is None
+    assert c["largest_gain"] is None and c["largest_loss"] is None

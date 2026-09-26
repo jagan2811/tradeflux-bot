@@ -2340,6 +2340,16 @@
 
             const topSignals = [...signals].sort((a, b) => b.conf - a.conf).slice(0, 4);
             const monthly = overview ? overview.monthly : null;
+            // Slices sized by magnitude so losses show up too; the centre
+            // and the rows carry the signs.
+            const composition = overview ? overview.pnl_composition : null;
+            const compositionRows = [
+                { key: 'realized_gains', label: 'Realized gains', color: '#10b981' },
+                { key: 'realized_losses', label: 'Realized losses', color: '#ef4444' },
+                { key: 'unrealized_gains', label: 'Unrealized gains', color: '#6366f1' },
+                { key: 'unrealized_losses', label: 'Unrealized losses', color: '#f59e0b' },
+            ].map(c => ({ ...c, value: composition ? composition[c.key] : null }));
+            const compositionSlices = compositionRows.filter(c => c.value).map(c => ({ ...c, abs: Math.abs(c.value) }));
             const curveUp = curve.length > 1 ? curve[curve.length - 1].value >= curve[0].value : true;
             // Label by the data's actual span, not the selected range: a 1W
             // view of 2 days of history needs times, or every tick repeats the date.
@@ -2558,7 +2568,7 @@
                             )}
                     </DashCard>
 
-                    <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-5">
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
                         <DashCard className="flex flex-col">
                             <AnalyticsPanelHeader
                                 icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 3.055A9.001 9.001 0 1020.945 13H11V3.055zM20.488 9H15V3.512A9.025 9.025 0 0120.488 9z"/>}
@@ -2595,6 +2605,43 @@
                                         </div>
                                     </>
                                 )}
+                        </DashCard>
+
+                        <DashCard className="flex flex-col">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>}
+                                title="P&L Composition"
+                                subtitle="Where the gains came from, realized net of fees"
+                            />
+                            {!composition || compositionSlices.length === 0
+                                ? <div className="flex-1 flex items-center justify-center text-sm text-slate-500 dark:text-zinc-500 py-10">{composition ? 'No P&L yet.' : 'Loading...'}</div>
+                                : (
+                                    <div className="relative h-[180px]">
+                                        <ResponsiveContainer width="100%" height="100%">
+                                            <PieChart>
+                                                <Pie data={compositionSlices} dataKey="abs" nameKey="label" innerRadius="62%" outerRadius="90%" startAngle={90} endAngle={-270} paddingAngle={2} stroke="none" isAnimationActive={false}>
+                                                    {compositionSlices.map(c => <Cell key={c.key} fill={c.color} />)}
+                                                </Pie>
+                                                <Tooltip content={<AnalyticsChartTooltip render={(c) => `${c.label}: ${fmtSignedUsd(c.value)}`} />} />
+                                            </PieChart>
+                                        </ResponsiveContainer>
+                                        <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+                                            <div className={`text-xl font-black number ${pnlTone(composition.total)}`}>{fmtSignedUsd(composition.total)}</div>
+                                            <div className="text-[11px] text-slate-500 dark:text-zinc-500">Total P&L</div>
+                                        </div>
+                                    </div>
+                                )}
+                            <div className="mt-4">
+                                {compositionRows.map(c => (
+                                    <div key={c.key} className="flex items-center justify-between gap-4 py-2 border-t border-slate-100 dark:border-zinc-800/80 text-sm">
+                                        <span className="flex items-center gap-2 text-slate-500 dark:text-zinc-400"><span className="w-2 h-2 rounded-full" style={{ backgroundColor: c.color }}></span>{c.label}</span>
+                                        <span className={`font-bold number ${pnlTone(c.value)}`}>{composition ? fmtSignedUsd(c.value) : '—'}</span>
+                                    </div>
+                                ))}
+                                <AnalyticsStatRow label="Win rate" value={composition && composition.win_rate != null ? `${composition.win_rate.toFixed(0)}%` : '—'} />
+                                <AnalyticsStatRow label="Largest single gain" value={composition && composition.largest_gain != null ? fmtSignedUsd(composition.largest_gain) : '—'} valueClass={pnlTone(composition ? composition.largest_gain : null)} />
+                                <AnalyticsStatRow label="Largest single loss" value={composition && composition.largest_loss != null ? fmtSignedUsd(composition.largest_loss) : '—'} valueClass={composition && composition.largest_loss != null ? pnlTone(composition.largest_loss) : undefined} />
+                            </div>
                         </DashCard>
 
                         <DashCard className="flex flex-col">
@@ -2636,7 +2683,7 @@
                             </div>
                         </DashCard>
 
-                        <DashCard className="flex flex-col lg:col-span-2 xl:col-span-1">
+                        <DashCard className="flex flex-col">
                             <AnalyticsPanelHeader
                                 icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17.657 18.657A8 8 0 016.343 7.343S7 9 9 10c0-2 .5-5 2.986-7C14 5 16.09 5.777 17.656 7.343A7.975 7.975 0 0120 13a7.975 7.975 0 01-2.343 5.657z"/>}
                                 title="Top Movers"

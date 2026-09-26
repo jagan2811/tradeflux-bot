@@ -20,7 +20,7 @@ from core.logging import setup_logger
 from core.singleton_lock import register_pid, STALE_AFTER_SECONDS
 from analytics.trade_analytics import compute_trade_analytics
 from analytics.portfolio_analytics import build_daily_series, compute_portfolio_analytics, mark_to_market
-from analytics.dashboard import summarize_holdings, summarize_monthly_pnl
+from analytics.dashboard import summarize_holdings, summarize_monthly_pnl, summarize_pnl_composition
 from analytics.trade_history import fill_realized_pnl, summarize_fills
 from analytics.order_history import STATUS_GROUPS, slippage_pct, summarize_orders
 from scripts.reset_local_state_after_exchange_reset import (
@@ -1758,7 +1758,8 @@ async def get_dashboard_overview(
     Everything the redesigned Dashboard needs beyond /api/portfolio/summary:
     24h volume, 30-day trade count and fees, open holdings (by symbol, with
     allocation), monthly realized P/L, margin in use vs available, and the
-    latest fills. Aggregation logic lives in analytics/dashboard.py.
+    latest fills, and the realized/unrealized P/L split. Aggregation logic
+    lives in analytics/dashboard.py.
     """
     repo = TradingRepository(session)
     now = utcnow()
@@ -1795,10 +1796,9 @@ async def get_dashboard_overview(
         SELECT symbol, realized_pnl - commission_paid AS net_pnl, closed_at
         FROM positions WHERE status = 'CLOSED' AND closed_at IS NOT NULL
     """))).mappings().fetchall()
-    monthly = summarize_monthly_pnl(
-        [{"symbol": r["symbol"], "net_pnl": float(r["net_pnl"]), "closed_at": r["closed_at"]} for r in closed_rows],
-        now,
-    )
+    closed = [{"symbol": r["symbol"], "net_pnl": float(r["net_pnl"]), "closed_at": r["closed_at"]} for r in closed_rows]
+    monthly = summarize_monthly_pnl(closed, now)
+    composition = summarize_pnl_composition(closed, positions)
 
     activity_rows = (await session.execute(text("""
         SELECT symbol, side, leg, filled_quantity, avg_fill_price, updated_at
@@ -1827,6 +1827,7 @@ async def get_dashboard_overview(
         "wins_30d":      int(trades_30d["wins"] or 0),
         "holdings":      holdings,
         "monthly":       monthly,
+        "pnl_composition": composition,
         "activity":      activity,
     }
 

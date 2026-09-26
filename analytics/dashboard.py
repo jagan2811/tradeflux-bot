@@ -79,3 +79,34 @@ def summarize_monthly_pnl(closed: Sequence[Dict], now: datetime, months: int = 8
         "worst_month": min(traded, key=lambda s: s["pnl"], default=None) if len(traded) > 1 else None,
         "win_rate": (sum(1 for t in closed if t["net_pnl"] > 0) / len(closed) * 100.0) if closed else None,
     }
+
+
+def summarize_pnl_composition(closed: Sequence[Dict], positions: Sequence[Dict]) -> Dict:
+    """
+    Splits total P/L into realized gains and losses (closed trades, net of
+    fees, same basis as summarize_monthly_pnl) and unrealized gains and
+    losses (each open position marked to its current price). `closed`
+    dicts need net_pnl; `positions` dicts need side, size, entry and mark
+    (None when unknown, which counts as flat).
+    """
+    unrealized = []
+    for p in positions:
+        if p["mark"] is None:
+            continue
+        direction = 1.0 if p["side"] == "LONG" else -1.0
+        unrealized.append(direction * (p["mark"] - p["entry"]) * p["size"])
+    realized = [t["net_pnl"] for t in closed]
+
+    parts = {
+        "realized_gains": sum(v for v in realized if v > 0),
+        "realized_losses": sum(v for v in realized if v < 0),
+        "unrealized_gains": sum(v for v in unrealized if v > 0),
+        "unrealized_losses": sum(v for v in unrealized if v < 0),
+    }
+    return {
+        **parts,
+        "total": sum(parts.values()),
+        "win_rate": (sum(1 for v in realized if v > 0) / len(realized) * 100.0) if realized else None,
+        "largest_gain": max((v for v in realized if v > 0), default=None),
+        "largest_loss": min((v for v in realized if v < 0), default=None),
+    }
