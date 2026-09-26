@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect, Depends
+from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -19,7 +19,8 @@ from core.config.settings import Settings, settings
 from core.logging import setup_logger
 from core.singleton_lock import register_pid, STALE_AFTER_SECONDS
 from analytics.trade_analytics import compute_trade_analytics
-from analytics.portfolio_analytics import build_daily_series, compute_portfolio_analytics
+from analytics.portfolio_analytics import build_daily_series, compute_portfolio_analytics, mark_to_market
+from analytics.dashboard import summarize_holdings, summarize_monthly_pnl
 from scripts.reset_local_state_after_exchange_reset import (
     check_exchange_clear, get_table_counts, kill_switch_is_active, wipe_tables,
 )
@@ -1497,6 +1498,210 @@ async def get_trade_analytics(
     }
     return result
 
+async def _load_ledger_events(session: AsyncSession) -> Optional[dict]:
+    """
+    Every event that moves the bot's own ledger -- realized P/L (at close),
+    fees (at fill) and funding (at income time) -- plus the ledger's
+    inception. None if no position has ever been opened.
+    """
+    inception = (await session.execute(text("SELECT MIN(opened_at) FROM positions"))).scalar()
+    if inception is None:
+        return None
+    realized = [(r[0], float(r[1])) for r in (await session.execute(text("""
+        SELECT COALESCE(closed_at, updated_at), realized_pnl FROM positions WHERE realized_pnl <> 0
+    """))).fetchall()]
+    fees = [(r[0], float(r[1])) for r in (await session.execute(text("""
+        SELECT updated_at, commission_paid FROM order_executions WHERE commission_paid > 0
+    """))).fetchall()]
+    funding = [(r[0], float(r[1])) for r in (await session.execute(text(
+        "SELECT income_time, income FROM funding_fee_events"
+    ))).fetchall()]
+    # An entry fill's fee is stamped a few ms before its position row's
+    # opened_at -- start at the earliest fill so those fees fall inside
+    # the window instead of silently shrinking the starting value. Funding
+    # is deliberately NOT considered: Binance's funding history can predate
+    # every position in this DB (e.g. after a local reset), and those
+    # charges belong in the starting value, not the return of these trades.
+    inception = min([inception] + [ts for ts, _ in fees])
+    positions = [{
+        "symbol": r["symbol"],
+        "side": r["side"].value if hasattr(r["side"], "value") else r["side"],
+        "size": float(r["size"]),
+        "entry": float(r["avg_entry_price"]),
+        "opened_at": r["opened_at"],
+        "closed_at": r["closed_at"],
+    } for r in (await session.execute(text(
+        "SELECT symbol, side, size, avg_entry_price, opened_at, closed_at FROM positions WHERE opened_at IS NOT NULL"
+    ))).mappings().fetchall()]
+    return {
+        "inception": inception,
+        "events": realized + [(ts, -fee) for ts, fee in fees] + funding,
+        "fees": fees,
+        "funding": funding,
+        "positions": positions,
+    }
+
+
+async def _closes_by_symbol(session: AsyncSession, symbols, since, unit: str) -> dict:
+    """Last 1m close per `unit` ('hour' or 'day') per symbol since `since` --
+    enough to mark positions to market at each point of an equity curve."""
+    if not symbols:
+        return {}
+    rows = (await session.execute(text("""
+        SELECT DISTINCT ON (symbol, date_trunc(:unit, timestamp)) symbol, timestamp, close
+        FROM candlesticks
+        WHERE symbol = ANY(:symbols) AND interval = '1m' AND timestamp >= :since
+        ORDER BY symbol, date_trunc(:unit, timestamp), timestamp DESC
+    """), {"unit": unit, "symbols": list(symbols), "since": since})).fetchall()
+    closes: dict = {}
+    for symbol, ts, close in rows:
+        closes.setdefault(symbol, []).append((ts, float(close)))
+    return closes
+
+
+async def _marked_series(session: AsyncSession, ledger: dict, start_time, start_value, end_time, end_value, step) -> list:
+    """build_daily_series + mark_to_market over the positions open during the window."""
+    points = build_daily_series(start_time, start_value, end_time, end_value, ledger["events"], step=step)
+    in_window = [p for p in ledger["positions"] if p["opened_at"] < end_time and (p["closed_at"] is None or p["closed_at"] > start_time)]
+    unit = "hour" if step < timedelta(days=1) else "day"
+    closes = await _closes_by_symbol(session, {p["symbol"] for p in in_window}, start_time - timedelta(days=1), unit)
+    return mark_to_market(points, in_window, closes)
+
+
+async def _display_equity(repo: TradingRepository, cfg: Settings) -> float:
+    """The headline "Total Portfolio Value": the real Binance balance in live
+    mode (same as /api/portfolio/summary), else the local ledger."""
+    if cfg.TRADING_MODE == "live":
+        try:
+            return await _rest_client.get_total_margin_balance_usd()
+        except Exception as e:
+            logger.warning(f"Could not fetch live account balance from Binance, falling back to local ledger equity: {e}")
+    return await repo.get_current_equity(cfg.INITIAL_PAPER_BALANCE)
+
+
+_EQUITY_CURVE_RANGES = {
+    "1D": (timedelta(days=1), timedelta(hours=1)),
+    "1W": (timedelta(days=7), timedelta(hours=6)),
+    "1M": (timedelta(days=30), timedelta(days=1)),
+    "1Y": (timedelta(days=365), timedelta(days=1)),
+}
+
+@app.get("/api/dashboard/equity-curve")
+async def get_dashboard_equity_curve(
+    session: AsyncSession = Depends(get_db_session),
+    cfg:     Settings     = Depends(get_current_settings),
+    range_key: str        = Query("1W", alias="range"),
+):
+    """
+    The Dashboard's "Total Portfolio Value" chart. The SHAPE comes from the
+    bot's own ledger (P/L events over time); the LEVEL is anchored so the
+    last point equals the headline value the card shows -- i.e. each point
+    is "today's value minus the P/L earned since then". In live mode the
+    headline is the real Binance balance, which differs from the ledger by
+    history the ledger can't see (pre-reset trades, transfers), and that
+    difference is constant across the window, so the anchoring is exact.
+    """
+    range_key = range_key.upper() if range_key.upper() in _EQUITY_CURVE_RANGES else "1W"
+    span, step = _EQUITY_CURVE_RANGES[range_key]
+    repo = TradingRepository(session)
+    now = utcnow()
+    display_now = await _display_equity(repo, cfg)
+
+    ledger = await _load_ledger_events(session)
+    if ledger is None:
+        return {"range": range_key, "points": [{"time": now.isoformat() + "Z", "value": display_now}]}
+
+    start_time = max(ledger["inception"], now - span)
+    ledger_now = await repo.get_current_equity(cfg.INITIAL_PAPER_BALANCE, use_live_prices=True)
+    start_value = cfg.INITIAL_PAPER_BALANCE + sum(d for ts, d in ledger["events"] if ts < start_time)
+    offset = display_now - ledger_now
+    points = await _marked_series(session, ledger, start_time, start_value, now, ledger_now, step)
+    return {
+        "range": range_key,
+        "points": [{"time": t.isoformat() + "Z", "value": v + offset} for t, v in points],
+    }
+
+@app.get("/api/dashboard/overview")
+async def get_dashboard_overview(
+    session: AsyncSession = Depends(get_db_session),
+    cfg:     Settings     = Depends(get_current_settings),
+):
+    """
+    Everything the redesigned Dashboard needs beyond /api/portfolio/summary:
+    24h volume, 30-day trade count and fees, open holdings (by symbol, with
+    allocation), monthly realized P/L, margin in use vs available, and the
+    latest fills. Aggregation logic lives in analytics/dashboard.py.
+    """
+    repo = TradingRepository(session)
+    now = utcnow()
+
+    volume_24h = float((await session.execute(text("""
+        SELECT COALESCE(SUM(filled_quantity * avg_fill_price), 0) FROM order_executions
+        WHERE status = 'FILLED' AND updated_at >= :since
+    """), {"since": now - timedelta(days=1)})).scalar() or 0.0)
+    fees_30d = float((await session.execute(text("""
+        SELECT COALESCE(SUM(commission_paid), 0) FROM order_executions WHERE updated_at >= :since
+    """), {"since": now - timedelta(days=30)})).scalar() or 0.0)
+    trades_30d = (await session.execute(text("""
+        SELECT COUNT(*) AS n, COUNT(*) FILTER (WHERE realized_pnl - commission_paid > 0) AS wins
+        FROM positions WHERE status = 'CLOSED' AND closed_at >= :since
+    """), {"since": now - timedelta(days=30)})).mappings().fetchone()
+
+    open_rows = (await session.execute(text("""
+        SELECT p.symbol, p.side, p.size, p.avg_entry_price, COALESCE(bc.leverage, 5.0) AS leverage
+        FROM positions p LEFT JOIN bot_configs bc ON bc.bot_id = p.bot_id
+        WHERE p.status = 'OPEN'
+    """))).mappings().fetchall()
+    positions = []
+    for r in open_rows:
+        mark = await repo.get_live_price(r["symbol"]) or await repo.get_latest_price(r["symbol"])
+        side = r["side"].value if hasattr(r["side"], "value") else r["side"]
+        positions.append({
+            "symbol": r["symbol"], "side": side, "size": float(r["size"]),
+            "entry": float(r["avg_entry_price"]), "mark": float(mark) if mark is not None else None,
+            "leverage": float(r["leverage"]),
+        })
+    holdings = summarize_holdings(positions)
+
+    closed_rows = (await session.execute(text("""
+        SELECT symbol, realized_pnl - commission_paid AS net_pnl, closed_at
+        FROM positions WHERE status = 'CLOSED' AND closed_at IS NOT NULL
+    """))).mappings().fetchall()
+    monthly = summarize_monthly_pnl(
+        [{"symbol": r["symbol"], "net_pnl": float(r["net_pnl"]), "closed_at": r["closed_at"]} for r in closed_rows],
+        now,
+    )
+
+    activity_rows = (await session.execute(text("""
+        SELECT symbol, side, leg, filled_quantity, avg_fill_price, updated_at
+        FROM order_executions WHERE status = 'FILLED' AND filled_quantity > 0
+        ORDER BY updated_at DESC LIMIT 8
+    """))).mappings().fetchall()
+    activity = [{
+        "symbol":   r["symbol"],
+        "side":     r["side"].value if hasattr(r["side"], "value") else r["side"],
+        "leg":      r["leg"],
+        "quantity": float(r["filled_quantity"]),
+        "price":    float(r["avg_fill_price"] or 0.0),
+        "notional": float(r["filled_quantity"]) * float(r["avg_fill_price"] or 0.0),
+        "time":     r["updated_at"].isoformat() + "Z",
+    } for r in activity_rows]
+
+    equity = await _display_equity(repo, cfg)
+    return {
+        "equity":        equity,
+        "starting_balance": cfg.INITIAL_PAPER_BALANCE,
+        "margin_used":   holdings["total_margin"],
+        "available":     equity - holdings["total_margin"],
+        "volume_24h":    volume_24h,
+        "fees_30d":      fees_30d,
+        "trades_30d":    int(trades_30d["n"] or 0),
+        "wins_30d":      int(trades_30d["wins"] or 0),
+        "holdings":      holdings,
+        "monthly":       monthly,
+        "activity":      activity,
+    }
+
 @app.get("/api/portfolio/analytics")
 async def get_portfolio_analytics(
     session: AsyncSession = Depends(get_db_session),
@@ -1516,45 +1721,21 @@ async def get_portfolio_analytics(
     can't be used to measure these trades' returns). The math lives in
     analytics/portfolio_analytics.py.
     """
-    inception = (await session.execute(text("SELECT MIN(opened_at) FROM positions"))).scalar()
-    if inception is None:
+    ledger = await _load_ledger_events(session)
+    if ledger is None:
         return {"empty": True}
 
     now = utcnow()
-
-    realized_rows =(await session.execute(text("""
-        SELECT COALESCE(closed_at, updated_at) AS ts, realized_pnl AS delta
-        FROM positions WHERE realized_pnl <> 0
-    """))).fetchall()
-    fee_rows = (await session.execute(text("""
-        SELECT updated_at AS ts, commission_paid AS fee
-        FROM order_executions WHERE commission_paid > 0
-    """))).fetchall()
-    funding_rows = (await session.execute(text(
-        "SELECT income_time AS ts, income FROM funding_fee_events"
-    ))).fetchall()
-
-    events = (
-        [(r[0], float(r[1])) for r in realized_rows]
-        + [(r[0], -float(r[1])) for r in fee_rows]
-        + [(r[0], float(r[1])) for r in funding_rows]
-    )
-    # An entry fill's fee is stamped a few ms before its position row's
-    # opened_at -- start at the earliest fill so those fees fall inside
-    # the window instead of silently shrinking the starting value. Funding
-    # is deliberately NOT considered: Binance's funding history can predate
-    # every position in this DB (e.g. after a local reset), and those
-    # charges belong in the starting value, not the return of these trades.
-    inception = min([inception] + [r[0] for r in fee_rows])
+    inception, events = ledger["inception"], ledger["events"]
     start_time = max(inception, now - timedelta(days=days)) if days else inception
     repo = TradingRepository(session)
     end_value = await repo.get_current_equity(cfg.INITIAL_PAPER_BALANCE, use_live_prices=True)
     start_value = cfg.INITIAL_PAPER_BALANCE + sum(d for ts, d in events if ts < start_time)
-    points = build_daily_series(start_time, start_value, now, end_value, events)
+    points = await _marked_series(session, ledger, start_time, start_value, now, end_value, timedelta(days=1))
 
     in_window = lambda ts: start_time <= ts < now
-    fees = sum(float(r[1]) for r in fee_rows if in_window(r[0]))
-    funding = sum(float(r[1]) for r in funding_rows if in_window(r[0]))
+    fees = sum(fee for ts, fee in ledger["fees"] if in_window(ts))
+    funding = sum(income for ts, income in ledger["funding"] if in_window(ts))
 
     # One close per hour is plenty to value daily points, and keeps a
     # multi-month window from pulling hundreds of thousands of 1m candles.

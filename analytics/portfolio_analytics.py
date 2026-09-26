@@ -16,32 +16,65 @@ GROWTH_BASE = 10_000.0
 INDEX_WEIGHTS = (0.6, 0.4)
 
 
+_EPOCH = datetime(1970, 1, 1)
+
+
 def build_daily_series(
     start_time: datetime,
     start_value: float,
     end_time: datetime,
     end_value: float,
     events: Sequence[Tuple[datetime, float]],
+    step: timedelta = timedelta(days=1),
 ) -> List[Tuple[datetime, float]]:
     """
-    Account value at start_time, at every UTC midnight in between, and at
-    end_time. Each point is start_value plus every P/L event (realized P/L,
-    fees, funding) strictly before it; the final point is end_value as
-    given, which is where unrealized P/L on still-open positions comes in
-    -- historical points don't mark open positions to market.
+    Account value at start_time, at every `step` boundary (UTC midnight by
+    default) in between, and at end_time. Each point is start_value plus
+    every P/L event (realized P/L, fees, funding) strictly before it; the
+    final point is end_value as given, which is where unrealized P/L on
+    still-open positions comes in -- historical points don't mark open
+    positions to market.
     """
     events = sorted(e for e in events if start_time <= e[0] < end_time)
     points = [(start_time, start_value)]
-    boundary = datetime(start_time.year, start_time.month, start_time.day) + timedelta(days=1)
+    boundary = _EPOCH + ((start_time - _EPOCH) // step) * step + step
     running, i = start_value, 0
     while boundary < end_time:
         while i < len(events) and events[i][0] < boundary:
             running += events[i][1]
             i += 1
         points.append((boundary, running))
-        boundary += timedelta(days=1)
+        boundary += step
     points.append((end_time, end_value))
     return points
+
+
+def mark_to_market(
+    points: List[Tuple[datetime, float]],
+    positions: Sequence[Dict],
+    closes_by_symbol: Dict[str, Sequence[Tuple[datetime, float]]],
+) -> List[Tuple[datetime, float]]:
+    """
+    Adds each historical point's unrealized P/L -- every position open at
+    that moment, valued at the last close at or before it -- so the curve
+    doesn't jump when the final point (which already includes live
+    unrealized P/L) arrives. The last point is returned unchanged.
+    Each position dict needs symbol, side, size, entry, opened_at, closed_at
+    (None while still open). A symbol with no price history is skipped.
+    """
+    marked = []
+    for t, value in points[:-1]:
+        unrealized = 0.0
+        for p in positions:
+            if p["opened_at"] > t or (p["closed_at"] is not None and p["closed_at"] <= t):
+                continue
+            price = price_at(closes_by_symbol.get(p["symbol"], ()), t)
+            if price is None:
+                continue
+            direction = 1.0 if p["side"] == "LONG" else -1.0
+            unrealized += direction * (price - p["entry"]) * p["size"]
+        marked.append((t, value + unrealized))
+    return marked + points[-1:]
 
 
 def price_at(prices: Sequence[Tuple[datetime, float]], ts: datetime) -> Optional[float]:

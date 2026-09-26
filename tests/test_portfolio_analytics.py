@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from analytics.portfolio_analytics import (
-    MIN_RETURNS_FOR_RATIOS, build_daily_series, compute_portfolio_analytics, price_at,
+    MIN_RETURNS_FOR_RATIOS, build_daily_series, compute_portfolio_analytics, mark_to_market, price_at,
 )
 
 T0 = datetime(2026, 9, 1, 12, 0, 0)
@@ -26,6 +26,30 @@ def test_series_ignores_events_outside_the_window():
     end = T0 + timedelta(hours=5)
     pts = build_daily_series(T0, 1000.0, end, 1000.0, [(T0 - timedelta(hours=1), 50.0)])
     assert pts == [(T0, 1000.0), (end, 1000.0)]
+
+
+def test_mark_to_market_values_positions_open_at_each_point():
+    t1, t2, t3 = T0, T0 + timedelta(hours=1), T0 + timedelta(hours=2)
+    points = [(t1, 1000.0), (t2, 1000.0), (t3, 995.0)]
+    positions = [
+        # open throughout: LONG 2 @ 100
+        {"symbol": "A", "side": "LONG", "size": 2.0, "entry": 100.0, "opened_at": t1 - timedelta(hours=1), "closed_at": None},
+        # SHORT 1 @ 50, closed before t2
+        {"symbol": "B", "side": "SHORT", "size": 1.0, "entry": 50.0, "opened_at": t1 - timedelta(hours=1), "closed_at": t1 + timedelta(minutes=30)},
+        # opens after t2 -- not counted at t1 or t2
+        {"symbol": "A", "side": "LONG", "size": 5.0, "entry": 100.0, "opened_at": t2 + timedelta(minutes=5), "closed_at": None},
+    ]
+    closes = {"A": [(t1, 103.0), (t2, 98.0)], "B": [(t1, 45.0)]}
+    marked = mark_to_market(points, positions, closes)
+    assert marked[0] == (t1, 1000.0 + 2 * 3.0 + 1 * 5.0)   # A +6, short B +5
+    assert marked[1] == (t2, 1000.0 + 2 * -2.0)            # only the first A position
+    assert marked[2] == (t3, 995.0)                         # last point untouched
+
+
+def test_mark_to_market_skips_symbols_without_prices():
+    points = [(T0, 100.0), (T0 + timedelta(hours=1), 100.0)]
+    positions = [{"symbol": "X", "side": "LONG", "size": 1.0, "entry": 1.0, "opened_at": T0 - timedelta(hours=1), "closed_at": None}]
+    assert mark_to_market(points, positions, {}) == points
 
 
 def test_price_carries_forward_across_gaps():

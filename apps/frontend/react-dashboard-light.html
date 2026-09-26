@@ -2002,78 +2002,6 @@
         };
 
         // --- DASHBOARD COMPONENTS WIDGETS ---
-        const PerformanceOverviewWidget = () => {
-            const [timeRange, setTimeRange] = useState('Last 7 Days');
-            const [chartData, setChartData] = useState([]);
-            
-            // Destructure Recharts from the global window object
-            const { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } = window.Recharts;
-
-            useEffect(() => {
-                const fetchPerformance = async () => {
-                    try {
-                        const res = await fetch('http://localhost:8000/api/portfolio/performance');
-                        if (res.ok) setChartData(await res.json());
-                    } catch (err) {
-                        console.error("Performance API Error:", err);
-                    }
-                };
-                fetchPerformance();
-                // Refresh chart every 60 seconds
-                const interval = setInterval(fetchPerformance, 60000);
-                return () => clearInterval(interval);
-            }, []);
-
-            return (
-                <div className="panel p-6 rounded-2xl flex flex-col w-full relative">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-8">
-                        <div>
-                            <h2 className="text-base font-bold text-slate-900 dark:text-white tracking-tight">Performance Overview</h2>
-                            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">Live portfolio equity curve</p>
-                        </div>
-                        <div className="flex items-center gap-6">
-                            <ThemedSelect
-                                value={timeRange}
-                                onChange={setTimeRange}
-                                options={[
-                                    { value: 'Last 7 Days', label: 'Last 7 Days' },
-                                    { value: 'This Month',  label: 'This Month' },
-                                    { value: 'All Time',    label: 'All Time' },
-                                ]}
-                                className="text-xs"
-                            />
-                        </div>
-                    </div>
-
-                    <div className="relative w-full h-[320px]">
-                        {chartData.length === 0 ? (
-                            <div className="absolute inset-0 flex items-center justify-center text-slate-500 text-sm font-bold">Loading chart data...</div>
-                        ) : (
-                            <ResponsiveContainer width="100%" height="100%">
-                                <AreaChart data={chartData} margin={{ top: 10, right: 0, left: 0, bottom: 10 }}>
-                                    <defs>
-                                        <linearGradient id="colorNet" x1="0" y1="0" x2="0" y2="1">
-                                            <stop offset="5%" stopColor="#10b981" stopOpacity={0.3}/>
-                                            <stop offset="95%" stopColor="#10b981" stopOpacity={0}/>
-                                        </linearGradient>
-                                    </defs>
-                                    <CartesianGrid strokeDasharray="4 4" vertical={false} stroke="rgba(148, 163, 184, 0.2)" />
-                                    <XAxis dataKey="date" axisLine={false} tickLine={false} tick={{ fontSize: 11, fill: '#71717a', fontWeight: 600 }} dy={10} />
-                                    <YAxis domain={['auto', 'auto']} axisLine={false} tickLine={false} tick={{ fontSize: 11, fill: '#71717a', fontWeight: 600 }} tickFormatter={(val) => `$${val.toLocaleString()}`} dx={-10} />
-                                    <Tooltip 
-                                        contentStyle={{ backgroundColor: 'rgba(9, 9, 11, 0.9)', borderColor: '#27272a', borderRadius: '12px', color: '#fff', fontSize: '12px', backdropFilter: 'blur(8px)', fontWeight: 'bold' }}
-                                        itemStyle={{ color: '#10b981' }}
-                                        formatter={(value) => [`$${value.toLocaleString()}`, 'Portfolio Value']}
-                                    />
-                                    <Area type="monotone" dataKey="net" stroke="#10b981" strokeWidth={3} fillOpacity={1} fill="url(#colorNet)" activeDot={{ r: 6, fill: '#09090b', stroke: '#10b981', strokeWidth: 3 }} />
-                                </AreaChart>
-                            </ResponsiveContainer>
-                        )}
-                    </div>
-                </div>
-            );
-        };
-
         const LiveSignalsFeed = () => {
             const [filterCategory, setFilterCategory] = useState('Live Signals');
             const [filterSide, setFilterSide] = useState('All');
@@ -2244,47 +2172,6 @@
                             <span className="font-bold text-slate-900 dark:text-white number">10%</span>
                         </div>
                         <div className="h-2 bg-slate-200 dark:bg-zinc-800 rounded-full overflow-hidden"><div className="h-full bg-amber-500 rounded-full" style={{width:'10%'}}></div></div>
-                    </div>
-                </div>
-            </div>
-        );
-
-        const EconomicEventsWidget = () => (
-            <div className="panel p-5 rounded-2xl flex flex-col h-full">
-                <div className="flex items-center justify-between mb-4">
-                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">Economic Events</h2>
-                    <span className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">Today</span>
-                </div>
-                <div className="space-y-3">
-                    <div className="p-3.5 rounded-xl border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-950/10 flex items-center justify-between">
-                        <div className="flex items-center gap-3">
-                            <div className="text-center bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-lg p-2 shrink-0">
-                                <div className="text-base font-black text-slate-900 dark:text-white leading-none">14</div>
-                                <div className="text-[9px] text-slate-500 dark:text-zinc-500 mt-0.5">30 EST</div>
-                            </div>
-                            <div>
-                                <div className="flex items-center gap-2 mb-1">
-                                    <span className="px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-500/20 text-red-600 dark:text-red-400 text-[9px] font-black border border-red-200 dark:border-red-500/30">HIGH</span>
-                                    <span className="text-[10px] text-slate-500 dark:text-zinc-400 uppercase font-mono">us USD</span>
-                                </div>
-                                <div className="text-xs font-bold text-slate-900 dark:text-white">Fed Interest Rate Decision</div>
-                            </div>
-                        </div>
-                    </div>
-                    <div className="p-3.5 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-950/10 flex items-center justify-between">
-                        <div className="flex items-center gap-3">
-                            <div className="text-center bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-lg p-2 shrink-0">
-                                <div className="text-base font-black text-slate-900 dark:text-white leading-none">16</div>
-                                <div className="text-[9px] text-slate-500 dark:text-zinc-500 mt-0.5">00 EST</div>
-                            </div>
-                            <div>
-                                <div className="flex items-center gap-2 mb-1">
-                                    <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 text-[9px] font-black border border-amber-200 dark:border-amber-500/30">MED</span>
-                                    <span className="text-[10px] text-slate-500 dark:text-zinc-400 uppercase font-mono">GB GBP</span>
-                                </div>
-                                <div className="text-xs font-bold text-slate-900 dark:text-white">BOE Quarterly Report</div>
-                            </div>
-                        </div>
                     </div>
                 </div>
             </div>
@@ -2711,159 +2598,540 @@
             );
         };
 
-        const TabDashboard = () => {
+        // --- DASHBOARD ---
+        // Summary numbers come from /api/portfolio/summary, everything else
+        // from /api/dashboard/overview + /api/dashboard/equity-curve (see
+        // analytics/dashboard.py). Heatmap and top movers use the live
+        // 24h changes the app already receives over the ticker WebSocket.
+        const _EQUITY_RANGES = ['1D', '1W', '1M', '1Y'];
+        const _ALLOCATION_COLORS = ['#6366f1', '#10b981', '#a855f7', '#f59e0b', '#06b6d4', '#64748b'];
+        const baseAsset = (symbol) => symbol.replace(/(USDT|USDC)$/, '');
+        const fmtUsd2 = (n) => n == null ? '—' : `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        const fmtCompactUsd = (n) => n == null ? '—' : n >= 1e6 ? `$${(n / 1e6).toFixed(2)}M` : n >= 1e4 ? `$${(n / 1e3).toFixed(1)}k` : fmtUsd2(n);
+        const fmtPriceAuto = (n) => n == null ? '—' : `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: n < 1 ? 5 : n < 100 ? 4 : 2 })}`;
+        const fmtQty = (n) => n == null ? '—' : n.toLocaleString(undefined, { maximumFractionDigits: n < 1 ? 5 : n < 100 ? 3 : 1 });
+        const fmtTimeAgo = (iso) => {
+            const mins = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+            if (mins < 1) return 'just now';
+            if (mins < 60) return `${mins}m ago`;
+            if (mins < 1440) return `${Math.floor(mins / 60)}h ago`;
+            return new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
+        };
+        const heatTile = (change, scale) => {
+            if (change == null) return { backgroundColor: 'rgba(148, 163, 184, 0.12)' };
+            const a = 0.15 + 0.85 * Math.min(1, Math.abs(change) / scale);
+            return { backgroundColor: change >= 0 ? `rgba(16, 185, 129, ${a})` : `rgba(239, 68, 68, ${a})` };
+        };
+
+        const DashCard = ({ children, className = '' }) => (
+            <div className={`panel rounded-2xl p-5 ${className}`}>{children}</div>
+        );
+        const DashLink = ({ label, onClick }) => (
+            <button type="button" onClick={onClick} className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors shrink-0">{label}</button>
+        );
+
+        const TabDashboard = ({ prices = {}, priceChanges = {}, onNavigate = () => {} }) => {
+            const { AreaChart, Area, BarChart, Bar, Cell, PieChart, Pie, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine } = window.Recharts;
             const [summary, setSummary] = useState(null);
+            const [overview, setOverview] = useState(null);
+            const [signals, setSignals] = useState([]);
+            const [range, setRange] = useState('1W');
+            const [curve, setCurve] = useState([]);
 
             useEffect(() => {
-                const fetchSummary = async () => {
+                const load = async (url, setter, pick = (d) => d) => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/portfolio/summary');
-                        if (res.ok) setSummary(await res.json());
+                        const res = await fetch(url);
+                        if (res.ok) setter(pick(await res.json()));
                     } catch (err) {
-                        console.error("Portfolio Summary API Error:", err);
+                        console.error(`Dashboard fetch error (${url}):`, err);
                     }
                 };
-                fetchSummary();
-                const interval = setInterval(fetchSummary, 15000);
+                const refresh = () => {
+                    load('http://localhost:8000/api/portfolio/summary', setSummary);
+                    load('http://localhost:8000/api/dashboard/overview', setOverview);
+                    load('http://localhost:8000/api/signals', setSignals);
+                };
+                refresh();
+                const interval = setInterval(refresh, 15000);
                 return () => clearInterval(interval);
             }, []);
 
-            const fmtSigned = (n) => `${n < 0 ? '-' : '+'}$${Math.abs(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-            const fmtPlain  = (n) => `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-            const fmtPct    = (n) => `${n >= 0 ? '+' : ''}${n.toFixed(1)}%`;
+            useEffect(() => {
+                let cancelled = false;
+                const loadCurve = async () => {
+                    try {
+                        const res = await fetch(`http://localhost:8000/api/dashboard/equity-curve?range=${range}`);
+                        if (res.ok && !cancelled) setCurve((await res.json()).points);
+                    } catch (err) {
+                        console.error('Equity curve fetch error:', err);
+                    }
+                };
+                loadCurve();
+                const interval = setInterval(loadCurve, 30000);
+                return () => { cancelled = true; clearInterval(interval); };
+            }, [range]);
 
-            const PnlBox = ({ title, value, color }) => (
-                <div className="border border-slate-200 dark:border-zinc-800/80 bg-slate-50 dark:bg-zinc-900/50 rounded-xl px-4 py-3 flex flex-col items-center justify-center min-w-[110px]">
-                    <span className="text-xs text-slate-500 dark:text-zinc-400 mb-1">{title}</span>
-                    <span className={`text-base font-bold text-${color}-600 dark:text-${color}-400 number tracking-tight`}>{value}</span>
-                </div>
+            const hour = new Date().getHours();
+            const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
+            const holdings = overview ? overview.holdings : null;
+            const pairsHeld = holdings ? holdings.rows.length : 0;
+            const winRate30d = overview && overview.trades_30d ? overview.wins_30d / overview.trades_30d * 100 : null;
+            const roi = summary && overview ? summary.pnl_all_time / overview.starting_balance * 100 : null;
+
+            // Heatmap: strongest 8 gainers and 8 decliners when there are
+            // more than 16 tracked pairs, so both ends of the day show up.
+            const changeRows = Object.entries(priceChanges)
+                .filter(([, c]) => typeof c === 'number')
+                .map(([symbol, change]) => ({ symbol, change, price: prices[symbol] }))
+                .sort((a, b) => b.change - a.change);
+            const heatRows = changeRows.length > 16 ? [...changeRows.slice(0, 8), ...changeRows.slice(-8)] : changeRows;
+            // Colour scale follows the day's largest move (floored at 1%,
+            // capped at 10%) so an ordinary day still shows gradation.
+            const heatScale = Math.max(1, Math.min(10, Math.max(0, ...changeRows.map(r => Math.abs(r.change)))));
+            const movers = [...changeRows].sort((a, b) => Math.abs(b.change) - Math.abs(a.change)).slice(0, 5);
+            const advancers = changeRows.filter(r => r.change > 0).length;
+
+            // Legend: top 5 + "Others". Donut: every holding as its own slice
+            // (top 5 coloured, the rest in alternating greys) -- the bots size
+            // positions equally, and one giant "Others" slice would hide that.
+            const allocation = (() => {
+                if (!holdings || !holdings.rows.length) return [];
+                const top = holdings.rows.slice(0, 5).map(r => ({ name: baseAsset(r.symbol), pct: r.allocation_pct }));
+                const rest = holdings.rows.slice(5).reduce((sum, r) => sum + r.allocation_pct, 0);
+                return rest > 0 ? [...top, { name: `Others (${holdings.rows.length - 5})`, pct: rest }] : top;
+            })();
+            const allocationSlices = holdings ? holdings.rows.map((r, i) => ({
+                name: r.symbol, pct: r.allocation_pct,
+                fill: i < 5 ? _ALLOCATION_COLORS[i] : (i % 2 ? '#52525b' : '#71717a'),
+            })) : [];
+
+            const topSignals = [...signals].sort((a, b) => b.conf - a.conf).slice(0, 4);
+            const monthly = overview ? overview.monthly : null;
+            const curveUp = curve.length > 1 ? curve[curve.length - 1].value >= curve[0].value : true;
+            // Label by the data's actual span, not the selected range: a 1W
+            // view of 2 days of history needs times, or every tick repeats the date.
+            const curveSpanHours = curve.length > 1 ? (new Date(curve[curve.length - 1].time) - new Date(curve[0].time)) / 3600000 : 0;
+            const fmtCurveAxis = (iso) => {
+                const d = new Date(iso);
+                if (!iso || isNaN(d)) return '';
+                return curveSpanHours <= 48
+                    ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' })
+                    : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
+            };
+
+            const statCard = (label, value, sub, subTone, iconPath, iconClass) => (
+                <DashCard className="flex items-center gap-4">
+                    <div className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${iconClass}`}>
+                        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">{iconPath}</svg>
+                    </div>
+                    <div className="min-w-0">
+                        <div className="text-[10px] font-bold tracking-wider uppercase text-slate-500 dark:text-zinc-500">{label}</div>
+                        <div className="text-xl font-black text-slate-900 dark:text-white number truncate">{value}</div>
+                        <div className={`text-[11px] font-bold mt-0.5 ${subTone}`}>{sub}</div>
+                    </div>
+                </DashCard>
             );
 
             return (
-                <div className="space-y-5 flex flex-col pb-5">
-                    {/* Component 1: Total Portfolio Banner */}
-                    <div className="panel p-5 rounded-2xl flex flex-col xl:flex-row xl:items-center justify-between gap-6 panel-hover">
-                        <div className="flex items-center gap-5">
-                            <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-purple-500 to-fuchsia-500 flex items-center justify-center text-white shadow-lg shadow-purple-500/30 dark:shadow-purple-900/30 shrink-0">
-                                <svg className="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"/></svg>
-                            </div>
-                            <div>
-                                <div className="text-slate-500 dark:text-zinc-400 text-sm font-medium">Total Portfolio Value</div>
-                                <div className="text-3xl sm:text-4xl font-black text-slate-900 dark:text-white tracking-tight mt-0.5 number">
-                                    {summary ? fmtPlain(summary.total_equity) : '—'}
+                <div className="space-y-5 pb-5">
+                    <div className="grid grid-cols-1 xl:grid-cols-5 gap-5">
+                        <div className="xl:col-span-3 relative overflow-hidden rounded-2xl border border-indigo-200 dark:border-indigo-500/20 bg-gradient-to-br from-indigo-50 via-white to-emerald-50 dark:from-indigo-950/60 dark:via-zinc-950 dark:to-emerald-950/30 p-6">
+                            {curve.length > 1 && (
+                                <div className="absolute inset-y-0 right-0 w-1/2 opacity-40 pointer-events-none" aria-hidden="true">
+                                    <ResponsiveContainer width="100%" height="100%">
+                                        <AreaChart data={curve} margin={{ top: 30, right: 0, left: 0, bottom: 0 }}>
+                                            <defs>
+                                                <linearGradient id="heroCurve" x1="0" y1="0" x2="0" y2="1">
+                                                    <stop offset="0%" stopColor="#10b981" stopOpacity={0.5} />
+                                                    <stop offset="100%" stopColor="#10b981" stopOpacity={0} />
+                                                </linearGradient>
+                                            </defs>
+                                            <YAxis hide domain={['dataMin', 'dataMax']} />
+                                            <Area type="monotone" dataKey="value" stroke="#10b981" strokeWidth={2} fill="url(#heroCurve)" isAnimationActive={false} />
+                                        </AreaChart>
+                                    </ResponsiveContainer>
                                 </div>
-                                <div className="flex items-center gap-2 mt-1.5">
+                            )}
+                            <div className="relative">
+                                <h2 className="text-2xl font-black text-slate-900 dark:text-white tracking-tight">{greeting}</h2>
+                                <p className="text-sm text-slate-600 dark:text-zinc-300 mt-1.5 max-w-[48ch]">
+                                    {summary
+                                        ? <>Your portfolio is <span className={`font-bold ${pnlTone(summary.change_24h_pct)}`}>{summary.change_24h_pct >= 0 ? 'up' : 'down'} {fmtSignedPct(summary.change_24h_pct, 2).replace(/^[+−]/, '')}</span> today, with {summary.open_positions} position{summary.open_positions === 1 ? '' : 's'} open across {pairsHeld} pair{pairsHeld === 1 ? '' : 's'}.</>
+                                        : 'Loading your portfolio...'}
+                                </p>
+                                <div className="grid grid-cols-3 gap-4 mt-6 max-w-lg">
+                                    <div>
+                                        <div className="text-[10px] font-bold tracking-wider uppercase text-slate-500 dark:text-zinc-500">24h trading volume</div>
+                                        <div className="text-xl font-black text-slate-900 dark:text-white number mt-1">{overview ? fmtCompactUsd(overview.volume_24h) : '—'}</div>
+                                    </div>
+                                    <div>
+                                        <div className="text-[10px] font-bold tracking-wider uppercase text-slate-500 dark:text-zinc-500">Pairs held</div>
+                                        <div className="text-xl font-black text-slate-900 dark:text-white number mt-1">{overview ? pairsHeld : '—'}</div>
+                                    </div>
+                                    <div>
+                                        <div className="text-[10px] font-bold tracking-wider uppercase text-slate-500 dark:text-zinc-500">Win rate · 30d</div>
+                                        <div className="text-xl font-black text-emerald-600 dark:text-emerald-400 number mt-1">{winRate30d != null ? `${winRate30d.toFixed(0)}%` : '—'}</div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="xl:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-5">
+                            {statCard('Portfolio', summary ? fmtUsd2(summary.total_equity) : '—',
+                                summary ? `${fmtSignedPct(summary.change_24h_pct, 2)} today` : '—', pnlTone(summary ? summary.change_24h_pct : null),
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"/>,
+                                'bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400')}
+                            {statCard('24h P&L', summary ? fmtSignedUsd(summary.pnl_today) : '—',
+                                summary ? `${summary.change_24h_pct >= 0 ? '↑' : '↓'} ${Math.abs(summary.change_24h_pct).toFixed(2)}%` : '—', pnlTone(summary ? summary.pnl_today : null),
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6"/>,
+                                'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400')}
+                            {statCard('Trades · 30d', overview ? overview.trades_30d.toLocaleString() : '—',
+                                overview ? `${overview.wins_30d} wins · ${overview.trades_30d - overview.wins_30d} losses` : '—', 'text-slate-500 dark:text-zinc-400',
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"/>,
+                                'bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400')}
+                            {statCard('Fees · 30d', overview ? fmtUsd2(overview.fees_30d) : '—',
+                                'commission paid', 'text-slate-500 dark:text-zinc-400',
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z"/>,
+                                'bg-cyan-50 dark:bg-cyan-500/10 text-cyan-600 dark:text-cyan-400')}
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 xl:grid-cols-3 gap-5">
+                        <DashCard className="xl:col-span-2 flex flex-col">
+                            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                                <div>
+                                    <div className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-zinc-400">
+                                        Total Portfolio Value
+                                        <span className="flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400"><span className="w-1.5 h-1.5 rounded-full bg-emerald-500 live-dot"></span>LIVE</span>
+                                    </div>
+                                    <div className="text-3xl sm:text-4xl font-black text-slate-900 dark:text-white tracking-tight number mt-1">{summary ? fmtUsd2(summary.total_equity) : '—'}</div>
                                     {summary && (
-                                        <span className={`px-2 py-0.5 rounded text-xs font-bold border ${summary.change_24h_abs >= 0 ? 'bg-green-100 dark:bg-green-500/10 text-green-600 dark:text-green-400 border-green-200 dark:border-green-500/25' : 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/20'}`}>
-                                            {summary.change_24h_abs >= 0 ? '↗' : '↘'} {fmtSigned(summary.change_24h_abs)} ({fmtPct(summary.change_24h_pct)})
-                                        </span>
+                                        <div className="flex items-center gap-2 mt-2">
+                                            <span className={`px-2 py-0.5 rounded-md text-xs font-bold ${summary.change_24h_abs >= 0 ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400'}`}>{fmtSignedUsd(summary.change_24h_abs)}</span>
+                                            <span className={`px-2 py-0.5 rounded-md text-xs font-bold ${summary.change_24h_pct >= 0 ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400'}`}>{fmtSignedPct(summary.change_24h_pct, 2)}</span>
+                                            <span className="text-xs text-slate-400 dark:text-zinc-500">today</span>
+                                        </div>
                                     )}
-                                    <span className="text-xs text-slate-500 dark:text-zinc-500">24h Change</span>
+                                </div>
+                                <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-zinc-900/60 border border-slate-200 dark:border-zinc-800 self-start">
+                                    {_EQUITY_RANGES.map(r => (
+                                        <button key={r} type="button" onClick={() => setRange(r)}
+                                            className={`px-3 py-1 rounded-md text-xs font-bold transition-colors ${range === r ? 'bg-white dark:bg-zinc-700 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'}`}>
+                                            {r}
+                                        </button>
+                                    ))}
                                 </div>
                             </div>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-3">
-                            <PnlBox title="Today's P&L" value={summary ? fmtSigned(summary.pnl_today) : '—'} color={!summary || summary.pnl_today >= 0 ? 'green' : 'red'} />
-                            <PnlBox title="7D P&L" value={summary ? fmtSigned(summary.pnl_7d) : '—'} color={!summary || summary.pnl_7d >= 0 ? 'green' : 'red'} />
-                            <PnlBox title="30D P&L" value={summary ? fmtSigned(summary.pnl_30d) : '—'} color={!summary || summary.pnl_30d >= 0 ? 'green' : 'red'} />
-                            <PnlBox title="All Time" value={summary ? fmtSigned(summary.pnl_all_time) : '—'} color={!summary || summary.pnl_all_time >= 0 ? 'green' : 'red'} />
-                        </div>
+                            <div className="h-[260px] w-full mt-4">
+                                <ResponsiveContainer width="100%" height="100%">
+                                    <AreaChart data={curve} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                                        <defs>
+                                            <linearGradient id="equityFill" x1="0" y1="0" x2="0" y2="1">
+                                                <stop offset="0%" stopColor={curveUp ? '#6366f1' : '#ef4444'} stopOpacity={0.3} />
+                                                <stop offset="100%" stopColor={curveUp ? '#6366f1' : '#ef4444'} stopOpacity={0} />
+                                            </linearGradient>
+                                        </defs>
+                                        <CartesianGrid strokeDasharray="4 4" vertical={false} stroke={_CHART_GRID} />
+                                        <XAxis dataKey="time" axisLine={false} tickLine={false} tick={_CHART_TICK} tickFormatter={fmtCurveAxis} minTickGap={40} />
+                                        <YAxis axisLine={false} tickLine={false} tick={_CHART_TICK} domain={['auto', 'auto']} width={72} tickFormatter={(v) => `$${Math.round(v).toLocaleString()}`} />
+                                        <Tooltip content={<AnalyticsChartTooltip render={(p) => (
+                                            <div>
+                                                <div className="text-slate-500 dark:text-zinc-400 font-medium">{new Date(p.time).toLocaleString(undefined, { timeZone: 'UTC', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false })} UTC</div>
+                                                <div>{fmtUsd2(p.value)}</div>
+                                            </div>
+                                        )} />} />
+                                        <Area type="monotone" dataKey="value" stroke={curveUp ? '#6366f1' : '#ef4444'} strokeWidth={2.5} fill="url(#equityFill)" isAnimationActive={false} />
+                                    </AreaChart>
+                                </ResponsiveContainer>
+                            </div>
+                            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mt-4 pt-4 border-t border-slate-100 dark:border-zinc-800/80">
+                                <AnalyticsFootStat label="Total P&L" value={summary ? fmtSignedUsd(summary.pnl_all_time) : '—'} valueClass={pnlTone(summary ? summary.pnl_all_time : null)} note="bot ledger, since first trade" />
+                                <AnalyticsFootStat label="ROI" value={roi != null ? fmtSignedPct(roi, 2) : '—'} valueClass={pnlTone(roi)} note={overview ? `on ${fmtUsdPlain(overview.starting_balance)} starting balance` : null} />
+                                <AnalyticsFootStat label="Margin in use" value={overview ? fmtUsd2(overview.margin_used) : '—'} note={summary ? `${summary.open_positions} open positions` : null} />
+                                <AnalyticsFootStat label="Available" value={overview ? fmtUsd2(overview.available) : '—'} note="portfolio minus margin in use" />
+                            </div>
+                        </DashCard>
+
+                        <DashCard className="flex flex-col">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z"/>}
+                                title="Top Signals"
+                                subtitle="Highest-confidence recent strategy signals"
+                                right={<DashLink label="View all" onClick={() => onNavigate('Live Signals')} />}
+                            />
+                            {topSignals.length === 0 && <div className="flex-1 flex items-center justify-center text-sm text-slate-500 dark:text-zinc-500 py-10">No signals since the API last started.</div>}
+                            <div className="space-y-3">
+                                {topSignals.map((sig, i) => {
+                                    const isBuy = sig.side === 'BUY';
+                                    const sidePill = isBuy ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400';
+                                    return (
+                                        <div key={sig.id} className="p-3.5 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/40">
+                                            <div className="flex items-start justify-between gap-3">
+                                                <div className="min-w-0">
+                                                    <div className="text-sm font-bold text-slate-900 dark:text-white truncate">{sig.symbol}</div>
+                                                    <div className="text-[11px] text-slate-500 dark:text-zinc-500 truncate">{sig.strategy} · {sig.time} UTC{sig.traded === false ? ' · skipped' : ''}</div>
+                                                </div>
+                                                <div className="flex items-center gap-2 shrink-0">
+                                                    <span className={`px-2 py-0.5 rounded text-[10px] font-black ${sidePill}`}>{sig.side}</span>
+                                                    <span className="text-xs font-bold text-slate-700 dark:text-zinc-300 number">{sig.conf}%</span>
+                                                </div>
+                                            </div>
+                                            {i === 0 && (
+                                                <>
+                                                    <div className="h-1.5 rounded-full bg-slate-200 dark:bg-zinc-800 overflow-hidden mt-3">
+                                                        <div className="h-full rounded-full bg-emerald-500" style={{ width: `${sig.conf}%` }}></div>
+                                                    </div>
+                                                    <div className="flex justify-between text-[11px] mt-2">
+                                                        <span className="text-slate-500 dark:text-zinc-400">Entry <span className="font-bold text-slate-900 dark:text-white">{sig.entry}</span></span>
+                                                        <span className="text-emerald-600 dark:text-emerald-400">TP {sig.tp}</span>
+                                                        <span className="text-red-600 dark:text-red-400">SL {sig.sl}</span>
+                                                    </div>
+                                                </>
+                                            )}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        </DashCard>
                     </div>
 
-                    {/* Component 2: 4-Card Custom Row */}
-                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-5">
-                        <div className="panel p-5 rounded-2xl flex flex-col justify-between panel-hover">
-                            <div className="flex justify-between items-start mb-4">
-                                <div className="w-12 h-12 rounded-xl bg-brand-green flex items-center justify-center text-white shadow-lg shadow-emerald-500/20">
-                                    <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6"/></svg>
+                    <DashCard>
+                        <AnalyticsPanelHeader
+                            icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 5a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1V5zm10 0a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1V5zM4 15a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1v-4zm10 0a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1v-4z"/>}
+                            title="Market Heatmap"
+                            subtitle={changeRows.length > 16 ? `Strongest 8 gainers and 8 decliners of ${changeRows.length} tracked pairs, 24h change` : 'Tracked pairs by 24h change'}
+                            right={
+                                <div className="hidden sm:flex items-center gap-1.5 text-[10px] text-slate-400 dark:text-zinc-500 shrink-0">
+                                    −{heatScale.toFixed(0)}%
+                                    {[-1, -0.5, 0.5, 1].map(f => <span key={f} className="w-3 h-3 rounded" style={heatTile(f * heatScale, heatScale)}></span>)}
+                                    +{heatScale.toFixed(0)}%
                                 </div>
-                                {summary && (
-                                    <span className={`px-2.5 py-1 text-xs font-medium rounded-lg border ${summary.pnl_mtd >= 0 ? 'text-brand-green bg-emerald-500/10 border-emerald-500/20' : 'text-red-500 dark:text-red-400 bg-red-500/10 border-red-500/20'}`}>
-                                        {fmtPct(summary.pnl_mtd_pct)}
-                                    </span>
+                            }
+                        />
+                        {heatRows.length === 0
+                            ? <div className="text-sm text-slate-500 dark:text-zinc-500 py-8 text-center">Waiting for live ticker data...</div>
+                            : (
+                                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
+                                    {heatRows.map(r => (
+                                        <div key={r.symbol} className="rounded-lg p-3 min-h-[64px] flex flex-col justify-between" style={heatTile(r.change, heatScale)}
+                                            title={`${r.symbol} ${fmtSignedPct(r.change, 2)}${r.price ? ` · ${fmtPriceAuto(r.price)}` : ''}`}>
+                                            <div className="text-xs font-black text-slate-900 dark:text-white truncate">{baseAsset(r.symbol)}<span className="ml-1 text-[9px] font-bold opacity-60">{r.symbol.slice(baseAsset(r.symbol).length)}</span></div>
+                                            <div className="text-[11px] font-bold text-slate-800 dark:text-white/90 number">{fmtSignedPct(r.change, 2)}</div>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                    </DashCard>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-5">
+                        <DashCard className="flex flex-col">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 3.055A9.001 9.001 0 1020.945 13H11V3.055zM20.488 9H15V3.512A9.025 9.025 0 0120.488 9z"/>}
+                                title="Allocation"
+                                subtitle="Open exposure by asset, by notional value"
+                                right={<DashLink label="Positions" onClick={() => onNavigate('Positions')} />}
+                            />
+                            {allocation.length === 0
+                                ? <div className="flex-1 flex items-center justify-center text-sm text-slate-500 dark:text-zinc-500 py-10">No open positions.</div>
+                                : (
+                                    <>
+                                        <div className="relative h-[180px]">
+                                            <ResponsiveContainer width="100%" height="100%">
+                                                <PieChart>
+                                                    <Pie data={allocationSlices} dataKey="pct" nameKey="name" innerRadius="62%" outerRadius="90%" paddingAngle={allocationSlices.length > 20 ? 0.5 : 2} stroke="none" isAnimationActive={false}>
+                                                        {allocationSlices.map((s, i) => <Cell key={i} fill={s.fill} />)}
+                                                    </Pie>
+                                                    <Tooltip content={<AnalyticsChartTooltip render={(s) => `${s.name}: ${s.pct.toFixed(1)}%`} />} />
+                                                </PieChart>
+                                            </ResponsiveContainer>
+                                            <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+                                                <div className="text-2xl font-black text-slate-900 dark:text-white number">{holdings.rows.length}</div>
+                                                <div className="text-[11px] text-slate-500 dark:text-zinc-500">assets held</div>
+                                            </div>
+                                        </div>
+                                        <div className="mt-4 space-y-2.5">
+                                            {allocation.map((a, i) => (
+                                                <div key={a.name} className="grid grid-cols-[1fr_1.4fr_auto] items-center gap-3 text-xs">
+                                                    <span className="flex items-center gap-2 text-slate-700 dark:text-zinc-300 truncate"><span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: i < 5 ? _ALLOCATION_COLORS[i] : '#71717a' }}></span>{a.name}</span>
+                                                    <span className="h-1.5 rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden"><span className="block h-full rounded-full" style={{ width: `${Math.min(100, a.pct)}%`, backgroundColor: i < 5 ? _ALLOCATION_COLORS[i] : '#71717a' }}></span></span>
+                                                    <span className="font-bold text-slate-900 dark:text-white number w-12 text-right">{a.pct.toFixed(1)}%</span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </>
                                 )}
-                            </div>
-                            <div>
-                                <p className="text-slate-500 dark:text-zinc-400 text-sm font-medium">Total P/L (MTD)</p>
-                                <p className="text-2xl font-bold text-slate-900 dark:text-white mt-1 number">{summary ? fmtSigned(summary.pnl_mtd) : '—'}</p>
-                            </div>
-                        </div>
+                        </DashCard>
 
-                        <div className="panel p-5 rounded-2xl flex flex-col justify-between panel-hover">
-                            <div className="flex justify-between items-start mb-4">
-                                <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-cyan-400 to-blue-600 flex items-center justify-center text-white shadow-lg shadow-blue-500/20">
-                                    <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"/></svg>
+                        <DashCard className="flex flex-col">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/>}
+                                title="Monthly P&L"
+                                subtitle="Realized gains and losses, net of fees"
+                                right={<DashLink label="Report" onClick={() => onNavigate('Portfolio Analytics')} />}
+                            />
+                            <div className="h-[170px]">
+                                <ResponsiveContainer width="100%" height="100%">
+                                    <BarChart data={monthly ? monthly.months : []} margin={{ top: 8, right: 4, left: -8, bottom: 0 }}>
+                                        <CartesianGrid strokeDasharray="4 4" vertical={false} stroke={_CHART_GRID} />
+                                        <XAxis dataKey="month" axisLine={false} tickLine={false} tick={_CHART_TICK} tickFormatter={(m) => _MONTHS[m - 1]} />
+                                        <YAxis axisLine={false} tickLine={false} tick={_CHART_TICK} width={52} tickFormatter={(v) => `$${Math.round(v)}`} />
+                                        <ReferenceLine y={0} stroke="rgba(148, 163, 184, 0.45)" />
+                                        <Tooltip cursor={{ fill: 'rgba(148, 163, 184, 0.08)' }} content={<AnalyticsChartTooltip render={(m) => `${_MONTHS[m.month - 1]} ${m.year}: ${fmtSignedUsd(m.pnl)} · ${m.trades} trade${m.trades === 1 ? '' : 's'}`} />} />
+                                        <Bar dataKey="pnl" radius={[4, 4, 0, 0]} maxBarSize={26} isAnimationActive={false}>
+                                            {(monthly ? monthly.months : []).map((m, i) => <Cell key={i} fill={m.pnl >= 0 ? '#10b981' : '#ef4444'} />)}
+                                        </Bar>
+                                    </BarChart>
+                                </ResponsiveContainer>
+                            </div>
+                            <div className="mt-3 space-y-2">
+                                {[['Best trade', monthly && monthly.best_trade], ['Worst trade', monthly && monthly.worst_trade]].map(([label, t]) => (
+                                    <div key={label} className="flex items-center justify-between gap-3 text-sm">
+                                        <div className="min-w-0">
+                                            <div className="font-bold text-slate-900 dark:text-white">{label}</div>
+                                            <div className="text-[11px] text-slate-500 dark:text-zinc-500 truncate">{t ? `${t.symbol} · ${fmtTimeAgo(t.closed_at)}` : 'Needs 2+ closed trades'}</div>
+                                        </div>
+                                        <span className={`font-bold number ${pnlTone(t ? t.pnl : null)}`}>{t ? fmtSignedUsd(t.pnl) : '—'}</span>
+                                    </div>
+                                ))}
+                            </div>
+                            <div className="grid grid-cols-3 gap-3 mt-auto pt-4 border-t border-slate-100 dark:border-zinc-800/80">
+                                <AnalyticsFootStat label="Best month" value={monthly && monthly.best_month ? fmtSignedUsd(monthly.best_month.pnl) : '—'} valueClass={pnlTone(monthly && monthly.best_month ? monthly.best_month.pnl : null)} />
+                                <AnalyticsFootStat label="Worst month" value={monthly && monthly.worst_month ? fmtSignedUsd(monthly.worst_month.pnl) : '—'} valueClass={pnlTone(monthly && monthly.worst_month ? monthly.worst_month.pnl : null)} note={monthly && !monthly.worst_month ? 'needs 2+ months' : null} />
+                                <AnalyticsFootStat label="Win rate" value={monthly && monthly.win_rate != null ? `${monthly.win_rate.toFixed(0)}%` : '—'} note="all closed trades" />
+                            </div>
+                        </DashCard>
+
+                        <DashCard className="flex flex-col lg:col-span-2 xl:col-span-1">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17.657 18.657A8 8 0 016.343 7.343S7 9 9 10c0-2 .5-5 2.986-7C14 5 16.09 5.777 17.656 7.343A7.975 7.975 0 0120 13a7.975 7.975 0 01-2.343 5.657z"/>}
+                                title="Top Movers"
+                                subtitle="Biggest 24h moves among tracked pairs"
+                                right={<DashLink label="Markets" onClick={() => onNavigate('Market Overview')} />}
+                            />
+                            {movers.length === 0 && <div className="flex-1 flex items-center justify-center text-sm text-slate-500 dark:text-zinc-500 py-10">Waiting for live ticker data...</div>}
+                            <div className="space-y-1">
+                                {movers.map(m => (
+                                    <div key={m.symbol} className="flex items-center justify-between gap-3 py-2">
+                                        <div className="flex items-center gap-3 min-w-0">
+                                            <div className="w-8 h-8 rounded-lg flex items-center justify-center font-bold text-[9px] bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 shrink-0">{baseAsset(m.symbol).substring(0, 4)}</div>
+                                            <div className="min-w-0">
+                                                <div className="text-sm font-bold text-slate-900 dark:text-white truncate">{baseAsset(m.symbol)}</div>
+                                                <div className="text-[11px] text-slate-500 dark:text-zinc-500">{m.symbol}</div>
+                                            </div>
+                                        </div>
+                                        <div className="text-right shrink-0">
+                                            <div className="text-sm font-bold text-slate-900 dark:text-white number">{fmtPriceAuto(m.price)}</div>
+                                            <span className={`inline-block mt-0.5 px-1.5 py-0.5 rounded text-[11px] font-bold number ${m.change >= 0 ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400'}`}>{fmtSignedPct(m.change, 1)}</span>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                            {changeRows.length > 0 && (
+                                <div className="mt-auto pt-4 border-t border-slate-100 dark:border-zinc-800/80">
+                                    <div className="flex items-center justify-between text-xs mb-2">
+                                        <span className="text-slate-500 dark:text-zinc-400">Market breadth</span>
+                                        <span className="font-bold text-slate-900 dark:text-white">{advancers} up · {changeRows.length - advancers} down</span>
+                                    </div>
+                                    <div className="h-1.5 rounded-full bg-red-500/80 overflow-hidden">
+                                        <div className="h-full rounded-full bg-emerald-500" style={{ width: `${advancers / changeRows.length * 100}%` }}></div>
+                                    </div>
                                 </div>
-                                {summary && (
-                                    <span className="px-2.5 py-1 text-xs font-medium text-blue-500 dark:text-blue-400 bg-blue-500/10 border border-blue-500/20 rounded-lg">{summary.closed_trades} trades</span>
-                                )}
-                            </div>
-                            <div>
-                                <p className="text-slate-500 dark:text-zinc-400 text-sm font-medium">Win Rate</p>
-                                <p className="text-2xl font-bold text-slate-900 dark:text-white mt-1 number">{summary ? `${summary.win_rate_pct}%` : '—'}</p>
-                            </div>
-                            <div className="mt-4 flex items-center text-xs text-slate-500 dark:text-zinc-500">
-                                {summary ? `${summary.wins} wins / ${summary.losses} losses` : '—'}
-                            </div>
-                        </div>
+                            )}
+                        </DashCard>
+                    </div>
 
-                        <div className="panel p-5 rounded-2xl flex flex-col justify-between panel-hover">
-                            <div className="flex justify-between items-start mb-4">
-                                <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-purple-500 to-fuchsia-600 flex items-center justify-center text-white shadow-lg shadow-purple-500/20">
-                                    <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0"/></svg>
+                    <div className="grid grid-cols-1 xl:grid-cols-3 gap-5">
+                        <DashCard className="xl:col-span-2">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"/>}
+                                title="My Holdings"
+                                subtitle={holdings ? `${summary ? summary.open_positions : holdings.rows.length} open positions across ${holdings.rows.length} pairs · ${fmtUsd2(holdings.total_value)} exposure` : 'Open positions by pair'}
+                                right={<DashLink label="View all →" onClick={() => onNavigate('Positions')} />}
+                            />
+                            <div className="overflow-x-auto no-scrollbar">
+                                <div className="min-w-[680px]">
+                                    <div className="grid grid-cols-[1.4fr_0.9fr_1fr_1fr_0.8fr_1fr_1fr_0.8fr] gap-2 px-2 py-2.5 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
+                                        <div>Asset</div><div className="text-right">Size</div><div className="text-right">Entry</div><div className="text-right">Price</div><div className="text-right">24h</div><div className="text-right">Value</div><div className="text-right">Unrealized</div><div className="text-right">Allocation</div>
+                                    </div>
+                                    {holdings && holdings.rows.length === 0 && <div className="py-8 text-center text-sm text-slate-500 dark:text-zinc-500">No open positions.</div>}
+                                    {holdings && holdings.rows.slice(0, 8).map(r => {
+                                        const change = priceChanges[r.symbol];
+                                        return (
+                                            <div key={r.symbol} className="grid grid-cols-[1.4fr_0.9fr_1fr_1fr_0.8fr_1fr_1fr_0.8fr] gap-2 items-center px-2 py-2.5 border-b border-slate-100 dark:border-zinc-800/50 text-sm">
+                                                <div className="flex items-center gap-2.5 min-w-0">
+                                                    <div className="w-8 h-8 rounded-lg flex items-center justify-center font-bold text-[9px] bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 shrink-0">{baseAsset(r.symbol).substring(0, 4)}</div>
+                                                    <div className="min-w-0">
+                                                        <div className="font-bold text-slate-900 dark:text-white truncate">{baseAsset(r.symbol)}</div>
+                                                        <div className="text-[11px] text-slate-500 dark:text-zinc-500">{r.side}{r.positions > 1 ? ` · ${r.positions} positions` : ''}</div>
+                                                    </div>
+                                                </div>
+                                                <div className="text-right number text-slate-700 dark:text-zinc-300">{fmtQty(r.size)}</div>
+                                                <div className="text-right number text-slate-700 dark:text-zinc-300">{fmtPriceAuto(r.avg_entry)}</div>
+                                                <div className="text-right number font-bold text-slate-900 dark:text-white">{fmtPriceAuto(prices[r.symbol] || r.mark)}</div>
+                                                <div className="text-right">
+                                                    {typeof change === 'number'
+                                                        ? <span className={`px-1.5 py-0.5 rounded text-[11px] font-bold number ${change >= 0 ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400'}`}>{fmtSignedPct(change, 1)}</span>
+                                                        : <span className="text-slate-400">—</span>}
+                                                </div>
+                                                <div className="text-right number font-bold text-slate-900 dark:text-white">{fmtUsd2(r.value)}</div>
+                                                <div className={`text-right number font-bold ${pnlTone(r.unrealized)}`}>{fmtSignedUsd(r.unrealized)}</div>
+                                                <div className="text-right number text-slate-700 dark:text-zinc-300">{r.allocation_pct.toFixed(1)}%</div>
+                                            </div>
+                                        );
+                                    })}
+                                    {holdings && holdings.rows.length > 8 && (
+                                        <button type="button" onClick={() => onNavigate('Positions')} className="w-full py-3 text-xs font-bold text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition-colors">
+                                            + {holdings.rows.length - 8} more pairs · {fmtSignedUsd(holdings.total_unrealized)} total unrealized
+                                        </button>
+                                    )}
                                 </div>
-                                <span className="flex items-center gap-1.5 text-xs font-medium text-green-600 dark:text-green-400">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-green-500 live-dot"></span> Live
-                                </span>
                             </div>
-                            <div>
-                                <p className="text-slate-500 dark:text-zinc-400 text-sm font-medium">Active Signals</p>
-                                <p className="text-2xl font-bold text-slate-900 dark:text-white mt-1 number">{summary ? summary.active_signals : '—'}</p>
-                            </div>
-                            <div className="mt-4 flex items-center gap-3 text-xs font-medium">
-                                <span className="text-green-600 dark:text-green-400">{summary ? summary.active_signals_buy : 0} Buy</span>
-                                <span className="text-red-600 dark:text-red-400">{summary ? summary.active_signals_sell : 0} Sell</span>
-                            </div>
-                        </div>
+                        </DashCard>
 
-                        <div className="panel p-5 rounded-2xl flex flex-col justify-between panel-hover">
-                            <div className="flex justify-between items-start mb-4">
-                                <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-teal-400 to-cyan-600 flex items-center justify-center text-white shadow-lg shadow-teal-500/20">
-                                    <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h-2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9V9z"/></svg>
-                                </div>
-                                {summary && (
-                                    <span className="px-2.5 py-1 text-xs font-medium text-purple-600 dark:text-purple-400 bg-purple-100 dark:bg-purple-500/10 border border-purple-200 dark:border-purple-500/25 rounded-lg">{summary.open_positions} open</span>
-                                )}
+                        <DashCard className="flex flex-col">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>}
+                                title="Recent Activity"
+                                subtitle="Latest fills across all bots"
+                                right={<DashLink label="All orders" onClick={() => onNavigate('Orders')} />}
+                            />
+                            {overview && overview.activity.length === 0 && <div className="flex-1 flex items-center justify-center text-sm text-slate-500 dark:text-zinc-500 py-10">No fills yet.</div>}
+                            <div className="space-y-1">
+                                {overview && overview.activity.map((a, i) => {
+                                    const isEntry = a.leg === 'ENTRY';
+                                    const label = isEntry ? (a.side === 'BUY' ? 'Bought' : 'Sold short')
+                                        : a.leg === 'TP' ? 'Take profit' : a.leg === 'SL' ? 'Stop loss' : 'Closed';
+                                    const tone = isEntry ? 'bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400'
+                                        : a.leg === 'SL' ? 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400'
+                                        : 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400';
+                                    return (
+                                        <div key={i} className="flex items-center justify-between gap-3 py-2">
+                                            <div className="flex items-center gap-3 min-w-0">
+                                                <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${tone}`}>
+                                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                        {isEntry
+                                                            ? <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17 7L7 17M7 17h8M7 17V9"/>
+                                                            : <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M7 17L17 7M17 7H9M17 7v8"/>}
+                                                    </svg>
+                                                </div>
+                                                <div className="min-w-0">
+                                                    <div className="text-sm font-bold text-slate-900 dark:text-white truncate">{label} {baseAsset(a.symbol)}</div>
+                                                    <div className="text-[11px] text-slate-500 dark:text-zinc-500">{fmtTimeAgo(a.time)} · @ {fmtPriceAuto(a.price)}</div>
+                                                </div>
+                                            </div>
+                                            <div className="text-right shrink-0">
+                                                <div className="text-sm font-bold text-slate-900 dark:text-white number">{fmtQty(a.quantity)}</div>
+                                                <div className="text-[11px] text-slate-500 dark:text-zinc-500 number">{fmtUsd2(a.notional)}</div>
+                                            </div>
+                                        </div>
+                                    );
+                                })}
                             </div>
-                            <div>
-                                <p className="text-slate-500 dark:text-zinc-400 text-sm font-medium">Unrealized P&L</p>
-                                <p className="text-2xl font-bold text-slate-900 dark:text-white mt-1 number">{summary ? fmtSigned(summary.unrealized_pnl) : '—'}</p>
-                            </div>
-                            <div className="mt-4 flex items-center text-xs text-slate-500 dark:text-zinc-500">
-                                {summary ? `Across ${summary.open_positions} open position${summary.open_positions === 1 ? '' : 's'}` : '—'}
-                            </div>
-                        </div>
+                        </DashCard>
                     </div>
 
-                    {/* 3. Live Signals Feed & Right Sidebar Widgets */}
-                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-                        <div className="lg:col-span-2 h-full"><LiveSignalsFeed /></div>
-                        <div className="lg:col-span-1 h-full flex flex-col gap-5">
-                            <AIMarketSummaryWidget />
-                            <EconomicEventsWidget />
-                        </div>
-                    </div>
-
-                    {/* 4. Performance Overview Chart */}
-                    <div className="w-full">
-                        <PerformanceOverviewWidget />
-                    </div>
-
-                    {/* 5. Trade History Widget */}
-                    <div className="w-full">
-                        <RecentTradesWidget />
-                    </div>
-
+                    <RecentTradesWidget />
                 </div>
             );
         };
@@ -6509,7 +6777,7 @@
 
             const renderContent = () => {
                 switch(activeTab) {
-                    case 'Dashboard': return <TabDashboard />;
+                    case 'Dashboard': return <TabDashboard prices={prices} priceChanges={priceChanges} onNavigate={setActiveTab} />;
                     case 'Market Overview': return <TabMarketOverview theme={theme} customSymbols={customWatchlistSymbols} />;
                     case 'Bot Center': return <TabBotCenter showToast={showToast} onOpenSettings={setSettingsBot} onOpenTrades={setTradesBot} onOpenCreateBot={() => setCreateBotOpen(true)} />;
                     case 'Positions': return <TabPositions showToast={showToast} onOpenSettings={setSettingsBot} prices={prices} />;
@@ -6522,7 +6790,7 @@
                     case 'Goal Board': return <TabGoalBoard showToast={showToast} />;
                     case 'Trading Analytics': return <TabAnalytics showToast={showToast} />;
                     case 'Portfolio Analytics': return <TabPortfolioAnalytics showToast={showToast} />;
-                    default:          return <TabDashboard />;
+                    default:          return <TabDashboard prices={prices} priceChanges={priceChanges} onNavigate={setActiveTab} />;
                 }
             };
 
