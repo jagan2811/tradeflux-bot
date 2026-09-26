@@ -1281,7 +1281,11 @@ async def get_portfolio_summary(
     ledger = await _load_ledger_events(session)
 
     async def equity_asof(ts) -> float:
-        if ledger is None or ts <= ledger["inception"]:
+        # No shortcut to initial_balance before inception: funding charged
+        # before the first trade (e.g. carried over from before a local DB
+        # reset) is already in current_equity, so it belongs in every
+        # baseline too or it shows up as a loss inside each period.
+        if ledger is None:
             return initial_balance
         open_then = [p for p in ledger["positions"] if p["opened_at"] <= ts and (p["closed_at"] is None or p["closed_at"] > ts)]
         prices = await _prices_at(session, {p["symbol"] for p in open_then}, ts)
