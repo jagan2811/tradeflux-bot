@@ -2329,10 +2329,18 @@
             // positions equally, and one giant "Others" slice would hide that.
             const allocation = (() => {
                 if (!holdings || !holdings.rows.length) return [];
-                const top = holdings.rows.slice(0, 5).map(r => ({ name: baseAsset(r.symbol), pct: r.allocation_pct }));
-                const rest = holdings.rows.slice(5).reduce((sum, r) => sum + r.allocation_pct, 0);
-                return rest > 0 ? [...top, { name: `Others (${holdings.rows.length - 5})`, pct: rest }] : top;
+                const top = holdings.rows.slice(0, 5).map(r => ({ name: baseAsset(r.symbol), pct: r.allocation_pct, value: r.value }));
+                const others = holdings.rows.slice(5);
+                if (!others.length) return top;
+                return [...top, {
+                    name: `Others (${others.length})`,
+                    pct: others.reduce((sum, r) => sum + r.allocation_pct, 0),
+                    value: others.reduce((sum, r) => sum + r.value, 0),
+                }];
             })();
+            const longValue = holdings ? holdings.rows.filter(r => r.side === 'LONG').reduce((sum, r) => sum + r.value, 0) : 0;
+            const longCount = holdings ? holdings.rows.filter(r => r.side === 'LONG').length : 0;
+            const top5Share = holdings ? holdings.rows.slice(0, 5).reduce((sum, r) => sum + r.allocation_pct, 0) : 0;
             const allocationSlices = holdings ? holdings.rows.map((r, i) => ({
                 name: r.symbol, pct: r.allocation_pct,
                 fill: i < 5 ? _ALLOCATION_COLORS[i] : (i % 2 ? '#52525b' : '#71717a'),
@@ -2580,28 +2588,46 @@
                                 ? <div className="flex-1 flex items-center justify-center text-sm text-slate-500 dark:text-zinc-500 py-10">No open positions.</div>
                                 : (
                                     <>
-                                        <div className="relative h-[180px]">
-                                            <ResponsiveContainer width="100%" height="100%">
-                                                <PieChart>
-                                                    <Pie data={allocationSlices} dataKey="pct" nameKey="name" innerRadius="62%" outerRadius="90%" paddingAngle={allocationSlices.length > 20 ? 0.5 : 2} stroke="none" isAnimationActive={false}>
-                                                        {allocationSlices.map((s, i) => <Cell key={i} fill={s.fill} />)}
-                                                    </Pie>
-                                                    <Tooltip content={<AnalyticsChartTooltip render={(s) => `${s.name}: ${s.pct.toFixed(1)}%`} />} />
-                                                </PieChart>
-                                            </ResponsiveContainer>
-                                            <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-                                                <div className="text-2xl font-black text-slate-900 dark:text-white number">{holdings.rows.length}</div>
-                                                <div className="text-[11px] text-slate-500 dark:text-zinc-500">assets held</div>
+                                        <div className="grid grid-cols-1 sm:grid-cols-[200px_minmax(0,1fr)] gap-6 items-center flex-1">
+                                            <div className="relative h-[200px] w-full max-w-[200px] mx-auto">
+                                                <ResponsiveContainer width="100%" height="100%">
+                                                    <PieChart>
+                                                        <Pie data={allocationSlices} dataKey="pct" nameKey="name" innerRadius="64%" outerRadius="96%" paddingAngle={allocationSlices.length > 20 ? 0.5 : 2} stroke="none" isAnimationActive={false}>
+                                                            {allocationSlices.map((s, i) => <Cell key={i} fill={s.fill} />)}
+                                                        </Pie>
+                                                        <Tooltip content={<AnalyticsChartTooltip render={(s) => `${s.name}: ${s.pct.toFixed(1)}%`} />} />
+                                                    </PieChart>
+                                                </ResponsiveContainer>
+                                                <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+                                                    <div className="text-3xl font-black text-slate-900 dark:text-white number">{holdings.rows.length}</div>
+                                                    <div className="text-[11px] text-slate-500 dark:text-zinc-500">assets held</div>
+                                                </div>
+                                            </div>
+                                            <div className="space-y-3 min-w-0">
+                                                {allocation.map((a, i) => {
+                                                    const color = i < 5 ? _ALLOCATION_COLORS[i] : '#71717a';
+                                                    return (
+                                                        <div key={a.name}>
+                                                            <div className="flex items-center justify-between gap-3 text-xs mb-1.5">
+                                                                <span className="flex items-center gap-2 font-bold text-slate-700 dark:text-zinc-200 truncate"><span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: color }}></span>{a.name}</span>
+                                                                <span className="flex items-baseline gap-2 shrink-0">
+                                                                    <span className="text-slate-500 dark:text-zinc-500 number">{fmtUsd2(a.value)}</span>
+                                                                    <span className="font-bold text-slate-900 dark:text-white number w-11 text-right">{a.pct.toFixed(1)}%</span>
+                                                                </span>
+                                                            </div>
+                                                            <div className="h-1.5 rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden">
+                                                                <div className="h-full rounded-full" style={{ width: `${Math.max(1.5, Math.min(100, a.pct))}%`, backgroundColor: color }}></div>
+                                                            </div>
+                                                        </div>
+                                                    );
+                                                })}
                                             </div>
                                         </div>
-                                        <div className="mt-4 space-y-2.5">
-                                            {allocation.map((a, i) => (
-                                                <div key={a.name} className="grid grid-cols-[1fr_1.4fr_auto] items-center gap-3 text-xs">
-                                                    <span className="flex items-center gap-2 text-slate-700 dark:text-zinc-300 truncate"><span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: i < 5 ? _ALLOCATION_COLORS[i] : '#71717a' }}></span>{a.name}</span>
-                                                    <span className="h-1.5 rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden"><span className="block h-full rounded-full" style={{ width: `${Math.min(100, a.pct)}%`, backgroundColor: i < 5 ? _ALLOCATION_COLORS[i] : '#71717a' }}></span></span>
-                                                    <span className="font-bold text-slate-900 dark:text-white number w-12 text-right">{a.pct.toFixed(1)}%</span>
-                                                </div>
-                                            ))}
+                                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mt-5 pt-4 border-t border-slate-100 dark:border-zinc-800/80">
+                                            <AnalyticsFootStat label="Exposure" value={fmtUsd2(holdings.total_value)} note="notional value" />
+                                            <AnalyticsFootStat label="Margin in use" value={fmtUsd2(holdings.total_margin)} note={holdings.total_margin ? `${(holdings.total_value / holdings.total_margin).toFixed(1)}x effective` : null} />
+                                            <AnalyticsFootStat label="Long · Short" value={`${longCount} · ${holdings.rows.length - longCount}`} note={holdings.total_value ? `${(longValue / holdings.total_value * 100).toFixed(0)}% long by value` : null} />
+                                            <AnalyticsFootStat label="Top 5 share" value={`${top5Share.toFixed(1)}%`} note={`largest ${holdings.rows[0].allocation_pct.toFixed(1)}%`} />
                                         </div>
                                     </>
                                 )}
