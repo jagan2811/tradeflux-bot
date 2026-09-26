@@ -1991,190 +1991,6 @@
             </div>
         );
 
-        const RecentTradesWidget = () => {
-            const [statusFilter, setStatusFilter] = useState('All Status');
-            const [searchQuery, setSearchQuery] = useState('');
-            const [page, setPage] = useState(1);
-            // 'All', or a number -- same pattern as TabOrders' own page-size
-            // selector. Default 25 (was a hardcoded, unchangeable 5, which
-            // combined with the backend's old 20-row cap made this list show
-            // only the last handful of trades no matter how much history
-            // actually existed).
-            const [pageSize, setPageSize] = useState(25);
-            const [recentTradesData, setTradesData] = useState([]);
-            const [isLoading, setIsLoading] = useState(true);
-
-            useEffect(() => {
-                const fetchTrades = async () => {
-                    try {
-                        const res = await fetch('http://localhost:8000/api/trades');
-                        if (res.ok) {
-                            const data = await res.json();
-                            setTradesData(data);
-                        }
-                    } catch (err) {
-                        console.error("API Connection Error:", err);
-                    } finally {
-                        setIsLoading(false);
-                    }
-                };
-
-                fetchTrades();
-                // Poll API every 10 seconds for new executions
-                const interval = setInterval(fetchTrades, 10000);
-                return () => clearInterval(interval);
-            }, []);
-
-            let filtered = recentTradesData.filter(t => {
-                const matchStatus = statusFilter === 'All Status' || t.status === statusFilter;
-                const matchSearch = t.pair.toLowerCase().includes(searchQuery.toLowerCase());
-                return matchStatus && matchSearch;
-            });
-
-            // Exports whatever the current status filter/search narrows down
-            // to (not just the current page) -- SheetJS (loaded via CDN in
-            // <head>) builds a real .xlsx entirely client-side, no backend
-            // round-trip needed since /api/trades already returned everything.
-            const handleExportExcel = () => {
-                const rows = filtered.map(t => ({
-                    Pair:         t.pair,
-                    Type:         t.type,
-                    Side:         t.side,
-                    Entry:        t.entry,
-                    Exit:         t.exit,
-                    'P/L':        t.pnl,
-                    Status:       t.status,
-                    'Date (UTC)': t.timestamp ? new Date(t.timestamp).toISOString().replace('T', ' ').slice(0, 19) : '',
-                }));
-                const sheet = XLSX.utils.json_to_sheet(rows);
-                const workbook = XLSX.utils.book_new();
-                XLSX.utils.book_append_sheet(workbook, sheet, 'Trade History');
-                XLSX.writeFile(workbook, `trade-history-${new Date().toISOString().slice(0, 10)}.xlsx`);
-            };
-
-            const totalPages = pageSize === 'All' ? 1 : Math.max(1, Math.ceil(filtered.length / pageSize));
-            const paginated  = pageSize === 'All' ? filtered : filtered.slice((page - 1) * pageSize, page * pageSize);
-
-            const fmtPrice = (n) => n == null ? '—' : `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
-            const fmtPnl   = (n) => n == null ? '—' : `${n >= 0 ? '+' : ''}$${n.toFixed(2)}`;
-
-            // Sums whatever the current status filter/search narrows down to
-            // -- e.g. selecting "Loss" sums just the losing trades' P/L, not
-            // the whole table. Open trades carry unrealized P/L (see
-            // /api/trades), so this also works with "Open" selected.
-            const totalPnl = filtered.reduce((sum, t) => sum + (t.pnl || 0), 0);
-
-            return (
-                <div className="panel p-5 rounded-2xl flex flex-col w-full">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
-                        <div>
-                            <h2 className="text-base font-bold text-slate-900 dark:text-white tracking-tight">Trade History ({filtered.length})</h2>
-                            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                                Complete execution history
-                                {filtered.length > 0 && (
-                                    <>
-                                        {' · '}{statusFilter === 'All Status' ? 'Total' : `${statusFilter} total`} P/L:{' '}
-                                        <span className={`font-bold ${totalPnl >= 0 ? 'text-emerald-600 dark:text-emerald-500' : 'text-red-600 dark:text-red-500'}`}>{fmtPnl(totalPnl)}</span>
-                                    </>
-                                )}
-                            </p>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-3">
-                            <div className="relative">
-                                <svg className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
-                                <input type="text" placeholder="Search trades..." value={searchQuery} onChange={(e) => {setSearchQuery(e.target.value); setPage(1);}} className="bg-transparent border border-slate-200 dark:border-zinc-800 rounded-lg pl-9 pr-4 py-1.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 outline-none focus:border-indigo-500 transition-colors w-48" />
-                            </div>
-                            <ThemedSelect
-                                value={statusFilter}
-                                onChange={(v) => { setStatusFilter(v); setPage(1); }}
-                                options={[
-                                    { value: 'All Status', label: 'All Status' },
-                                    { value: 'Profit', label: 'Profit' },
-                                    { value: 'Loss', label: 'Loss' },
-                                    { value: 'Open', label: 'Open' },
-                                ]}
-                                className="text-sm"
-                            />
-                            <button
-                                type="button"
-                                onClick={handleExportExcel}
-                                disabled={filtered.length === 0}
-                                title={filtered.length === 0 ? 'No trades to export' : 'Download the filtered trades as an Excel file'}
-                                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
-                            >
-                                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
-                                Export
-                            </button>
-                        </div>
-                    </div>
-
-                    <div className="flex-1 overflow-x-auto no-scrollbar">
-                        <div className="min-w-[900px]">
-                            <div className="grid grid-cols-[1.5fr_1fr_1fr_1fr_1fr_1fr_1.5fr] gap-4 px-4 py-3 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
-                                <div>PAIR</div><div>TYPE</div><div className="text-right">ENTRY</div><div className="text-right">EXIT</div><div className="text-right">P/L</div><div>STATUS</div><div>DATE (UTC)</div>
-                            </div>
-
-                            <div className="flex flex-col relative min-h-[100px]">
-                                {isLoading && <div className="absolute inset-0 flex items-center justify-center bg-white/50 dark:bg-zinc-950/50 backdrop-blur-sm z-10 text-slate-500 font-bold">Fetching Live Data...</div>}
-
-                                {paginated.map((trade) => (
-                                    <div key={trade.id} className="grid grid-cols-[1.5fr_1fr_1fr_1fr_1fr_1fr_1.5fr] gap-4 items-center px-4 py-3 border-b border-slate-100 dark:border-zinc-800/50 hover:bg-slate-50 dark:hover:bg-zinc-900/30 transition-colors">
-                                        <div className="flex items-center gap-3">
-                                            <div className="w-8 h-8 rounded-lg flex items-center justify-center font-bold text-[10px] bg-indigo-500/20 text-indigo-500">{trade.pair.substring(0, 3)}</div>
-                                            <div>
-                                                <div className="font-bold text-slate-900 dark:text-white text-sm leading-tight">{trade.pair}</div>
-                                                <div className="text-[11px] text-slate-500 dark:text-zinc-500">{trade.type}</div>
-                                            </div>
-                                        </div>
-                                        <div>
-                                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${trade.side === 'LONG' ? 'text-emerald-600 dark:text-emerald-500 bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/20' : 'text-red-600 dark:text-red-500 bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20'}`}>{trade.side}</span>
-                                        </div>
-                                        <div className="font-bold text-slate-900 dark:text-white number text-sm text-right">{fmtPrice(trade.entry)}</div>
-                                        <div className="font-bold text-slate-900 dark:text-white number text-sm text-right">{fmtPrice(trade.exit)}</div>
-                                        <div className={`font-bold number text-sm text-right ${trade.pnl == null ? 'text-slate-900 dark:text-white' : trade.pnl >= 0 ? 'text-emerald-600 dark:text-emerald-500' : 'text-red-600 dark:text-red-500'}`}>{fmtPnl(trade.pnl)}</div>
-                                        <div>
-                                            <span className={`px-2.5 py-1 rounded text-[10px] font-bold border ${trade.status === 'Profit' ? 'text-emerald-600 dark:text-emerald-500 bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/20' : trade.status === 'Loss' ? 'text-red-600 dark:text-red-500 bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20' : 'text-amber-600 dark:text-amber-500 bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/20'}`}>{trade.status}</span>
-                                        </div>
-                                        <div className="text-slate-600 dark:text-zinc-400 text-sm font-medium">
-                                            {trade.timestamp ? new Date(trade.timestamp).toLocaleDateString(undefined, { month: 'short', day: '2-digit', timeZone: 'UTC' }) : '—'}, {trade.timestamp ? new Date(trade.timestamp).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZone: 'UTC' }) : ''}
-                                        </div>
-                                    </div>
-                                ))}
-                                {!isLoading && paginated.length === 0 && <div className="p-8 text-center text-slate-500 dark:text-zinc-500">No trades found.</div>}
-                            </div>
-                        </div>
-                    </div>
-
-                    <div className="mt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-4 border-t border-slate-100 dark:border-zinc-800">
-                        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-zinc-400 font-medium">
-                            <span>Show</span>
-                            <ThemedSelect
-                                value={String(pageSize)}
-                                onChange={(v) => { setPageSize(v === 'All' ? 'All' : Number(v)); setPage(1); }}
-                                options={[
-                                    { value: '25', label: '25' },
-                                    { value: '50', label: '50' },
-                                    { value: '100', label: '100' },
-                                    { value: 'All', label: 'All' },
-                                ]}
-                                className="text-xs px-2.5 py-1"
-                            />
-                            <span>per page &nbsp;·&nbsp; {filtered.length} trade{filtered.length === 1 ? '' : 's'}</span>
-                        </div>
-                        {totalPages > 1 && (
-                            <div className="flex items-center gap-3">
-                                <span className="text-xs text-slate-500 dark:text-zinc-400 font-medium">Page {page} of {totalPages}</span>
-                                <div className="flex gap-2">
-                                    <button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page === 1} className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 disabled:opacity-50 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">Previous</button>
-                                    <button onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={page === totalPages} className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 disabled:opacity-50 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">Next</button>
-                                </div>
-                            </div>
-                        )}
-                    </div>
-                </div>
-            );
-        };
-
         const BotGridWidget = ({ showToast, onOpenSettings, onOpenTrades }) => {
             const [statusFilter, setStatusFilter] = useState('All Bots');
             const [strategyFilter, setStrategyFilter] = useState('All');
@@ -5304,6 +5120,402 @@
             </div>
         );
 
+        // --- NEW TAB: TRADE HISTORY ---
+        // Fill-level history from /api/trade-history. Every bot order is a
+        // MARKET or TAKE_PROFIT_MARKET order (always taker), so fills are split
+        // by leg (entry vs take-profit / stop-loss exit) rather than maker/taker.
+        const _TRADE_HISTORY_RANGES = [
+            { value: '24H', label: 'Last 24 hours' },
+            { value: '7D',  label: 'Last 7 days' },
+            { value: '30D', label: 'Last 30 days' },
+            { value: 'YTD', label: 'Year to date' },
+            { value: 'ALL', label: 'All time' },
+        ];
+        const _LEG_BADGES = {
+            ENTRY: { label: 'Entry', cls: 'text-slate-600 dark:text-zinc-300 bg-slate-100 dark:bg-zinc-800 border-slate-200 dark:border-zinc-700' },
+            TP:    { label: 'Take-profit', cls: 'text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-500/10 border-sky-200 dark:border-sky-500/20' },
+            SL:    { label: 'Stop-loss', cls: 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/20' },
+        };
+        const legBadge = (leg) => _LEG_BADGES[leg] || { label: leg.charAt(0) + leg.slice(1).toLowerCase(), cls: 'text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-500/10 border-violet-200 dark:border-violet-500/20' };
+        const quoteAsset = (symbol) => (symbol.match(/(USDT|USDC)$/) || ['USDT'])[0];
+        const fmtFillTime = (iso) => {
+            const d = new Date(iso);
+            return `${d.toLocaleDateString(undefined, { day: '2-digit', month: 'short', timeZone: 'UTC' })}, ${d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZone: 'UTC' })}`;
+        };
+        // Page numbers to show: first, last, and the neighbours of the
+        // current page, with '…' where a run is skipped.
+        const pageWindow = (page, total) => {
+            if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+            const pages = new Set([1, total, page - 1, page, page + 1]);
+            if (page <= 3) [2, 3, 4].forEach(p => pages.add(p));
+            if (page >= total - 2) [total - 3, total - 2, total - 1].forEach(p => pages.add(p));
+            const sorted = [...pages].filter(p => p >= 1 && p <= total).sort((a, b) => a - b);
+            return sorted.flatMap((p, i) => (i && p - sorted[i - 1] > 1 ? ['…', p] : [p]));
+        };
+
+        const TabTradeHistory = ({ onNavigate = () => {} }) => {
+            const { ComposedChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } = window.Recharts;
+            const [range, setRange] = useState('ALL');
+            const [data, setData] = useState(null);
+            const [isLoading, setIsLoading] = useState(true);
+            const [kind, setKind] = useState('all');
+            const [search, setSearch] = useState('');
+            const [pair, setPair] = useState('all');
+            const [result, setResult] = useState('all');
+            const [page, setPage] = useState(1);
+            const [pageSize, setPageSize] = useState(10);
+
+            useEffect(() => {
+                let cancelled = false;
+                const load = async () => {
+                    try {
+                        const res = await fetch(`http://localhost:8000/api/trade-history?range=${range}`);
+                        if (res.ok && !cancelled) setData(await res.json());
+                    } catch (err) {
+                        console.error('Trade history fetch error:', err);
+                    } finally {
+                        if (!cancelled) setIsLoading(false);
+                    }
+                };
+                setIsLoading(true);
+                load();
+                const interval = setInterval(load, 15000);
+                return () => { cancelled = true; clearInterval(interval); };
+            }, [range]);
+
+            useEffect(() => { setPage(1); }, [range, kind, search, pair, result, pageSize]);
+
+            const fills = data ? data.fills : [];
+            const s = data ? data.summary : null;
+            const pairs = [...new Set(fills.map(f => f.symbol))].sort();
+            const query = search.trim().toLowerCase().replace(/^#/, '');
+
+            const filtered = fills.filter(f => {
+                if (kind === 'buy' && f.side !== 'BUY') return false;
+                if (kind === 'sell' && f.side !== 'SELL') return false;
+                if (kind === 'entry' && f.role !== 'Entry') return false;
+                if (kind === 'exit' && f.role !== 'Exit') return false;
+                if (pair !== 'all' && f.symbol !== pair) return false;
+                if (result === 'profit' && !(f.realized_pnl > 0)) return false;
+                if (result === 'loss' && !(f.realized_pnl != null && f.realized_pnl <= 0)) return false;
+                if (result === 'open' && !(f.role === 'Entry' && f.position_open)) return false;
+                if (query && !f.symbol.toLowerCase().includes(query) && !String(f.id).includes(query)) return false;
+                return true;
+            });
+            const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+            const current = Math.min(page, totalPages);
+            const rows = filtered.slice((current - 1) * pageSize, current * pageSize);
+            const sum = (list, key) => list.reduce((acc, f) => acc + (f[key] || 0), 0);
+            const filteredPnl = sum(filtered, 'realized_pnl');
+
+            const exitsByLeg = fills.filter(f => f.role === 'Exit').reduce((acc, f) => ({ ...acc, [f.leg]: (acc[f.leg] || 0) + 1 }), {});
+            const exitCount = s ? s.counts.exit : 0;
+            const tpShare = exitCount ? (exitsByLeg.TP || 0) / exitCount * 100 : null;
+            const otherExits = exitCount - (exitsByLeg.TP || 0) - (exitsByLeg.SL || 0);
+            const miniBars = s ? s.series.slice(-8) : [];
+            const miniMax = Math.max(1, ...miniBars.map(b => b.volume));
+
+            const bucket = s ? s.bucket : null;
+            const fmtBucket = (iso, long = false) => {
+                const d = new Date(iso);
+                if (bucket === 'hour') return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' }) + (long ? ` · ${d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' })}` : '');
+                if (bucket === 'day') return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
+                return d.toLocaleDateString(undefined, { month: 'short', year: long ? 'numeric' : undefined, timeZone: 'UTC' });
+            };
+            const bucketNoun = { hour: 'Hourly', day: 'Daily', month: 'Monthly' }[bucket] || 'Periodic';
+            const busiestLabel = { hour: 'Busiest hour', day: 'Busiest day', month: 'Busiest month' }[bucket] || 'Busiest period';
+
+            const handleExport = () => {
+                const sheet = XLSX.utils.json_to_sheet(filtered.map(f => ({
+                    'Order ID':     f.id,
+                    Pair:           f.symbol,
+                    Side:           f.side,
+                    Leg:            legBadge(f.leg).label,
+                    Price:          f.price,
+                    Amount:         f.quantity,
+                    Total:          Number(f.total.toFixed(4)),
+                    Fee:            f.fee,
+                    'Fee asset':    f.fee_asset,
+                    'Realised P&L': f.realized_pnl == null ? '' : Number(f.realized_pnl.toFixed(4)),
+                    Strategy:       f.strategy,
+                    'Time (UTC)':   f.time.replace('T', ' ').slice(0, 19),
+                })));
+                const workbook = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(workbook, sheet, 'Trade History');
+                XLSX.writeFile(workbook, `trade-history-${range.toLowerCase()}-${new Date().toISOString().slice(0, 10)}.xlsx`);
+            };
+
+            const kinds = [
+                { key: 'all', label: 'All', count: s ? s.counts.all : 0 },
+                { key: 'buy', label: 'Buy', count: s ? s.counts.buy : 0, icon: 'M17 7L7 17m0 0h8m-8 0V9' },
+                { key: 'sell', label: 'Sell', count: s ? s.counts.sell : 0, icon: 'M7 17L17 7m0 0H9m8 0v8' },
+                { key: 'entry', label: 'Entry', count: s ? s.counts.entry : 0 },
+                { key: 'exit', label: 'Exit', count: s ? s.counts.exit : 0 },
+            ];
+            const statIcon = (path, cls) => (
+                <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${cls}`}>
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={path}/></svg>
+                </div>
+            );
+            const statCard = (label, iconPath, iconCls, value, valueCls, sub, foot) => (
+                <DashCard className="flex flex-col">
+                    <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs font-bold text-slate-500 dark:text-zinc-400">{label}</div>
+                        {statIcon(iconPath, iconCls)}
+                    </div>
+                    <div className={`text-2xl font-black number -mt-1 ${valueCls}`}>{value}</div>
+                    <div className="text-xs text-slate-500 dark:text-zinc-500 mt-1">{sub}</div>
+                    <div className="mt-auto pt-4">{foot}</div>
+                </DashCard>
+            );
+            const cols = 'grid grid-cols-[1.5fr_0.7fr_1fr_1fr_1fr_1fr_0.8fr_1fr_1.2fr] gap-3';
+
+            return (
+                <div className="space-y-5 pb-5">
+                    <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+                        <div>
+                            <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">Trade History</h1>
+                            <p className="text-sm text-slate-500 dark:text-zinc-400 mt-1">
+                                {s ? <><span className="font-bold text-slate-900 dark:text-white number">{s.counts.all.toLocaleString()}</span> fills · <span className="font-bold text-slate-900 dark:text-white number">{fmtUsd2(s.volume)}</span> volume · <span className="font-bold text-slate-900 dark:text-white number">{fmtUsd2(s.fees)}</span> fees paid</> : 'Loading fills...'}
+                            </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <ThemedSelect value={range} onChange={setRange} options={_TRADE_HISTORY_RANGES} className="text-sm" />
+                            <button type="button" onClick={handleExport} disabled={!filtered.length}
+                                title={filtered.length ? 'Download the filtered fills as an Excel file' : 'No fills to export'}
+                                className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-sm font-bold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed">
+                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
+                                Export
+                            </button>
+                            <button type="button" onClick={() => onNavigate('Trading Analytics')}
+                                className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-bold text-white transition-colors flex items-center gap-2">
+                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 3v18h18M7 15l4-4 3 3 5-6"/></svg>
+                                P&amp;L Report
+                            </button>
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-5">
+                        {statCard('Total Volume', 'M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4',
+                            'bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400',
+                            s ? fmtUsd2(s.volume) : '—', 'text-slate-900 dark:text-white',
+                            <>across <span className="font-bold text-slate-700 dark:text-zinc-300">{s ? s.counts.all.toLocaleString() : 0}</span> fills</>,
+                            <div className="flex items-end gap-2 h-8" aria-hidden="true">
+                                {miniBars.map(b => (
+                                    <div key={b.time} className="flex-1 rounded-sm bg-indigo-500/80" style={{ height: `${Math.max(10, b.volume / miniMax * 100)}%` }} title={`${fmtBucket(b.time, true)}: ${fmtUsd2(b.volume)}`}></div>
+                                ))}
+                            </div>)}
+                        {statCard('Take-Profit Exits', 'M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z',
+                            'bg-sky-50 dark:bg-sky-500/10 text-sky-600 dark:text-sky-400',
+                            tpShare != null ? `${tpShare.toFixed(0)}%` : '—', 'text-slate-900 dark:text-white',
+                            `${exitsByLeg.TP || 0} take-profit · ${exitsByLeg.SL || 0} stop-loss${otherExits > 0 ? ` · ${otherExits} other` : ''}`,
+                            <div className="h-1.5 rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden">
+                                <div className="h-full rounded-full bg-sky-500" style={{ width: `${tpShare || 0}%` }}></div>
+                            </div>)}
+                        {statCard('Fees Paid', 'M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z',
+                            'bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400',
+                            s ? fmtUsd2(s.fees) : '—', 'text-slate-900 dark:text-white',
+                            s && s.fee_rate_pct != null ? `${s.fee_rate_pct.toFixed(3)}% effective rate` : 'No fills yet',
+                            <div className="text-xs text-slate-500 dark:text-zinc-500">P&amp;L after fees <span className={`font-bold number ${pnlTone(s ? s.net_realized_pnl : null)}`}>{s ? fmtSignedUsd(s.net_realized_pnl) : '—'}</span></div>)}
+                        {statCard('Realised P&L', 'M13 7h8m0 0v8m0-8l-8 8-4-4-6 6',
+                            'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+                            s ? fmtSignedUsd(s.realized_pnl) : '—', pnlTone(s ? s.realized_pnl : null),
+                            s && s.profitable_exits_pct != null ? `${s.profitable_exits_pct.toFixed(0)}% profitable exits` : 'No exits yet',
+                            <div className="text-xs text-slate-500 dark:text-zinc-500">
+                                Best <span className="font-bold number text-emerald-600 dark:text-emerald-400">{s && s.best_fill ? fmtSignedUsd(s.best_fill.pnl) : '—'}</span>
+                                {s && s.best_fill && <> · {baseAsset(s.best_fill.symbol)}</>}
+                            </div>)}
+                    </div>
+
+                    <div className="panel rounded-2xl">
+                        <div className="p-5 pb-4 flex flex-col gap-4 border-b border-slate-200 dark:border-zinc-800">
+                            <div className="flex flex-wrap gap-2">
+                                {kinds.map(k => (
+                                    <button key={k.key} type="button" onClick={() => setKind(k.key)}
+                                        className={`px-3 py-1.5 rounded-full border text-xs font-bold flex items-center gap-1.5 transition-colors ${kind === k.key ? 'border-indigo-300 dark:border-indigo-500/40 bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300' : 'border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800'}`}>
+                                        {k.icon && <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d={k.icon}/></svg>}
+                                        {k.label}
+                                        <span className={`number font-medium ${kind === k.key ? 'text-indigo-500 dark:text-indigo-400' : 'text-slate-400 dark:text-zinc-500'}`}>{k.count.toLocaleString()}</span>
+                                    </button>
+                                ))}
+                            </div>
+                            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                                <div className="relative w-full md:w-72">
+                                    <svg className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
+                                    <input id="trade-history-search" type="text" placeholder="Search by pair or order ID..." value={search} onChange={(e) => setSearch(e.target.value)}
+                                        className="w-full bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-lg pl-9 pr-3 py-2 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 outline-none focus:border-indigo-500 transition-colors" />
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <ThemedSelect value={pair} onChange={setPair} className="text-sm"
+                                        options={[{ value: 'all', label: 'All pairs' }, ...pairs.map(p => ({ value: p, label: `${baseAsset(p)} / ${quoteAsset(p)}` }))]} />
+                                    <ThemedSelect value={result} onChange={setResult} className="text-sm"
+                                        options={[
+                                            { value: 'all', label: 'All results' },
+                                            { value: 'profit', label: 'Profitable exits' },
+                                            { value: 'loss', label: 'Losing exits' },
+                                            { value: 'open', label: 'Entries still open' },
+                                        ]} />
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="overflow-x-auto no-scrollbar">
+                            <div className="min-w-[1000px]">
+                                <div className={`${cols} px-5 py-3 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase`}>
+                                    <div>Pair</div><div>Side</div><div>Leg</div><div className="text-right">Price</div><div className="text-right">Amount</div><div className="text-right">Total</div><div className="text-right">Fee</div><div className="text-right">Realised P&amp;L</div><div className="text-right">Time (UTC)</div>
+                                </div>
+                                <div className="relative min-h-[120px]">
+                                    {isLoading && !data && <div className="absolute inset-0 flex items-center justify-center text-sm font-bold text-slate-500 dark:text-zinc-500">Loading fills...</div>}
+                                    {data && rows.length === 0 && <div className="py-10 text-center text-sm text-slate-500 dark:text-zinc-500">No fills match these filters.</div>}
+                                    {rows.map(f => {
+                                        const badge = legBadge(f.leg);
+                                        return (
+                                            <div key={f.id} className={`${cols} items-center px-5 py-3 border-b border-slate-100 dark:border-zinc-800/60 text-sm hover:bg-slate-50 dark:hover:bg-zinc-900/40 transition-colors`}>
+                                                <div className="flex items-center gap-3 min-w-0">
+                                                    <div className="w-8 h-8 rounded-full flex items-center justify-center font-bold text-[9px] bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 shrink-0">{baseAsset(f.symbol).substring(0, 4)}</div>
+                                                    <div className="min-w-0">
+                                                        <div className="font-bold text-slate-900 dark:text-white truncate">{baseAsset(f.symbol)} / {quoteAsset(f.symbol)}</div>
+                                                        <div className="text-[11px] text-slate-400 dark:text-zinc-500 number">#{f.id}</div>
+                                                    </div>
+                                                </div>
+                                                <div>
+                                                    <span className={`px-2 py-0.5 rounded text-[10px] font-black tracking-wide ${f.side === 'BUY' ? 'text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-500/10' : 'text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-500/10'}`}>{f.side}</span>
+                                                </div>
+                                                <div>
+                                                    <span className={`px-2 py-0.5 rounded border text-[11px] font-bold whitespace-nowrap ${badge.cls}`}>{badge.label}</span>
+                                                </div>
+                                                <div className="text-right number font-bold text-slate-900 dark:text-white">{fmtPriceAuto(f.price)}</div>
+                                                <div className="text-right number text-slate-700 dark:text-zinc-300">{fmtQty(f.quantity)}</div>
+                                                <div className="text-right number font-bold text-slate-900 dark:text-white">{fmtUsd2(f.total)}</div>
+                                                <div className="text-right number text-slate-700 dark:text-zinc-300">{fmtUsd2(f.fee)}</div>
+                                                <div className={`text-right number font-bold ${f.realized_pnl == null ? 'text-slate-400 dark:text-zinc-600' : pnlTone(f.realized_pnl)}`}>{f.realized_pnl == null ? '—' : fmtSignedUsd(f.realized_pnl)}</div>
+                                                <div className="text-right number text-slate-700 dark:text-zinc-300 whitespace-nowrap">{fmtFillTime(f.time)}</div>
+                                            </div>
+                                        );
+                                    })}
+                                    {rows.length > 0 && (
+                                        <div className={`${cols} items-center px-5 py-3 bg-slate-50 dark:bg-zinc-900/60 text-sm font-bold`}>
+                                            <div className="text-slate-900 dark:text-white">Page total</div>
+                                            <div></div><div></div><div></div><div></div>
+                                            <div className="text-right number text-slate-900 dark:text-white">{fmtUsd2(sum(rows, 'total'))}</div>
+                                            <div className="text-right number text-slate-900 dark:text-white">{fmtUsd2(sum(rows, 'fee'))}</div>
+                                            <div className={`text-right number ${pnlTone(sum(rows, 'realized_pnl'))}`}>{fmtSignedUsd(sum(rows, 'realized_pnl'))}</div>
+                                            <div></div>
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-3 border-t border-slate-200 dark:border-zinc-800">
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
+                                <span>Showing <span className="font-bold text-slate-900 dark:text-white number">{filtered.length ? `${(current - 1) * pageSize + 1}–${Math.min(current * pageSize, filtered.length)}` : 0}</span> of <span className="font-bold text-slate-900 dark:text-white number">{filtered.length.toLocaleString()}</span> fills</span>
+                                <span>· Filtered P&amp;L <span className={`font-bold number ${pnlTone(filteredPnl)}`}>{fmtSignedUsd(filteredPnl)}</span></span>
+                                <ThemedSelect value={String(pageSize)} onChange={(v) => setPageSize(Number(v))} className="text-xs px-2 py-1"
+                                    options={[10, 25, 50, 100].map(n => ({ value: String(n), label: `${n} / page` }))} />
+                            </div>
+                            {totalPages > 1 && (
+                                <div className="flex items-center gap-1.5">
+                                    <button type="button" onClick={() => setPage(Math.max(1, current - 1))} disabled={current === 1} aria-label="Previous page"
+                                        className="w-8 h-8 rounded-lg border border-slate-200 dark:border-zinc-700 flex items-center justify-center text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed">
+                                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M15 19l-7-7 7-7"/></svg>
+                                    </button>
+                                    {pageWindow(current, totalPages).map((p, i) => p === '…'
+                                        ? <span key={`gap-${i}`} className="px-1 text-xs text-slate-400">…</span>
+                                        : <button key={p} type="button" onClick={() => setPage(p)}
+                                            className={`min-w-[2rem] h-8 px-2 rounded-lg text-xs font-bold number transition-colors ${p === current ? 'bg-indigo-600 text-white' : 'border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800'}`}>{p}</button>)}
+                                    <button type="button" onClick={() => setPage(Math.min(totalPages, current + 1))} disabled={current === totalPages} aria-label="Next page"
+                                        className="w-8 h-8 rounded-lg border border-slate-200 dark:border-zinc-700 flex items-center justify-center text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed">
+                                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M9 5l7 7-7 7"/></svg>
+                                    </button>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 xl:grid-cols-5 gap-5">
+                        <DashCard className="xl:col-span-3 flex flex-col">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/>}
+                                title="Trading Volume"
+                                subtitle={`${bucketNoun} volume and fill count`}
+                                right={
+                                    <div className="flex items-center gap-3 text-[11px] font-bold text-slate-500 dark:text-zinc-400">
+                                        <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-indigo-500"></span>Volume</span>
+                                        <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-amber-500"></span>Fills</span>
+                                    </div>
+                                }
+                            />
+                            <div className="h-72">
+                                {s && s.series.length > 0 ? (
+                                    <ResponsiveContainer width="100%" height="100%">
+                                        <ComposedChart data={s.series} margin={{ top: 5, right: 0, left: 0, bottom: 0 }}>
+                                            <CartesianGrid stroke={_CHART_GRID} strokeDasharray="3 3" vertical={false} />
+                                            <XAxis dataKey="time" tickFormatter={(t) => fmtBucket(t)} tick={_CHART_TICK} axisLine={false} tickLine={false} minTickGap={16} />
+                                            <YAxis yAxisId="vol" tickFormatter={(v) => v >= 1000 ? `$${+(v / 1000).toFixed(1)}k` : `$${Math.round(v)}`} tick={_CHART_TICK} axisLine={false} tickLine={false} width={56} />
+                                            <YAxis yAxisId="fills" orientation="right" allowDecimals={false} tick={_CHART_TICK} axisLine={false} tickLine={false} width={36} />
+                                            <Tooltip cursor={{ fill: 'rgba(99, 102, 241, 0.08)' }} content={<AnalyticsChartTooltip render={(p) => (
+                                                <>
+                                                    <div className="text-slate-500 dark:text-zinc-400 mb-1">{fmtBucket(p.time, true)}</div>
+                                                    <div>{fmtUsd2(p.volume)} volume</div>
+                                                    <div className="text-amber-600 dark:text-amber-400">{p.fills} fill{p.fills === 1 ? '' : 's'}</div>
+                                                </>
+                                            )} />} />
+                                            <Bar yAxisId="vol" dataKey="volume" fill="#6366f1" radius={[4, 4, 0, 0]} maxBarSize={36} isAnimationActive={false} />
+                                            <Line yAxisId="fills" type="monotone" dataKey="fills" stroke="#f59e0b" strokeWidth={2} dot={false} isAnimationActive={false} />
+                                        </ComposedChart>
+                                    </ResponsiveContainer>
+                                ) : (
+                                    <div className="h-full flex items-center justify-center text-sm text-slate-500 dark:text-zinc-500">{isLoading ? 'Loading...' : 'No fills in this range.'}</div>
+                                )}
+                            </div>
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-4 mt-4 border-t border-slate-100 dark:border-zinc-800">
+                                <AnalyticsFootStat label={busiestLabel} value={s && s.busiest ? fmtBucket(s.busiest.time, true) : '—'} note={s && s.busiest ? `${fmtUsd2(s.busiest.volume)} · ${s.busiest.fills} fills` : null} />
+                                <AnalyticsFootStat label="Avg. fill size" value={s ? fmtUsd2(s.avg_fill) : '—'} />
+                                <AnalyticsFootStat label="Largest fill" value={s ? fmtUsd2(s.largest_fill) : '—'} />
+                                <AnalyticsFootStat label="Fills / day" value={s && s.fills_per_day != null ? s.fills_per_day.toFixed(1) : '—'} />
+                            </div>
+                        </DashCard>
+
+                        <DashCard className="xl:col-span-2 flex flex-col">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h16M4 12h10M4 18h6"/>}
+                                title="Volume by Pair"
+                                subtitle="Where the bots trade most"
+                                right={<DashLink label="Markets" onClick={() => onNavigate('Market Overview')} />}
+                            />
+                            <div className="flex flex-col gap-4">
+                                {s && s.pairs.length === 0 && <div className="py-6 text-center text-sm text-slate-500 dark:text-zinc-500">No fills in this range.</div>}
+                                {s && s.pairs.map((p, i) => {
+                                    const color = _ALLOCATION_COLORS[i % _ALLOCATION_COLORS.length];
+                                    return (
+                                        <div key={p.symbol}>
+                                            <div className="flex items-center justify-between gap-3 text-sm mb-1.5">
+                                                <div className="flex items-center gap-2.5 min-w-0">
+                                                    <div className="w-7 h-7 rounded-full flex items-center justify-center font-bold text-[8px] shrink-0" style={{ backgroundColor: `${color}26`, color }}>{baseAsset(p.symbol).substring(0, 4)}</div>
+                                                    <span className="font-bold text-slate-900 dark:text-white truncate">{baseAsset(p.symbol)} / {quoteAsset(p.symbol)}</span>
+                                                    <span className="text-[11px] text-slate-400 dark:text-zinc-500 shrink-0">{p.fills} fills</span>
+                                                </div>
+                                                <span className="font-bold number text-slate-900 dark:text-white">{fmtUsd2(p.volume)}</span>
+                                            </div>
+                                            <div className="h-1.5 rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden">
+                                                <div className="h-full rounded-full" style={{ width: `${p.volume / s.pairs[0].volume * 100}%`, backgroundColor: color }}></div>
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                            <div className="mt-auto pt-4">
+                                <AnalyticsStatRow label="Pairs traded" value={s ? s.pairs_traded : '—'} />
+                                <AnalyticsStatRow label="Top pair share" value={s && s.top_pair_share_pct != null ? `${s.top_pair_share_pct.toFixed(1)}%` : '—'} />
+                                <AnalyticsStatRow label="Effective fee rate" value={s && s.fee_rate_pct != null ? `${s.fee_rate_pct.toFixed(3)}%` : '—'} />
+                            </div>
+                        </DashCard>
+                    </div>
+                </div>
+            );
+        };
+
         const TabAnalytics = ({ showToast }) => {
             const { BarChart, Bar, Cell, LabelList, ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine } = window.Recharts;
             const [period, setPeriod] = useState('all');
@@ -6569,7 +6781,7 @@
                     case 'Bot Center': return <TabBotCenter showToast={showToast} onOpenSettings={setSettingsBot} onOpenTrades={setTradesBot} onOpenCreateBot={() => setCreateBotOpen(true)} />;
                     case 'Positions': return <TabPositions showToast={showToast} onOpenSettings={setSettingsBot} prices={prices} />;
                     case 'Orders':    return <TabOrders />;
-                    case 'Trade History': return <RecentTradesWidget />;
+                    case 'Trade History': return <TabTradeHistory onNavigate={setActiveTab} />;
                     case 'Strategies':return <TabStrategies />;
                     case 'Risk':      return <TabRisk showToast={showToast} />;
                     case 'Live Signals': return <TabLiveSignals />;

@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from core.time_utils import utcnow
 
@@ -21,6 +21,7 @@ from core.singleton_lock import register_pid, STALE_AFTER_SECONDS
 from analytics.trade_analytics import compute_trade_analytics
 from analytics.portfolio_analytics import build_daily_series, compute_portfolio_analytics, mark_to_market
 from analytics.dashboard import summarize_holdings, summarize_monthly_pnl
+from analytics.trade_history import fill_realized_pnl, summarize_fills
 from scripts.reset_local_state_after_exchange_reset import (
     check_exchange_clear, get_table_counts, kill_switch_is_active, wipe_tables,
 )
@@ -1436,6 +1437,69 @@ async def get_recent_trades(session: AsyncSession = Depends(get_db_session), bot
     except Exception as e:
         logger.error(f"Failed to fetch trades: {e}")
         return []
+
+_TRADE_HISTORY_RANGES = {"24H": timedelta(days=1), "7D": timedelta(days=7), "30D": timedelta(days=30)}
+
+@app.get("/api/trade-history")
+async def get_trade_history(
+    session: AsyncSession = Depends(get_db_session),
+    range_key: str = Query("ALL", alias="range"),
+):
+    """
+    Fill-level history for the Trade History tab: every FILLED order in the
+    range (24H, 7D, 30D, YTD or ALL) with its leg, fee and -- on exit fills --
+    the gross price P/L it locked in against the position's average entry,
+    plus the headline figures, volume series and per-pair breakdown from
+    analytics/trade_history.py. Fill time is the order's updated_at.
+    """
+    range_key = range_key.upper()
+    now = utcnow()
+    if range_key in _TRADE_HISTORY_RANGES:
+        since = now - _TRADE_HISTORY_RANGES[range_key]
+    elif range_key == "YTD":
+        since = datetime(now.year, 1, 1)
+    else:
+        range_key, since = "ALL", None
+
+    rows = (await session.execute(text("""
+        SELECT o.id, o.symbol, o.side, o.leg, o.client_order_id, o.strategy_id, o.bot_id,
+               o.filled_quantity, o.avg_fill_price, o.commission_paid, o.commission_asset,
+               o.updated_at, p.side AS position_side, p.avg_entry_price, p.status AS position_status
+        FROM order_executions o
+        LEFT JOIN positions p ON p.id = o.position_id
+        WHERE o.status = 'FILLED' AND o.filled_quantity > 0 AND o.updated_at IS NOT NULL
+          AND (CAST(:since AS TIMESTAMP) IS NULL OR o.updated_at >= :since)
+        ORDER BY o.updated_at DESC
+    """), {"since": since})).mappings().fetchall()
+
+    def _enum(v):
+        return v.value if hasattr(v, "value") else v
+
+    fills = []
+    for r in rows:
+        qty, price = float(r["filled_quantity"]), float(r["avg_fill_price"] or 0.0)
+        # Older rows predate the leg column; exit orders are recognisable
+        # by the NXS_EXIT_<position_id>_* client id convention.
+        leg = r["leg"] or ("EXIT" if (r["client_order_id"] or "").startswith("NXS_EXIT_") else "ENTRY")
+        is_exit = leg != "ENTRY"
+        pnl = None
+        if is_exit and r["avg_entry_price"] is not None and r["position_side"] is not None:
+            pnl = fill_realized_pnl(_enum(r["position_side"]), float(r["avg_entry_price"]), price, qty)
+        fills.append({
+            "id": r["id"], "symbol": r["symbol"], "side": _enum(r["side"]),
+            "leg": leg, "role": "Exit" if is_exit else "Entry",
+            "strategy": r["strategy_id"], "bot_id": r["bot_id"],
+            "price": price, "quantity": qty, "total": qty * price,
+            "fee": float(r["commission_paid"] or 0.0), "fee_asset": r["commission_asset"],
+            "realized_pnl": pnl,
+            "position_open": _enum(r["position_status"]) == "OPEN",
+            "time": r["updated_at"],
+        })
+
+    summary = summarize_fills(fills, now)
+    for f in fills:
+        f["time"] = f["time"].isoformat() + "Z"
+    return {"range": range_key, "summary": summary, "fills": fills}
 
 @app.get("/api/analytics")
 async def get_trade_analytics(
