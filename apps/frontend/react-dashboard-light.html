@@ -133,6 +133,7 @@
             'Bot Center': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h-2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9V9z" />,
             Positions: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h16M4 10h16M4 14h16M4 18h16"/>,
             Orders: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>,
+            'Trade History': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>,
             Strategies: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z"/>,
             Risk: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>,
             Logs: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/>,
@@ -339,7 +340,7 @@
             const [isCollapsed, setIsCollapsed] = useState(false);
             const navGroups = [
                 { title: 'MAIN', items: ['Dashboard', 'Live Signals', 'Market Overview', 'Notes', 'Goal Board'] },
-                { title: 'TRADING', items: ['Bot Center', 'Positions', 'Orders', 'Strategies'] },
+                { title: 'TRADING', items: ['Bot Center', 'Positions', 'Orders', 'Trade History', 'Strategies'] },
                 { title: 'ANALYTICS', items: ['Trading Analytics', 'Portfolio Analytics'] },
                 { title: 'SYSTEM', items: ['Risk', 'Logs'] }
             ];
@@ -2945,8 +2946,6 @@
                             </div>
                         </DashCard>
                     </div>
-
-                    <RecentTradesWidget />
                 </div>
             );
         };
@@ -6570,6 +6569,7 @@
                     case 'Bot Center': return <TabBotCenter showToast={showToast} onOpenSettings={setSettingsBot} onOpenTrades={setTradesBot} onOpenCreateBot={() => setCreateBotOpen(true)} />;
                     case 'Positions': return <TabPositions showToast={showToast} onOpenSettings={setSettingsBot} prices={prices} />;
                     case 'Orders':    return <TabOrders />;
+                    case 'Trade History': return <RecentTradesWidget />;
                     case 'Strategies':return <TabStrategies />;
                     case 'Risk':      return <TabRisk showToast={showToast} />;
                     case 'Live Signals': return <TabLiveSignals />;
@@ -6602,7 +6602,7 @@
                         />
                         <main className="flex-1 overflow-y-auto p-4 lg:p-6 no-scrollbar relative">
                             <div className="max-w-[1600px] mx-auto h-full flex flex-col">
-                                {!['Market Overview', 'Bot Center', 'Trading Analytics', 'Portfolio Analytics'].includes(activeTab) && (
+                                {!['Market Overview', 'Bot Center', 'Trade History', 'Trading Analytics', 'Portfolio Analytics'].includes(activeTab) && (
                                     <div className="flex items-center justify-between mb-5">
                                         <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">{activeTab}</h1>
                                     </div>
