@@ -1831,24 +1831,28 @@ async def get_dashboard_overview(
         "activity":      activity,
     }
 
-_DASHBOARD_PERIODS = {"1D": timedelta(days=1), "7D": timedelta(days=7), "30D": timedelta(days=30), "1Y": timedelta(days=365)}
+_DASHBOARD_PERIODS = {"1D": timedelta(days=1), "1W": timedelta(days=7), "1M": timedelta(days=30), "1Y": timedelta(days=365)}
+_DASHBOARD_PERIOD_ALIASES = {"7D": "1W", "30D": "1M"}
 
 @app.get("/api/dashboard/period-stats")
 async def get_dashboard_period_stats(
     session: AsyncSession = Depends(get_db_session),
-    period: str = "30D",
+    period: str = "1M",
 ):
     """
     Closed-trade count (wins = net of fees above zero, same rule as the
-    overview's 30-day figures) and commission paid over 1D, 7D, 30D, YTD or
-    1Y -- the Dashboard's Trades and Fees cards let each pick its own window.
+    overview's 30-day figures) and commission paid over 1D, 1W, 1M, YTD, 1Y
+    or ALL -- the Dashboard's Trades and Fees cards let each pick its own window.
     """
     period = period.upper()
+    period = _DASHBOARD_PERIOD_ALIASES.get(period, period)
     now = utcnow()
     if period == "YTD":
         since = datetime(now.year, 1, 1)
+    elif period == "ALL":
+        since = datetime(1970, 1, 1)
     else:
-        period = period if period in _DASHBOARD_PERIODS else "30D"
+        period = period if period in _DASHBOARD_PERIODS else "1M"
         since = now - _DASHBOARD_PERIODS[period]
 
     trades = (await session.execute(text("""

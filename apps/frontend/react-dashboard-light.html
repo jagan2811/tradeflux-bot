@@ -2267,7 +2267,7 @@
 
         // Trade count and fees over a picked window for the Dashboard's
         // Trades and Fees cards (each card keeps its own period).
-        const _DASHBOARD_PERIODS = ['1D', '7D', '30D', 'YTD', '1Y'].map(p => ({ value: p, label: p }));
+        const _DASHBOARD_PERIODS = ['1D', '1W', '1M', 'YTD', '1Y', 'ALL'].map(p => ({ value: p, label: p }));
         const useDashboardPeriodStats = (period) => {
             const [stats, setStats] = useState(null);
             useEffect(() => {
@@ -2294,8 +2294,8 @@
             const [signals, setSignals] = useState([]);
             const [range, setRange] = useState('1W');
             const [curve, setCurve] = useState([]);
-            const [tradesPeriod, setTradesPeriod] = useState('30D');
-            const [feesPeriod, setFeesPeriod] = useState('30D');
+            const [tradesPeriod, setTradesPeriod] = useState('1M');
+            const [feesPeriod, setFeesPeriod] = useState('1M');
             const tradeStats = useDashboardPeriodStats(tradesPeriod);
             const feeStats = useDashboardPeriodStats(feesPeriod);
 
