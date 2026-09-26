@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from analytics.portfolio_analytics import (
-    MIN_RETURNS_FOR_RATIOS, build_daily_series, compute_portfolio_analytics, mark_to_market, price_at,
+    MIN_RETURNS_FOR_RATIOS, build_daily_series, compute_portfolio_analytics, ledger_value_at, mark_to_market, price_at,
 )
 
 T0 = datetime(2026, 9, 1, 12, 0, 0)
@@ -134,3 +134,27 @@ def test_attribution_splits_gross_into_market_and_selection_with_enough_history(
         port.append(port[-1] * (1 + m + 0.001))
     a = compute_portfolio_analytics(daily_points(port), daily_points(btc), daily_points(btc), 10.0, 0.0)["attribution"]
     assert a["market_pct"] + a["selection_pct"] == pytest.approx(a["gross_pct"])
+
+
+def test_ledger_value_at_counts_prior_events_and_positions_open_then():
+    t = T0 + timedelta(hours=5)
+    events = [(T0 + timedelta(hours=1), 12.0), (T0 + timedelta(hours=2), -0.5), (t, 100.0), (t + timedelta(hours=1), 7.0)]
+    positions = [
+        # open at t: LONG 2 @ 10, price 11 -> +2
+        {"symbol": "A", "side": "LONG", "size": 2.0, "entry": 10.0, "opened_at": T0, "closed_at": None},
+        # open at t: SHORT 1 @ 50, price 52 -> -2 (closed later)
+        {"symbol": "B", "side": "SHORT", "size": 1.0, "entry": 50.0, "opened_at": T0, "closed_at": t + timedelta(hours=1)},
+        # already closed by t
+        {"symbol": "A", "side": "LONG", "size": 9.0, "entry": 1.0, "opened_at": T0, "closed_at": t},
+        # opened after t
+        {"symbol": "A", "side": "LONG", "size": 9.0, "entry": 1.0, "opened_at": t + timedelta(minutes=1), "closed_at": None},
+        # open at t but no price known -> flat
+        {"symbol": "C", "side": "LONG", "size": 5.0, "entry": 3.0, "opened_at": T0, "closed_at": None},
+    ]
+    value = ledger_value_at(t, 1000.0, events, positions, {"A": 11.0, "B": 52.0})
+    # events strictly before t: +12 - 0.5; positions: +2 - 2
+    assert value == pytest.approx(1011.5)
+
+
+def test_ledger_value_before_any_activity_is_the_starting_balance():
+    assert ledger_value_at(T0, 1000.0, [(T0 + timedelta(hours=1), 5.0)], [], {}) == 1000.0

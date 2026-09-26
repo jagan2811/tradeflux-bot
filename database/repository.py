@@ -321,8 +321,23 @@ class TradingRepository:
         positions = result.scalars().all()
         return sum(p.realized_pnl for p in positions)
 
-    async def get_total_commission(self) -> float:
-        result = await self.session.execute(text("SELECT COALESCE(SUM(commission_paid), 0) FROM order_executions"))
+    # Exit orders (TP/SL brackets, manual and kill-switch closes) all use the
+    # NXS_EXIT_{position_id}_* client id family (see OrderIdempotencyManager).
+    EXIT_ORDER_ID_LIKE = r"NXS\_EXIT\_%"
+
+    async def get_entry_commission(self) -> float:
+        """
+        Commission paid on every order EXCEPT exits. An exit fill's fee is
+        already deducted from the realized_pnl it books onto its position
+        (OrderManager._handle_exit_fill / _handle_exit_partial_fill), so
+        subtracting it again from the ledger -- as get_current_equity did
+        when it used the total of every order's commission -- charged each
+        take-profit/stop-loss fee twice.
+        """
+        result = await self.session.execute(
+            text("SELECT COALESCE(SUM(commission_paid), 0) FROM order_executions WHERE client_order_id NOT LIKE :exit_like"),
+            {"exit_like": self.EXIT_ORDER_ID_LIKE},
+        )
         return float(result.scalar() or 0.0)
 
     # ------------------------------------------------------------------
@@ -436,8 +451,8 @@ class TradingRepository:
     async def get_current_equity(self, initial_balance: float, use_live_prices: bool = False) -> float:
         """
         Single source of truth for "what is the account worth right now":
-        starting balance + realized PnL - commission paid + net funding
-        fees + unrealized PnL on open positions. Used by both the
+        starting balance + realized PnL (already net of exit fees) - entry
+        commission + net funding fees + unrealized PnL on open positions. Used by both the
         drawdown kill switch (apps/worker/monitor_loop.py) and the
         dashboard's portfolio summary -- they can report slightly
         different numbers now, by design: use_live_prices=True marks
@@ -458,7 +473,7 @@ class TradingRepository:
         (paper mode, or a live-mode fallback when the broker call fails).
         """
         realized = await self.get_realized_pnl_summary()
-        commission = await self.get_total_commission()
+        commission = await self.get_entry_commission()
         funding = await self.get_total_funding_fees()
 
         unrealized = 0.0

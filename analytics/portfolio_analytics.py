@@ -77,6 +77,32 @@ def mark_to_market(
     return marked + points[-1:]
 
 
+def ledger_value_at(
+    ts: datetime,
+    initial_balance: float,
+    events: Sequence[Tuple[datetime, float]],
+    positions: Sequence[Dict],
+    prices: Dict[str, float],
+) -> float:
+    """
+    What the ledger was worth at `ts`: the starting balance, every P/L event
+    (realized P/L, entry fees, funding) strictly before it, and unrealized
+    P/L on each position open at that moment valued at `prices[symbol]`
+    (its price then). A position with no known price counts as flat --
+    the same rule mark_to_market uses.
+    """
+    value = initial_balance + sum(delta for t, delta in events if t < ts)
+    for p in positions:
+        if p["opened_at"] > ts or (p["closed_at"] is not None and p["closed_at"] <= ts):
+            continue
+        price = prices.get(p["symbol"])
+        if price is None:
+            continue
+        direction = 1.0 if p["side"] == "LONG" else -1.0
+        value += direction * (price - p["entry"]) * p["size"]
+    return value
+
+
 def price_at(prices: Sequence[Tuple[datetime, float]], ts: datetime) -> Optional[float]:
     """Last price at or before ts (carried forward across candle gaps), or the
     first one after it if the series starts later."""

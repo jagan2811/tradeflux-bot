@@ -19,7 +19,7 @@ from core.config.settings import Settings, settings
 from core.logging import setup_logger
 from core.singleton_lock import register_pid, STALE_AFTER_SECONDS
 from analytics.trade_analytics import compute_trade_analytics
-from analytics.portfolio_analytics import build_daily_series, compute_portfolio_analytics, mark_to_market
+from analytics.portfolio_analytics import build_daily_series, compute_portfolio_analytics, ledger_value_at, mark_to_market
 from analytics.dashboard import summarize_holdings, summarize_monthly_pnl, summarize_pnl_composition
 from analytics.trade_history import fill_realized_pnl, summarize_fills
 from analytics.order_history import STATUS_GROUPS, slippage_pct, summarize_orders
@@ -1246,9 +1246,9 @@ async def get_portfolio_summary(
     AI Accuracy" that had no underlying model to measure in the first
     place). Equity and its historical curve are derived the same way as
     everywhere else in this codebase: TradingRepository.get_current_equity
-    (shared with the drawdown kill switch) for "right now", and closed
-    positions' realized_pnl grouped by day (same query as
-    /api/portfolio/performance) for "as of N days ago".
+    (shared with the drawdown kill switch) for "right now", and the same
+    ledger valued at the start of each period (ledger_value_at, open
+    positions at their price then) for "as of N days ago".
     """
     repo = TradingRepository(session)
     initial_balance = cfg.INITIAL_PAPER_BALANCE
@@ -1270,31 +1270,27 @@ async def get_portfolio_summary(
         except Exception as e:
             logger.warning(f"Could not fetch live account balance from Binance, falling back to local ledger equity: {e}")
 
-    daily_rows = (await session.execute(text("""
-        SELECT DATE(closed_at) as date, SUM(realized_pnl) as daily_pnl
-        FROM positions
-        WHERE status = 'CLOSED' AND closed_at IS NOT NULL
-        GROUP BY DATE(closed_at)
-        ORDER BY date ASC
-    """))).mappings().fetchall()
+    # Each "change over period X" compares against what the same ledger was
+    # worth at the start of X -- realized P/L, entry fees and funding up to
+    # then, plus positions open then valued at their price then. The old
+    # baseline (closed-trade P/L by calendar day, with no fees or open
+    # positions) was measured differently from current_equity, so e.g. the
+    # "24h" figure charged yesterday's fees and yesterday's open-position
+    # losses to today, and it reset at UTC midnight rather than rolling.
+    now = utcnow()
+    ledger = await _load_ledger_events(session)
 
-    curve = {}
-    running = initial_balance
-    for row in daily_rows:
-        running += float(row["daily_pnl"])
-        curve[row["date"]] = running
+    async def equity_asof(ts) -> float:
+        if ledger is None or ts <= ledger["inception"]:
+            return initial_balance
+        open_then = [p for p in ledger["positions"] if p["opened_at"] <= ts and (p["closed_at"] is None or p["closed_at"] > ts)]
+        prices = await _prices_at(session, {p["symbol"] for p in open_then}, ts)
+        return ledger_value_at(ts, initial_balance, ledger["events"], open_then, prices)
 
-    def equity_asof(target_date) -> float:
-        """Latest known cumulative equity on or before target_date; falls back
-        to the starting balance if trading hadn't begun yet by that date."""
-        applicable = [v for d, v in curve.items() if d <= target_date]
-        return applicable[-1] if applicable else initial_balance
-
-    today = utcnow().date()
-    equity_yesterday = equity_asof(today - timedelta(days=1))
-    equity_7d_ago = equity_asof(today - timedelta(days=7))
-    equity_30d_ago = equity_asof(today - timedelta(days=30))
-    equity_month_start = equity_asof(today.replace(day=1) - timedelta(days=1))
+    equity_yesterday = await equity_asof(now - timedelta(days=1))
+    equity_7d_ago = await equity_asof(now - timedelta(days=7))
+    equity_30d_ago = await equity_asof(now - timedelta(days=30))
+    equity_month_start = await equity_asof(datetime(now.year, now.month, 1))
 
     pnl_today = current_equity - equity_yesterday
     pnl_7d = current_equity - equity_7d_ago
@@ -1628,9 +1624,9 @@ async def get_trade_analytics(
 
 async def _load_ledger_events(session: AsyncSession) -> Optional[dict]:
     """
-    Every event that moves the bot's own ledger -- realized P/L (at close),
-    fees (at fill) and funding (at income time) -- plus the ledger's
-    inception. None if no position has ever been opened.
+    Every event that moves the bot's own ledger -- realized P/L (at close,
+    net of the exit fee), entry fees (at fill) and funding (at income time)
+    -- plus the ledger's inception. None if no position has ever been opened.
     """
     inception = (await session.execute(text("SELECT MIN(opened_at) FROM positions"))).scalar()
     if inception is None:
@@ -1638,9 +1634,15 @@ async def _load_ledger_events(session: AsyncSession) -> Optional[dict]:
     realized = [(r[0], float(r[1])) for r in (await session.execute(text("""
         SELECT COALESCE(closed_at, updated_at), realized_pnl FROM positions WHERE realized_pnl <> 0
     """))).fetchall()]
-    fees = [(r[0], float(r[1])) for r in (await session.execute(text("""
-        SELECT updated_at, commission_paid FROM order_executions WHERE commission_paid > 0
-    """))).fetchall()]
+    fee_rows = (await session.execute(text("""
+        SELECT updated_at, commission_paid, client_order_id LIKE :exit_like AS is_exit
+        FROM order_executions WHERE commission_paid > 0
+    """), {"exit_like": TradingRepository.EXIT_ORDER_ID_LIKE})).fetchall()
+    # `fees` is every commission paid (return attribution's cost figure);
+    # only entry fees are separate ledger events -- an exit's fee is already
+    # netted into the realized_pnl it booked (see get_entry_commission).
+    fees = [(r[0], float(r[1])) for r in fee_rows]
+    entry_fees = [(r[0], float(r[1])) for r in fee_rows if not r[2]]
     funding = [(r[0], float(r[1])) for r in (await session.execute(text(
         "SELECT income_time, income FROM funding_fee_events"
     ))).fetchall()]
@@ -1663,7 +1665,7 @@ async def _load_ledger_events(session: AsyncSession) -> Optional[dict]:
     ))).mappings().fetchall()]
     return {
         "inception": inception,
-        "events": realized + [(ts, -fee) for ts, fee in fees] + funding,
+        "events": realized + [(ts, -fee) for ts, fee in entry_fees] + funding,
         "fees": fees,
         "funding": funding,
         "positions": positions,
@@ -1685,6 +1687,20 @@ async def _closes_by_symbol(session: AsyncSession, symbols, since, unit: str) ->
     for symbol, ts, close in rows:
         closes.setdefault(symbol, []).append((ts, float(close)))
     return closes
+
+
+async def _prices_at(session: AsyncSession, symbols, ts) -> dict:
+    """Each symbol's last 1m close at or before ts (looking back at most a
+    day), for valuing positions as of that moment."""
+    if not symbols:
+        return {}
+    rows = (await session.execute(text("""
+        SELECT DISTINCT ON (symbol) symbol, close
+        FROM candlesticks
+        WHERE symbol = ANY(:symbols) AND interval = '1m' AND timestamp <= :ts AND timestamp > :floor
+        ORDER BY symbol, timestamp DESC
+    """), {"symbols": list(symbols), "ts": ts, "floor": ts - timedelta(days=1)})).fetchall()
+    return {symbol: float(close) for symbol, close in rows}
 
 
 async def _marked_series(session: AsyncSession, ledger: dict, start_time, start_value, end_time, end_value, step) -> list:
