@@ -118,6 +118,13 @@ def test_risk_limits():
     assert ac.check_drawdown_near_limit(ctx)[0].severity == "critical"
 
 
+def test_failed_order_spike_only_while_still_happening():
+    burst = {"REJECTED": 4, "EXPIRED": 66}
+    assert ac.check_failed_order_spike(healthy(failed_orders_last_hour=burst, last_failed_order_at=NOW - timedelta(minutes=2))) != []
+    assert ac.check_failed_order_spike(healthy(failed_orders_last_hour=burst, last_failed_order_at=NOW - timedelta(minutes=28))) == []
+    assert ac.check_failed_order_spike(healthy(failed_orders_last_hour={"EXPIRED": 3}, last_failed_order_at=NOW)) == []
+
+
 def test_system_heartbeats_and_market_data():
     ctx = healthy(heartbeats={"trading_engine": 3}, market_data_age_s=500)
     assert [f.fingerprint for f in ac.check_engine_heartbeats(ctx)] == ["engine_down:monitor_loop"]

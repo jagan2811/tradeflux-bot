@@ -120,6 +120,9 @@ async def collect_context(session, rest_client) -> ScanContext:
         SELECT status, COUNT(*) FROM order_executions
         WHERE status IN ('REJECTED', 'EXPIRED') AND updated_at >= :since GROUP BY status
     """), {"since": hour_ago})).fetchall()}
+    ctx.last_failed_order_at = (await session.execute(text(
+        "SELECT MAX(updated_at) FROM order_executions WHERE status IN ('REJECTED', 'EXPIRED')"
+    ))).scalar()
     ctx.fills_24h = [
         {"id": r["id"], "symbol": r["symbol"], "side": _enum(r["side"]),
          "expected": float(r["price"] or 0), "fill_price": float(r["avg_fill_price"] or 0)}

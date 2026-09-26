@@ -21,6 +21,7 @@ RETRY_STORM_CRITICAL = 50
 STUCK_PENDING_SECONDS = 300
 STUCK_MARKET_SECONDS = 120
 FAILED_ORDERS_WARN = 10              # rejected + expired in the last hour
+FAILED_ORDERS_ONGOING_SECONDS = 900  # ...with the latest this recent (still happening)
 SLIPPAGE_AVG_WARN_PCT = 0.30
 SLIPPAGE_WORST_WARN_PCT = 1.00       # a fill this much worse counts as a bad fill
 SLIPPAGE_BAD_FILLS_WARN = 3          # ...and this many bad fills in 24h is a pattern
@@ -62,6 +63,7 @@ class ScanContext:
     open_orders: List[Dict] = field(default_factory=list)
     exit_orders_last_hour: Dict[int, int] = field(default_factory=dict)
     failed_orders_last_hour: Dict[str, int] = field(default_factory=dict)
+    last_failed_order_at: Optional[datetime] = None
     fills_24h: List[Dict] = field(default_factory=list)
     closed_24h: List[Dict] = field(default_factory=list)
     entries_last_hours: int = 0
@@ -312,10 +314,15 @@ def check_failed_order_spike(ctx: ScanContext) -> List[Finding]:
     expired = ctx.failed_orders_last_hour.get("EXPIRED", 0)
     if rejected + expired < FAILED_ORDERS_WARN:
         return []
+    # Only while it's still happening: a burst that already stopped (its
+    # cause fixed) would otherwise keep this open for up to an hour.
+    latest_age = _age(ctx, ctx.last_failed_order_at)
+    if latest_age is None or latest_age > FAILED_ORDERS_ONGOING_SECONDS:
+        return []
     return [Finding(
         "failed_order_spike", "failed_order_spike", "order", "warning", "Order pipeline",
         "Many orders rejected or expired",
-        f"{rejected} rejected and {expired} expired orders in the last hour.",
+        f"{rejected} rejected and {expired} expired orders in the last hour, the latest {_fmt_age(latest_age)} ago.",
         "Open Order History, filter by Rejected/Expired and hover the status for the exchange's reason -- "
         "a single position retrying (see retry anomalies) or a filter/permission problem are the usual causes.",
         {"rejected": rejected, "expired": expired},
