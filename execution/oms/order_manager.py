@@ -1862,10 +1862,13 @@ class OrderManager:
         # so this order backs off to the slow RECONCILE_RECHECK_INTERVAL_SECONDS
         # cadence instead of being re-verified again next cycle -- it's
         # known-healthy right now, not ambiguous.
+        # A positive answer also clears the "kept open" note an earlier run
+        # of misses left on an acknowledged order -- it's confirmed now.
+        cleared = {"review_reason": None} if (order.review_reason or "").startswith("broker lookups can't find") else {}
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
             await repo.update_order(
-                order.client_order_id, dead_check_count=0, last_checked_at=utcnow(),
+                order.client_order_id, dead_check_count=0, last_checked_at=utcnow(), **cleared,
             )
 
         mapped_status = _map_status(broker_state.get("status"))
@@ -1963,6 +1966,7 @@ class OrderManager:
 
         db_open_cids = {o.client_order_id for o in db_open}
         untracked = [o for o in broker_orders if o.get("clientOrderId") not in db_open_cids]
+        untracked = [o for o in untracked if not await self._repair_untracked_exit_order(o, db_open)]
 
         async with AsyncSessionLocal() as session:
             await session.execute(text("""
@@ -1980,6 +1984,63 @@ class OrderManager:
             )
             logger.critical(f"[UNTRACKED ORDER] {message}")
             await send_alert("Untracked Broker Order Detected", message)
+
+    async def _repair_untracked_exit_order(self, broker_order: dict, db_open) -> bool:
+        """
+        Resolves a broker-resting order the DB doesn't track as open when it
+        is one of our own bracket legs (NXS_EXIT_{position_id}_{SL|TP}...),
+        which carries enough to repair safely. Confirmed live: bracket rows
+        wrongly marked EXPIRED stayed live on Binance while the naked-position
+        guard placed replacements, leaving two take-profits per position.
+
+        - position closed or gone: a leftover -- cancel it;
+        - position open and another live order already covers this leg:
+          a duplicate -- cancel it, keeping the tracked one;
+        - position open and nothing else covers the leg: the DB row was
+          wrongly terminalized -- reopen it as NEW (the broker is the
+          authority on what's resting).
+        Returns False for anything else, which stays an untracked-order alert.
+        """
+        client_order_id = broker_order.get("clientOrderId") or ""
+        leg = self._leg_from_client_order_id(client_order_id)
+        match = re.match(r"^NXS_EXIT_(\d+)_", client_order_id)
+        if leg is None or match is None:
+            return False
+        position_id = int(match.group(1))
+        symbol = broker_order.get("symbol")
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            position = await session.get(Position, position_id)
+            row = await repo.get_order_by_client_id(client_order_id)
+
+        if position is None or position.status != PositionStatus.OPEN:
+            logger.warning(f"[UNTRACKED ORDER] {client_order_id} rests for closed position {position_id} -- cancelling.")
+            await self._cancel_and_mark(symbol, client_order_id, "leftover exit order for a closed position")
+            return True
+
+        covering = [
+            o for o in db_open
+            if o.position_id == position_id and self._leg_from_client_order_id(o.client_order_id) == leg
+        ]
+        if covering:
+            logger.warning(
+                f"[UNTRACKED ORDER] {client_order_id} duplicates {covering[0].client_order_id} "
+                f"for pos={position_id} {leg} -- cancelling the duplicate."
+            )
+            await self._cancel_and_mark(symbol, client_order_id, f"duplicate {leg} order")
+            return True
+
+        if row is None:
+            return False  # no DB row to reopen -- leave it to the alert
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            await repo.update_order(
+                client_order_id, status=OrderStatus.NEW, dead_check_count=0, last_checked_at=utcnow(),
+                review_reason="reopened: found resting on the broker after being marked terminal",
+            )
+        logger.warning(f"[UNTRACKED ORDER] {client_order_id} is resting on the broker -- reopened its DB row as NEW.")
+        return True
 
     # Minimum age (seconds) before an order missing from the broker's open
     # set is trusted as evidence of anything, in reconcile_broker_state's

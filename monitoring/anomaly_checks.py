@@ -22,7 +22,8 @@ STUCK_PENDING_SECONDS = 300
 STUCK_MARKET_SECONDS = 120
 FAILED_ORDERS_WARN = 10              # rejected + expired in the last hour
 SLIPPAGE_AVG_WARN_PCT = 0.30
-SLIPPAGE_WORST_WARN_PCT = 1.00
+SLIPPAGE_WORST_WARN_PCT = 1.00       # a fill this much worse counts as a bad fill
+SLIPPAGE_BAD_FILLS_WARN = 3          # ...and this many bad fills in 24h is a pattern
 STALL_HOURS = 6
 LOSS_RATE_WARN = 0.30                # share of losing closed trades in 24h
 LOSS_RATE_MIN_TRADES = 5
@@ -73,6 +74,7 @@ class ScanContext:
     heartbeats: Dict[str, Optional[float]] = field(default_factory=dict)
     market_data_age_s: Optional[float] = None
     kill_switch: bool = False
+    shorts_allowed: bool = True
     limits: Dict[str, float] = field(default_factory=dict)
     equity: Optional[float] = None
     baseline: Optional[float] = None
@@ -332,16 +334,20 @@ def check_high_slippage(ctx: ScanContext) -> List[Finding]:
         return []
     avg = statistics.fmean(s for s, _ in slips)
     worst, worst_fill = max(slips, key=lambda s: s[0])
-    if avg < SLIPPAGE_AVG_WARN_PCT and worst < SLIPPAGE_WORST_WARN_PCT:
+    bad = sum(1 for s, _ in slips if s >= SLIPPAGE_WORST_WARN_PCT)
+    # One outlier fill among hundreds isn't a pattern worth an alert (Order
+    # History's Execution Quality shows it); a high average or repeated bad
+    # fills is.
+    if avg < SLIPPAGE_AVG_WARN_PCT and bad < SLIPPAGE_BAD_FILLS_WARN:
         return []
     return [Finding(
         "high_slippage", "high_slippage", "trading", "warning", f"Executions · {len(slips)} fills (24h)",
         "Fills much worse than expected prices",
-        f"Average slippage {avg:+.2f}% over {len(slips)} fills in 24h; worst {worst:+.2f}% "
-        f"({worst_fill['symbol']} #{worst_fill['id']}).",
+        f"Average slippage {avg:+.2f}% over {len(slips)} fills in 24h; {bad} fill(s) at least "
+        f"{SLIPPAGE_WORST_WARN_PCT:.0f}% worse, worst {worst:+.2f}% ({worst_fill['symbol']} #{worst_fill['id']}).",
         "Market entries on thin books pay the spread. Consider limit entries, skipping low-liquidity pairs, "
         "or a smaller size on the worst symbols (Order History → Execution Quality).",
-        {"avg_pct": avg, "worst_pct": worst, "worst_order_id": worst_fill["id"]},
+        {"avg_pct": avg, "worst_pct": worst, "bad_fills": bad, "worst_order_id": worst_fill["id"]},
     )]
 
 
@@ -444,7 +450,9 @@ def check_positions_near_cap(ctx: ScanContext) -> List[Finding]:
 
 
 def check_directional_concentration(ctx: ScanContext) -> List[Finding]:
-    if len(ctx.positions) < CONCENTRATION_MIN_POSITIONS:
+    # With shorts disabled (system_flags.allow_short_positions) a long-only
+    # book is the configuration, not an anomaly.
+    if not ctx.shorts_allowed or len(ctx.positions) < CONCENTRATION_MIN_POSITIONS:
         return []
     value = {"LONG": 0.0, "SHORT": 0.0}
     for p in ctx.positions:

@@ -149,6 +149,7 @@ async def collect_context(session, rest_client) -> ScanContext:
     ctx.market_data_age_s = (now - latest_tick).total_seconds() if latest_tick else None
     flags = dict((await session.execute(text("SELECT key, value FROM system_flags"))).fetchall())
     ctx.kill_switch = bool(flags.get("kill_switch_active", False))
+    ctx.shorts_allowed = bool(flags.get("allow_short_positions", True))
     limits = dict((await session.execute(text("SELECT key, value FROM system_settings"))).fetchall())
     ctx.limits = {
         "max_concurrent_positions": float(limits.get("max_concurrent_positions", settings.MAX_CONCURRENT_POSITIONS)),

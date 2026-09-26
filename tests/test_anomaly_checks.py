@@ -89,8 +89,22 @@ def test_stuck_orders():
 def test_slippage_is_measured_against_the_side():
     fills = [{"id": 1, "symbol": "X", "side": "BUY", "expected": 100.0, "fill_price": 101.5},
              {"id": 2, "symbol": "Y", "side": "SELL", "expected": 100.0, "fill_price": 100.1}]
-    [f] = ac.check_high_slippage(healthy(fills_24h=fills))
+    [f] = ac.check_high_slippage(healthy(fills_24h=fills))   # average 0.70%
     assert round(f.data["worst_pct"], 6) == 1.5 and f.data["worst_order_id"] == 1
+
+
+def test_one_outlier_fill_is_not_a_slippage_pattern():
+    ok = [{"id": i, "symbol": "X", "side": "BUY", "expected": 100.0, "fill_price": 100.1} for i in range(50)]
+    outlier = [{"id": 99, "symbol": "Q", "side": "SELL", "expected": 106.0, "fill_price": 104.5}]
+    assert ac.check_high_slippage(healthy(fills_24h=ok + outlier)) == []
+    three = [{**outlier[0], "id": 99 + i} for i in range(3)]
+    assert ac.check_high_slippage(healthy(fills_24h=ok + three))[0].data["bad_fills"] == 3
+
+
+def test_long_only_book_is_expected_when_shorts_are_disabled():
+    book = [position(pid=i, symbol=f"S{i}USDT") for i in range(12)]
+    assert ac.check_directional_concentration(healthy(positions=book)) != []
+    assert ac.check_directional_concentration(healthy(positions=book, shorts_allowed=False)) == []
 
 
 def test_risk_limits():

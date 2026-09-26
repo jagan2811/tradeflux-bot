@@ -1672,7 +1672,9 @@ async def test_reconcile_broker_state_flags_an_untracked_broker_order(om, db_ses
 
     async def untracked_open_orders(symbol=None):
         return [{
-            "clientOrderId": "NXS_EXIT_999999_TP", "symbol": "ETHUSDT",
+            # Not one of our own ids -- an NXS_EXIT_* order would be
+            # repaired automatically (see _repair_untracked_exit_order).
+            "clientOrderId": "web_manual_order_1", "symbol": "ETHUSDT",
             "side": "SELL", "type": "TAKE_PROFIT_MARKET", "status": "NEW",
         }]
     broker.get_open_orders = untracked_open_orders
@@ -1693,7 +1695,7 @@ async def test_reconcile_broker_state_clears_untracked_flag_once_resolved(om, db
     broker = om.broker
 
     async def untracked_open_orders(symbol=None):
-        return [{"clientOrderId": "NXS_EXIT_999999_TP", "symbol": "ETHUSDT", "status": "NEW"}]
+        return [{"clientOrderId": "web_manual_order_1", "symbol": "ETHUSDT", "status": "NEW"}]
     broker.get_open_orders = untracked_open_orders
     await om.reconcile_broker_state()
 
@@ -2371,3 +2373,63 @@ async def test_recover_closed_position_leaves_an_unexplained_mismatch_alone(om, 
     position = await db_session.get(Position, snap.id)
     assert position.status == PositionStatus.OPEN
     assert om.position_store.get(999, "BTCUSDT") is not None
+
+
+async def _open_position_for_repair(om):
+    signal = SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+    await om.submit_entry(signal)
+    await _drain(om.broker)
+    await asyncio.sleep(0.1)
+    return om.position_store.get(999, "BTCUSDT")
+
+
+async def test_untracked_duplicate_bracket_is_cancelled(om, db_session):
+    """A wrongly-expired TP still resting next to its tracked replacement is a
+    duplicate: cancel it, keep the tracked one."""
+    snap = await _open_position_for_repair(om)
+    repo = TradingRepository(db_session)
+    stale_id = f"NXS_EXIT_{snap.id}_TP_R9"
+    await repo.create_pending_order({
+        "client_order_id": stale_id, "bot_id": 999, "strategy_id": "TEST_STRAT", "symbol": "BTCUSDT",
+        "side": OrderSide.SELL, "order_type": OrderType.TAKE_PROFIT_MARKET, "status": OrderStatus.EXPIRED,
+        "price": 110.0, "quantity": 1.0, "position_id": snap.id, "leg": "TP", "exchange_order_id": "stale-1",
+    })
+    db_open = await repo.get_open_orders()
+    assert await om._repair_untracked_exit_order({"clientOrderId": stale_id, "symbol": "BTCUSDT"}, db_open) is True
+    await _drain(om.broker)
+    db_session.expire_all()
+    assert (await repo.get_order_by_client_id(stale_id)).status == OrderStatus.CANCELED
+    assert (await repo.get_order_by_client_id(f"NXS_EXIT_{snap.id}_TP")).status == OrderStatus.NEW
+
+
+async def test_untracked_bracket_with_no_live_replacement_is_reopened(om, db_session):
+    snap = await _open_position_for_repair(om)
+    repo = TradingRepository(db_session)
+    tp_id = f"NXS_EXIT_{snap.id}_TP"
+    await repo.update_order(tp_id, status=OrderStatus.EXPIRED)
+    db_open = await repo.get_open_orders()
+    assert await om._repair_untracked_exit_order({"clientOrderId": tp_id, "symbol": "BTCUSDT"}, db_open) is True
+    db_session.expire_all()
+    order = await repo.get_order_by_client_id(tp_id)
+    assert order.status == OrderStatus.NEW and "reopened" in order.review_reason
+
+
+async def test_untracked_bracket_for_a_closed_position_is_cancelled(om, db_session):
+    snap = await _open_position_for_repair(om)
+    repo = TradingRepository(db_session)
+    tp_id = f"NXS_EXIT_{snap.id}_TP"
+    await repo.update_position(snap.id, status=PositionStatus.CLOSED)
+    await repo.update_order(tp_id, status=OrderStatus.EXPIRED)
+    assert await om._repair_untracked_exit_order({"clientOrderId": tp_id, "symbol": "BTCUSDT"}, []) is True
+    await _drain(om.broker)
+    db_session.expire_all()
+    assert (await repo.get_order_by_client_id(tp_id)).status == OrderStatus.CANCELED
+    assert tp_id not in om.broker.resting_orders
+
+
+async def test_foreign_untracked_order_is_left_for_the_alert(om):
+    assert await om._repair_untracked_exit_order({"clientOrderId": "web_manual_123", "symbol": "BTCUSDT"}, []) is False
