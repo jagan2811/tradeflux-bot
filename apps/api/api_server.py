@@ -1708,11 +1708,22 @@ async def _display_equity(repo: TradingRepository, cfg: Settings) -> float:
 
 
 _EQUITY_CURVE_RANGES = {
-    "1D": (timedelta(days=1), timedelta(hours=1)),
-    "1W": (timedelta(days=7), timedelta(hours=6)),
-    "1M": (timedelta(days=30), timedelta(days=1)),
-    "1Y": (timedelta(days=365), timedelta(days=1)),
+    "1D": timedelta(days=1),
+    "1W": timedelta(days=7),
+    "1M": timedelta(days=30),
+    "1Y": timedelta(days=365),
 }
+_EQUITY_CURVE_KEYS = (*_EQUITY_CURVE_RANGES, "YTD", "ALL")
+
+
+def _equity_curve_step(span: timedelta) -> timedelta:
+    """Point spacing for the history actually in the window -- a 1Y range
+    over two days of trading still gets hourly points, not two."""
+    if span <= timedelta(days=2):
+        return timedelta(hours=1)
+    if span <= timedelta(days=14):
+        return timedelta(hours=6)
+    return timedelta(days=1)
 
 @app.get("/api/dashboard/equity-curve")
 async def get_dashboard_equity_curve(
@@ -1729,8 +1740,7 @@ async def get_dashboard_equity_curve(
     history the ledger can't see (pre-reset trades, transfers), and that
     difference is constant across the window, so the anchoring is exact.
     """
-    range_key = range_key.upper() if range_key.upper() in _EQUITY_CURVE_RANGES else "1W"
-    span, step = _EQUITY_CURVE_RANGES[range_key]
+    range_key = range_key.upper() if range_key.upper() in _EQUITY_CURVE_KEYS else "1W"
     repo = TradingRepository(session)
     now = utcnow()
     display_now = await _display_equity(repo, cfg)
@@ -1739,7 +1749,13 @@ async def get_dashboard_equity_curve(
     if ledger is None:
         return {"range": range_key, "points": [{"time": now.isoformat() + "Z", "value": display_now}]}
 
-    start_time = max(ledger["inception"], now - span)
+    if range_key == "ALL":
+        start_time = ledger["inception"]
+    elif range_key == "YTD":
+        start_time = max(ledger["inception"], datetime(now.year, 1, 1))
+    else:
+        start_time = max(ledger["inception"], now - _EQUITY_CURVE_RANGES[range_key])
+    step = _equity_curve_step(now - start_time)
     ledger_now = await repo.get_current_equity(cfg.INITIAL_PAPER_BALANCE, use_live_prices=True)
     start_value = cfg.INITIAL_PAPER_BALANCE + sum(d for ts, d in ledger["events"] if ts < start_time)
     offset = display_now - ledger_now
