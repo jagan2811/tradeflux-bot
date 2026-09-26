@@ -2265,6 +2265,28 @@
             <button type="button" onClick={onClick} className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors shrink-0">{label}</button>
         );
 
+        // Trade count and fees over a picked window for the Dashboard's
+        // Trades and Fees cards (each card keeps its own period).
+        const _DASHBOARD_PERIODS = ['1D', '7D', '30D', 'YTD', '1Y'].map(p => ({ value: p, label: p }));
+        const useDashboardPeriodStats = (period) => {
+            const [stats, setStats] = useState(null);
+            useEffect(() => {
+                let cancelled = false;
+                const load = async () => {
+                    try {
+                        const res = await fetch(`http://localhost:8000/api/dashboard/period-stats?period=${period}`);
+                        if (res.ok && !cancelled) setStats(await res.json());
+                    } catch (err) {
+                        console.error('Period stats fetch error:', err);
+                    }
+                };
+                load();
+                const interval = setInterval(load, 30000);
+                return () => { cancelled = true; clearInterval(interval); };
+            }, [period]);
+            return stats && stats.period === period ? stats : null;
+        };
+
         const TabDashboard = ({ prices = {}, priceChanges = {}, customSymbols = [], onNavigate = () => {} }) => {
             const { AreaChart, Area, BarChart, Bar, Cell, PieChart, Pie, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine } = window.Recharts;
             const [summary, setSummary] = useState(null);
@@ -2272,6 +2294,10 @@
             const [signals, setSignals] = useState([]);
             const [range, setRange] = useState('1W');
             const [curve, setCurve] = useState([]);
+            const [tradesPeriod, setTradesPeriod] = useState('30D');
+            const [feesPeriod, setFeesPeriod] = useState('30D');
+            const tradeStats = useDashboardPeriodStats(tradesPeriod);
+            const feeStats = useDashboardPeriodStats(feesPeriod);
 
             useEffect(() => {
                 const load = async (url, setter, pick = (d) => d) => {
@@ -2373,17 +2399,21 @@
                     : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
             };
 
-            const statCard = (label, value, sub, subTone, iconPath, iconClass) => (
-                <DashCard className="flex items-center gap-4">
+            const statCard = (label, value, sub, subTone, iconPath, iconClass, right = null) => (
+                <DashCard className="relative flex items-center gap-4">
                     <div className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${iconClass}`}>
                         <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">{iconPath}</svg>
                     </div>
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                         <div className="text-[10px] font-bold tracking-wider uppercase text-slate-500 dark:text-zinc-500">{label}</div>
                         <div className="text-xl font-black text-slate-900 dark:text-white number truncate">{value}</div>
-                        <div className={`text-[11px] font-bold mt-0.5 ${subTone}`}>{sub}</div>
+                        <div className={`text-[11px] font-bold mt-0.5 truncate ${subTone}`}>{sub}</div>
                     </div>
+                    {right && <div className="absolute top-3 right-3">{right}</div>}
                 </DashCard>
+            );
+            const periodPicker = (value, onChange) => (
+                <ThemedSelect value={value} onChange={onChange} options={_DASHBOARD_PERIODS} className="text-[10px] px-1.5 py-0.5" />
             );
 
             return (
@@ -2439,14 +2469,16 @@
                                 summary ? `${summary.change_24h_pct >= 0 ? '↑' : '↓'} ${Math.abs(summary.change_24h_pct).toFixed(2)}%` : '—', pnlTone(summary ? summary.pnl_today : null),
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6"/>,
                                 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400')}
-                            {statCard('Trades · 30d', overview ? overview.trades_30d.toLocaleString() : '—',
-                                overview ? `${overview.wins_30d} wins · ${overview.trades_30d - overview.wins_30d} losses` : '—', 'text-slate-500 dark:text-zinc-400',
+                            {statCard('Trades', tradeStats ? tradeStats.trades.toLocaleString() : '—',
+                                tradeStats ? `${tradeStats.wins} win${tradeStats.wins === 1 ? '' : 's'} · ${tradeStats.losses} loss${tradeStats.losses === 1 ? '' : 'es'}` : '—', 'text-slate-500 dark:text-zinc-400',
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"/>,
-                                'bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400')}
-                            {statCard('Fees · 30d', overview ? fmtUsd2(overview.fees_30d) : '—',
+                                'bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400',
+                                periodPicker(tradesPeriod, setTradesPeriod))}
+                            {statCard('Fees', feeStats ? fmtUsd2(feeStats.fees) : '—',
                                 'commission paid', 'text-slate-500 dark:text-zinc-400',
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z"/>,
-                                'bg-cyan-50 dark:bg-cyan-500/10 text-cyan-600 dark:text-cyan-400')}
+                                'bg-cyan-50 dark:bg-cyan-500/10 text-cyan-600 dark:text-cyan-400',
+                                periodPicker(feesPeriod, setFeesPeriod))}
                         </div>
                     </div>
 

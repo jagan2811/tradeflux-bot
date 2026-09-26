@@ -1831,6 +1831,36 @@ async def get_dashboard_overview(
         "activity":      activity,
     }
 
+_DASHBOARD_PERIODS = {"1D": timedelta(days=1), "7D": timedelta(days=7), "30D": timedelta(days=30), "1Y": timedelta(days=365)}
+
+@app.get("/api/dashboard/period-stats")
+async def get_dashboard_period_stats(
+    session: AsyncSession = Depends(get_db_session),
+    period: str = "30D",
+):
+    """
+    Closed-trade count (wins = net of fees above zero, same rule as the
+    overview's 30-day figures) and commission paid over 1D, 7D, 30D, YTD or
+    1Y -- the Dashboard's Trades and Fees cards let each pick its own window.
+    """
+    period = period.upper()
+    now = utcnow()
+    if period == "YTD":
+        since = datetime(now.year, 1, 1)
+    else:
+        period = period if period in _DASHBOARD_PERIODS else "30D"
+        since = now - _DASHBOARD_PERIODS[period]
+
+    trades = (await session.execute(text("""
+        SELECT COUNT(*) AS n, COUNT(*) FILTER (WHERE realized_pnl - commission_paid > 0) AS wins
+        FROM positions WHERE status = 'CLOSED' AND closed_at >= :since
+    """), {"since": since})).mappings().fetchone()
+    fees = float((await session.execute(text("""
+        SELECT COALESCE(SUM(commission_paid), 0) FROM order_executions WHERE updated_at >= :since
+    """), {"since": since})).scalar() or 0.0)
+    n, wins = int(trades["n"] or 0), int(trades["wins"] or 0)
+    return {"period": period, "since": since.isoformat() + "Z", "trades": n, "wins": wins, "losses": n - wins, "fees": fees}
+
 @app.get("/api/portfolio/analytics")
 async def get_portfolio_analytics(
     session: AsyncSession = Depends(get_db_session),
