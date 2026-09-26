@@ -58,6 +58,7 @@
         @keyframes marquee { 0% { transform: translateX(0%); } 100% { transform: translateX(-50%); } }
         .animate-marquee { display: flex; width: max-content; animation: marquee 25s linear infinite; }
         .animate-marquee:hover { animation-play-state: paused; }
+        @media (prefers-reduced-motion: reduce) { .animate-marquee { animation: none; } }
 
         /* Liquid Fill tank (Risk tab's Position & Margin Limits) */
         .tank { position: relative; border-radius: 999px; overflow: hidden; cursor: ns-resize; touch-action: none;
@@ -575,233 +576,45 @@
             { symbol: 'AVAXUSDT', pair: 'AVAX/USDT' },
             { symbol: 'LINKUSDT', pair: 'LINK/USDT' },
         ];
-        const DEFAULT_TICKER_WATCHLIST = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT'];
-        const TICKER_WATCHLIST_STORAGE_KEY = 'nxs_ticker_watchlist';
-
-        let _tickerWatchlistMemory = DEFAULT_TICKER_WATCHLIST;
-        const getTickerWatchlist = () => {
-            try {
-                const raw = localStorage.getItem(TICKER_WATCHLIST_STORAGE_KEY);
-                if (!raw) return DEFAULT_TICKER_WATCHLIST;
-                const parsed = JSON.parse(raw);
-                return Array.isArray(parsed) && parsed.length ? parsed : DEFAULT_TICKER_WATCHLIST;
-            } catch (e) { return _tickerWatchlistMemory; }
-        };
-        const setTickerWatchlist = (symbols) => {
-            _tickerWatchlistMemory = symbols;
-            try { localStorage.setItem(TICKER_WATCHLIST_STORAGE_KEY, JSON.stringify(symbols)); }
-            catch (e) { console.warn('localStorage unavailable — ticker watchlist will not persist across reloads.', e); }
-        };
-
-        const MarketTicker = ({ prices, priceChanges = {}, customSymbols = [], onAddSymbol, onRemoveSymbol }) => {
-            const [watchlist, setWatchlistState] = useState(getTickerWatchlist);
-            const [isPickerOpen, setIsPickerOpen] = useState(false);
-            const [newSymbolInput, setNewSymbolInput] = useState('');
-            const [addState, setAddState] = useState({ loading: false, error: '' });
-            const pickerRef = useRef(null);
-
-            // The full checkbox universe: the 9 built-in coins plus whatever
-            // the dashboard has added server-side (shared with the Market
-            // Overview chart selector — see TabMarketOverview).
-            const fullUniverse = [
-                ...TICKER_WATCHLIST_UNIVERSE,
-                ...customSymbols
-                    .filter(s => !TICKER_WATCHLIST_UNIVERSE.some(c => c.symbol === s))
-                    .map(s => ({ symbol: s, pair: `${s.replace(/USDT$/, '')}/USDT`, custom: true })),
-            ];
-
-            useEffect(() => {
-                const handleClickOutside = (e) => {
-                    if (pickerRef.current && !pickerRef.current.contains(e.target)) setIsPickerOpen(false);
-                };
-                document.addEventListener('mousedown', handleClickOutside);
-                return () => document.removeEventListener('mousedown', handleClickOutside);
-            }, []);
-
-            // Auto-select a newly-added custom symbol so it shows up in the
-            // ticker immediately instead of requiring a second manual check.
-            useEffect(() => {
-                const newOnes = customSymbols.filter(s => !watchlist.includes(s));
-                if (newOnes.length) updateWatchlist([...watchlist, ...newOnes]);
-                // eslint-disable-next-line react-hooks/exhaustive-deps
-            }, [customSymbols]);
-
-            const updateWatchlist = (next) => {
-                setWatchlistState(next);
-                setTickerWatchlist(next);
-            };
-            const toggleSymbol = (symbol) => {
-                updateWatchlist(
-                    watchlist.includes(symbol) ? watchlist.filter(s => s !== symbol) : [...watchlist, symbol]
+        // Price strip under the Dashboard hero: every coin in the ticker
+        // universe plus user-added watchlist symbols, scrolling continuously.
+        const MarketTicker = ({ prices = {}, priceChanges = {}, customSymbols = [] }) => {
+            // A coin joins the strip once its first price arrives, so pairs
+            // the engine isn't streaming never sit there as dashes.
+            const coins = [
+                ...TICKER_WATCHLIST_UNIVERSE.map(c => c.symbol),
+                ...customSymbols.filter(s => !TICKER_WATCHLIST_UNIVERSE.some(c => c.symbol === s)),
+            ].filter(s => prices[s]);
+            if (!coins.length) {
+                return (
+                    <div className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 h-12 flex items-center px-4 text-xs text-slate-400 dark:text-zinc-500">
+                        Waiting for live prices...
+                    </div>
                 );
-            };
-            const moveSymbol = (index, direction) => {
-                const target = index + direction;
-                if (target < 0 || target >= watchlist.length) return;
-                const next = [...watchlist];
-                [next[index], next[target]] = [next[target], next[index]];
-                updateWatchlist(next);
-            };
-
-            const handleAddSymbol = async () => {
-                if (!newSymbolInput.trim() || !onAddSymbol) return;
-                setAddState({ loading: true, error: '' });
-                const result = await onAddSymbol(newSymbolInput);
-                if (result.ok) {
-                    setNewSymbolInput('');
-                    setAddState({ loading: false, error: '' });
-                } else {
-                    setAddState({ loading: false, error: result.error || 'Failed to add symbol.' });
-                }
-            };
-            const handleRemoveSymbol = (symbol) => {
-                updateWatchlist(watchlist.filter(s => s !== symbol));
-                if (onRemoveSymbol) onRemoveSymbol(symbol);
-            };
-
-            const formatPrice = (symbol) => {
-                const p = prices && prices[symbol];
-                if (!p) return 'Loading...';
-                return "$" + p.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 });
-            };
-            const formatChange = (symbol) => {
-                const c = priceChanges[symbol];
-                if (typeof c !== 'number') return { text: '', color: 'text-slate-400 dark:text-zinc-500' };
-                const color = c > 0 ? 'text-green-600 dark:text-green-400' : c < 0 ? 'text-red-600 dark:text-red-400' : 'text-slate-500 dark:text-zinc-400';
-                return { text: `${c > 0 ? '+' : ''}${c.toFixed(2)}%`, color };
-            };
-
-            const tickerData = watchlist
-                .map(symbol => fullUniverse.find(c => c.symbol === symbol))
-                .filter(Boolean)
-                .map(coin => {
-                    const change = formatChange(coin.symbol);
-                    return {
-                        pair: coin.pair,
-                        price: formatPrice(coin.symbol),
-                        changeText: change.text,
-                        color: prices && prices[coin.symbol] ? change.color : 'text-slate-400 dark:text-zinc-500',
-                    };
-                });
-
-            const TickerList = () => (
-                <div className="flex items-center gap-12 shrink-0 px-6">
-                    {tickerData.map((item, idx) => (
-                        <div key={idx} className="flex items-center whitespace-nowrap">
-                            <span className="font-bold text-slate-800 dark:text-white mr-2.5 tracking-wide">{item.pair}</span>
-                            <span className={`font-bold number text-[15px] ${item.color} mr-2`}>{item.price}</span>
-                            <span className={`${item.color} text-xs font-medium`}>{item.changeText}</span>
-                        </div>
-                    ))}
+            }
+            const fmtPrice = (p) => '$' + p.toLocaleString(undefined, {
+                minimumFractionDigits: 2, maximumFractionDigits: p < 1 ? 4 : 2,
+            });
+            const strip = (copy) => (
+                <div className="flex items-center gap-8 shrink-0 pr-8" aria-hidden={copy > 0 ? 'true' : undefined}>
+                    {coins.map(symbol => {
+                        const price = prices[symbol];
+                        const change = priceChanges[symbol];
+                        return (
+                            <div key={symbol} className="flex items-baseline gap-2 whitespace-nowrap text-[13px]">
+                                <span className="font-black text-slate-900 dark:text-white tracking-wide">{symbol.replace(/USDT$/, '')}</span>
+                                <span className="font-medium text-slate-600 dark:text-zinc-300 number">{fmtPrice(price)}</span>
+                                {typeof change === 'number' && (
+                                    <span className={`font-bold text-xs number ${pnlTone(change)}`}>{fmtSignedPct(change, 2)}</span>
+                                )}
+                            </div>
+                        );
+                    })}
                 </div>
             );
-
             return (
-                // Outer wrapper has no overflow-hidden of its own — the picker
-                // dropdown below needs to escape the <section>'s overflow-hidden
-                // (which is required for the marquee scroll effect) or it gets
-                // silently clipped to the 44px ticker bar height and never shows.
-                <div ref={pickerRef} className="relative w-full shrink-0">
-                    <section className="relative w-full overflow-hidden h-[44px] flex items-center border-b border-slate-200 dark:border-zinc-800/80 bg-white dark:bg-zinc-950/60">
-                        <div className="absolute left-0 top-0 bottom-0 z-20 flex items-center gap-2 px-4 bg-slate-50 dark:bg-zinc-950 border-r border-slate-200 dark:border-zinc-800 shadow-md">
-                            <div className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-red-100 dark:bg-red-500/10 border border-red-200 dark:border-red-500/25">
-                                <span className="w-1.5 h-1.5 rounded-full bg-red-500 live-dot"></span>
-                                <span className="text-[10px] font-bold text-slate-700 dark:text-zinc-300 tracking-wider">LIVE PRICES</span>
-                            </div>
-                            <button
-                                onClick={() => setIsPickerOpen(o => !o)}
-                                title="Customize watchlist coins"
-                                className="flex items-center justify-center w-6 h-6 rounded-md text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-zinc-800 transition-colors"
-                            >
-                                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" /><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
-                            </button>
-                        </div>
-                        <div className="flex overflow-hidden w-full ml-[172px]">
-                            {tickerData.length > 0 ? (
-                                <div className="animate-marquee">
-                                    <TickerList /><TickerList /><TickerList />
-                                </div>
-                            ) : (
-                                <span className="text-xs text-slate-400 dark:text-zinc-500 px-4">No coins selected — click the settings icon to add some.</span>
-                            )}
-                        </div>
-                    </section>
-
-                    {isPickerOpen && (
-                        <div className="absolute left-4 top-[48px] z-30 w-72 max-h-[70vh] overflow-y-auto bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl shadow-lg dark:shadow-black/40 p-3 flex flex-col gap-3">
-                            <div>
-                                <div className="text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider mb-2 px-1">Watchlist coins</div>
-                                {fullUniverse.map(coin => {
-                                    const idx = watchlist.indexOf(coin.symbol);
-                                    const selected = idx !== -1;
-                                    return (
-                                        <div key={coin.symbol} className="flex items-center justify-between gap-2 px-1 py-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-zinc-800/60">
-                                            <label className="flex items-center gap-2 cursor-pointer flex-1 min-w-0">
-                                                <input
-                                                    type="checkbox"
-                                                    checked={selected}
-                                                    onChange={() => toggleSymbol(coin.symbol)}
-                                                    className="w-3.5 h-3.5 accent-emerald-500 shrink-0"
-                                                />
-                                                <span className="text-sm font-bold text-slate-800 dark:text-zinc-200 truncate">{coin.pair}</span>
-                                                {coin.custom && (
-                                                    <span className="text-[9px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/20 rounded px-1 py-0.5 shrink-0">ADDED</span>
-                                                )}
-                                            </label>
-                                            <div className="flex items-center gap-0.5 shrink-0">
-                                                {selected && (
-                                                    <>
-                                                        <button onClick={() => moveSymbol(idx, -1)} disabled={idx === 0} className="w-5 h-5 flex items-center justify-center rounded text-slate-400 dark:text-zinc-500 hover:text-slate-800 dark:hover:text-white disabled:opacity-25 disabled:cursor-not-allowed">
-                                                            <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M5 15l7-7 7 7" /></svg>
-                                                        </button>
-                                                        <button onClick={() => moveSymbol(idx, 1)} disabled={idx === watchlist.length - 1} className="w-5 h-5 flex items-center justify-center rounded text-slate-400 dark:text-zinc-500 hover:text-slate-800 dark:hover:text-white disabled:opacity-25 disabled:cursor-not-allowed">
-                                                            <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M19 9l-7 7-7-7" /></svg>
-                                                        </button>
-                                                    </>
-                                                )}
-                                                {coin.custom && (
-                                                    <button onClick={() => handleRemoveSymbol(coin.symbol)} title={`Remove ${coin.pair} from the watchlist`} className="w-5 h-5 flex items-center justify-center rounded text-slate-400 dark:text-zinc-500 hover:text-red-600 dark:hover:text-red-400">
-                                                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12" /></svg>
-                                                    </button>
-                                                )}
-                                            </div>
-                                        </div>
-                                    );
-                                })}
-                            </div>
-
-                            <div className="pt-2 border-t border-slate-100 dark:border-zinc-800">
-                                <div className="text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider mb-2 px-1">Add a coin</div>
-                                <div className="flex items-center gap-1.5 px-1">
-                                    <input
-                                        type="text"
-                                        value={newSymbolInput}
-                                        onChange={(e) => { setNewSymbolInput(e.target.value); setAddState(s => ({ ...s, error: '' })); }}
-                                        onKeyDown={(e) => { if (e.key === 'Enter') handleAddSymbol(); }}
-                                        placeholder="e.g. MATICUSDT"
-                                        className="flex-1 min-w-0 bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-slate-800 dark:text-zinc-200 text-xs font-bold rounded-lg px-2.5 py-1.5 outline-none focus:border-emerald-500"
-                                    />
-                                    <button
-                                        onClick={handleAddSymbol}
-                                        disabled={addState.loading || !newSymbolInput.trim()}
-                                        className="shrink-0 w-7 h-7 flex items-center justify-center rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-                                    >
-                                        {addState.loading ? (
-                                            <svg className="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg>
-                                        ) : (
-                                            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 4v16m8-8H4" /></svg>
-                                        )}
-                                    </button>
-                                </div>
-                                {addState.error && (
-                                    <div className="text-[11px] font-medium text-red-500 dark:text-red-400 mt-1.5 px-1">{addState.error}</div>
-                                )}
-                                <div className="text-[10px] text-slate-400 dark:text-zinc-500 mt-1.5 px-1">
-                                    Must be a real Binance USDT pair — validated before it's added.
-                                </div>
-                            </div>
-                        </div>
-                    )}
+                <div className="rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 h-12 flex items-center overflow-hidden px-4">
+                    <div className="animate-marquee">{strip(0)}{strip(1)}</div>
                 </div>
             );
         };
@@ -2630,7 +2443,7 @@
             <button type="button" onClick={onClick} className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors shrink-0">{label}</button>
         );
 
-        const TabDashboard = ({ prices = {}, priceChanges = {}, onNavigate = () => {} }) => {
+        const TabDashboard = ({ prices = {}, priceChanges = {}, customSymbols = [], onNavigate = () => {} }) => {
             const { AreaChart, Area, BarChart, Bar, Cell, PieChart, Pie, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine } = window.Recharts;
             const [summary, setSummary] = useState(null);
             const [overview, setOverview] = useState(null);
@@ -2796,6 +2609,8 @@
                                 'bg-cyan-50 dark:bg-cyan-500/10 text-cyan-600 dark:text-cyan-400')}
                         </div>
                     </div>
+
+                    <MarketTicker prices={prices} priceChanges={priceChanges} customSymbols={customSymbols} />
 
                     <div className="grid grid-cols-1 xl:grid-cols-3 gap-5">
                         <DashCard className="xl:col-span-2 flex flex-col">
@@ -6736,33 +6551,6 @@
             };
             useEffect(() => { fetchCustomWatchlist(); }, []);
 
-            const addWatchlistSymbol = async (rawSymbol) => {
-                const symbol = rawSymbol.trim().toUpperCase();
-                if (!symbol) return { ok: false, error: 'Enter a symbol.' };
-                try {
-                    const res = await fetch('http://localhost:8000/api/watchlist', {
-                        method: 'POST',
-                        headers: authHeaders({ 'Content-Type': 'application/json' }),
-                        body: JSON.stringify({ symbol }),
-                    });
-                    const data = await res.json().catch(() => ({}));
-                    if (!res.ok) return { ok: false, error: data.detail || 'Failed to add symbol.' };
-                    await fetchCustomWatchlist();
-                    return { ok: true, symbol };
-                } catch (err) {
-                    return { ok: false, error: 'Network error — is the API server running?' };
-                }
-            };
-
-            const removeWatchlistSymbol = async (symbol) => {
-                try {
-                    await fetch(`http://localhost:8000/api/watchlist/${symbol}`, { method: 'DELETE', headers: authHeaders() });
-                    await fetchCustomWatchlist();
-                } catch (err) {
-                    console.error('Watchlist remove error:', err);
-                }
-            };
-
             useEffect(() => {
                 if (theme === 'dark') document.documentElement.classList.add('dark');
                 else document.documentElement.classList.remove('dark');
@@ -6777,7 +6565,7 @@
 
             const renderContent = () => {
                 switch(activeTab) {
-                    case 'Dashboard': return <TabDashboard prices={prices} priceChanges={priceChanges} onNavigate={setActiveTab} />;
+                    case 'Dashboard': return <TabDashboard prices={prices} priceChanges={priceChanges} customSymbols={customWatchlistSymbols} onNavigate={setActiveTab} />;
                     case 'Market Overview': return <TabMarketOverview theme={theme} customSymbols={customWatchlistSymbols} />;
                     case 'Bot Center': return <TabBotCenter showToast={showToast} onOpenSettings={setSettingsBot} onOpenTrades={setTradesBot} onOpenCreateBot={() => setCreateBotOpen(true)} />;
                     case 'Positions': return <TabPositions showToast={showToast} onOpenSettings={setSettingsBot} prices={prices} />;
@@ -6790,7 +6578,7 @@
                     case 'Goal Board': return <TabGoalBoard showToast={showToast} />;
                     case 'Trading Analytics': return <TabAnalytics showToast={showToast} />;
                     case 'Portfolio Analytics': return <TabPortfolioAnalytics showToast={showToast} />;
-                    default:          return <TabDashboard prices={prices} priceChanges={priceChanges} onNavigate={setActiveTab} />;
+                    default:          return <TabDashboard prices={prices} priceChanges={priceChanges} customSymbols={customWatchlistSymbols} onNavigate={setActiveTab} />;
                 }
             };
 
@@ -6811,13 +6599,6 @@
                             tradingMode={tradingMode}
                             marketDataAgeSeconds={marketDataAgeSeconds}
                             latencyMs={latencyMs}
-                        />
-                        <MarketTicker
-                            prices={prices}
-                            priceChanges={priceChanges}
-                            customSymbols={customWatchlistSymbols}
-                            onAddSymbol={addWatchlistSymbol}
-                            onRemoveSymbol={removeWatchlistSymbol}
                         />
                         <main className="flex-1 overflow-y-auto p-4 lg:p-6 no-scrollbar relative">
                             <div className="max-w-[1600px] mx-auto h-full flex flex-col">
