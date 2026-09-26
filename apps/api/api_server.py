@@ -23,6 +23,7 @@ from analytics.portfolio_analytics import build_daily_series, compute_portfolio_
 from analytics.dashboard import summarize_holdings, summarize_monthly_pnl, summarize_pnl_composition
 from analytics.trade_history import fill_realized_pnl, summarize_fills
 from analytics.order_history import STATUS_GROUPS, slippage_pct, summarize_orders
+from monitoring import anomaly_scanner
 from scripts.reset_local_state_after_exchange_reset import (
     check_exchange_clear, get_table_counts, kill_switch_is_active, wipe_tables,
 )
@@ -2348,6 +2349,120 @@ _RESTARTABLE_PROCESSES = {
     "monitor_loop":   [sys.executable, "-m", "apps.worker.monitor_loop"],
     "api_server":     [sys.executable, "-m", "uvicorn", "apps.api.api_server:app", "--host", "0.0.0.0", "--port", "8000"],
 }
+
+# ---------------------------------------------------------------------------
+# Anomaly scanner (monitoring/anomaly_scanner.py). Scheduled scans run in
+# monitor_loop.py; these endpoints serve the dashboard's Anomaly Scanner page
+# and its on-demand Scan button.
+# ---------------------------------------------------------------------------
+class AnomalySettingsPayload(BaseModel):
+    interval_minutes: float = Field(ge=anomaly_scanner.MIN_INTERVAL_MINUTES, le=anomaly_scanner.MAX_INTERVAL_MINUTES)
+    enabled: bool = True
+
+
+def _iso(ts):
+    return ts.isoformat() + "Z" if ts else None
+
+
+def _scan_row(r) -> dict:
+    return {
+        "id": r["id"], "trigger": r["trigger"], "status": r["status"],
+        "started_at": _iso(r["started_at"]), "finished_at": _iso(r["finished_at"]),
+        "duration_ms": r["duration_ms"], "checks_run": r["checks_run"], "checks_failed": r["checks_failed"],
+        "findings": r["findings"], "critical": r["critical"], "warning": r["warning"], "info": r["info"],
+        "new_findings": r["new_findings"], "resolved": r["resolved"], "error": r["error"],
+    }
+
+
+@app.get("/api/anomalies/status")
+async def get_anomaly_status(session: AsyncSession = Depends(get_db_session)):
+    cfg = await anomaly_scanner.get_settings(session)
+    last = (await session.execute(text(
+        "SELECT * FROM anomaly_scans ORDER BY started_at DESC LIMIT 1"
+    ))).mappings().fetchone()
+    last_done = (await session.execute(text(
+        "SELECT * FROM anomaly_scans WHERE status <> 'running' ORDER BY started_at DESC LIMIT 1"
+    ))).mappings().fetchone()
+    running = bool(last and last["status"] == "running" and utcnow() - last["started_at"] < anomaly_scanner.RUNNING_TIMEOUT)
+    counts = {f"{status}:{severity}": n for status, severity, n in (await session.execute(text(
+        "SELECT status, severity, COUNT(*) FROM anomalies WHERE status IN ('open', 'acknowledged') GROUP BY status, severity"
+    ))).fetchall()}
+    open_counts = {s: counts.get(f"open:{s}", 0) for s in ("critical", "warning", "info")}
+    by_category = dict((await session.execute(text(
+        "SELECT category, COUNT(*) FROM anomalies WHERE status = 'open' GROUP BY category"
+    ))).fetchall())
+    next_at = None
+    if cfg["enabled"]:
+        next_at = (last["started_at"] + timedelta(minutes=cfg["interval_minutes"])) if last else utcnow()
+    return {
+        "settings": cfg,
+        "running": running,
+        "last_scan": _scan_row(last_done) if last_done else None,
+        "next_scan_at": _iso(next_at),
+        "open": {**open_counts, "total": sum(open_counts.values())},
+        "acknowledged": sum(n for k, n in counts.items() if k.startswith("acknowledged:")),
+        "by_category": by_category,
+        "check_count": anomaly_scanner.CHECK_COUNT,
+        "server_time": _iso(utcnow()),
+    }
+
+
+@app.get("/api/anomalies")
+async def list_anomalies(session: AsyncSession = Depends(get_db_session), status: str = "open", limit: int = 300):
+    status = status.lower()
+    where = "" if status == "all" else "WHERE status = :status"
+    rows = (await session.execute(text(f"""
+        SELECT * FROM anomalies {where}
+        ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'acknowledged' THEN 1 ELSE 2 END,
+                 CASE severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END,
+                 last_seen_at DESC
+        LIMIT :limit
+    """), {"status": status, "limit": min(max(limit, 1), 1000)})).mappings().fetchall()
+    return [{
+        "id": r["id"], "check_key": r["check_key"], "category": r["category"], "severity": r["severity"],
+        "component": r["component"], "title": r["title"], "detail": r["detail"],
+        "recommendation": r["recommendation"], "data": r["data"] or {}, "status": r["status"],
+        "first_seen_at": _iso(r["first_seen_at"]), "last_seen_at": _iso(r["last_seen_at"]),
+        "resolved_at": _iso(r["resolved_at"]), "acknowledged_at": _iso(r["acknowledged_at"]),
+        "occurrences": r["occurrences"],
+    } for r in rows]
+
+
+@app.get("/api/anomalies/scans")
+async def list_anomaly_scans(session: AsyncSession = Depends(get_db_session), limit: int = 25):
+    rows = (await session.execute(text(
+        "SELECT * FROM anomaly_scans ORDER BY started_at DESC LIMIT :limit"
+    ), {"limit": min(max(limit, 1), 200)})).mappings().fetchall()
+    return [_scan_row(r) for r in rows]
+
+
+@app.post("/api/anomalies/scan", dependencies=[Depends(verify_api_key)])
+async def run_anomaly_scan(cfg: Settings = Depends(get_current_settings)):
+    result = await anomaly_scanner.run_scan("manual", _rest_client if cfg.TRADING_MODE == "live" else None)
+    if result is None:
+        raise HTTPException(status_code=409, detail="A scan is already running.")
+    return result
+
+
+@app.post("/api/anomalies/settings", dependencies=[Depends(verify_api_key)])
+async def save_anomaly_settings(payload: AnomalySettingsPayload, session: AsyncSession = Depends(get_db_session)):
+    return await anomaly_scanner.save_settings(session, payload.interval_minutes, payload.enabled)
+
+
+@app.post("/api/anomalies/{anomaly_id}/{action}", dependencies=[Depends(verify_api_key)])
+async def update_anomaly_status(anomaly_id: int, action: str, session: AsyncSession = Depends(get_db_session)):
+    if action == "acknowledge":
+        sql = "UPDATE anomalies SET status = 'acknowledged', acknowledged_at = :now WHERE id = :id AND status = 'open'"
+    elif action == "reopen":
+        sql = "UPDATE anomalies SET status = 'open', acknowledged_at = NULL WHERE id = :id AND status = 'acknowledged'"
+    else:
+        raise HTTPException(status_code=400, detail="Action must be 'acknowledge' or 'reopen'.")
+    result = await session.execute(text(sql), {"id": anomaly_id, "now": utcnow()})
+    await session.commit()
+    if not result.rowcount:
+        raise HTTPException(status_code=404, detail="No matching anomaly in a state that allows this action.")
+    return {"id": anomaly_id, "status": "acknowledged" if action == "acknowledge" else "open"}
+
 
 @app.get("/api/system/engine-status")
 async def get_engine_status(session: AsyncSession = Depends(get_db_session)):

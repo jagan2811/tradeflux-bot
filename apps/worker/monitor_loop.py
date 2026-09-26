@@ -8,6 +8,7 @@ from core.singleton_lock import claim_singleton, heartbeat_loop
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
 from execution.brokers.binance_rest import BinanceRestClient
+from monitoring import anomaly_scanner
 
 logger = setup_logger("MonitorLoop")
 
@@ -129,12 +130,36 @@ class SystemMonitor:
         except Exception as e:
             logger.error(f"Error checking stale orders: {e}")
 
+    # How often to check whether a scheduled anomaly scan is due. The scan
+    # interval itself is dashboard-configurable (system_settings), so it's
+    # re-read every tick and a change applies without a restart.
+    ANOMALY_SCAN_POLL_SECONDS = 20
+
+    async def _anomaly_scan_loop(self):
+        """
+        Runs the anomaly scanner (monitoring/anomaly_scanner.py) whenever the
+        configured interval has passed since the last scan -- scheduled or
+        manual, so a manual scan from the dashboard also pushes the next
+        scheduled one back. Separate task from the 5s check loop so a slow
+        scan never delays the drawdown kill switch.
+        """
+        while self.is_running:
+            try:
+                async with AsyncSessionLocal() as session:
+                    due = await anomaly_scanner.is_due(session)
+                if due:
+                    await anomaly_scanner.run_scan("scheduled", self._rest_client)
+            except Exception as e:
+                logger.error(f"Scheduled anomaly scan failed: {e}")
+            await asyncio.sleep(self.ANOMALY_SCAN_POLL_SECONDS)
+
     async def run(self):
         """Main loop executing periodic systemic checks."""
         instance_id = await claim_singleton("monitor_loop")
         self.is_running = True
         logger.info("Starting System Monitor Loop...")
         asyncio.create_task(heartbeat_loop("monitor_loop", instance_id, lambda: self.is_running))
+        asyncio.create_task(self._anomaly_scan_loop())
 
         while self.is_running:
             await asyncio.gather(

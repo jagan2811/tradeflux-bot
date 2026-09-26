@@ -134,6 +134,7 @@
             Positions: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h16M4 10h16M4 14h16M4 18h16"/>,
             Orders: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>,
             'Order History': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4"/>,
+            'Anomaly Scanner': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-4.35-4.35M11 18a7 7 0 100-14 7 7 0 000 14zm0-10v3.5m0 2.5h.01"/>,
             'Trade History': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>,
             Strategies: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z"/>,
             Risk: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>,
@@ -337,14 +338,14 @@
         };
 
         // --- COLLAPSIBLE SIDEBAR ---
-        const Sidebar = ({ activeTab, setActiveTab, liveSignalsCount = 0, positionsCount = 0, mobileOpen = false, onMobileClose = () => {} }) => {
+        const Sidebar = ({ activeTab, setActiveTab, liveSignalsCount = 0, positionsCount = 0, anomaliesCount = 0, mobileOpen = false, onMobileClose = () => {} }) => {
             const [isCollapsed, setIsCollapsed] = useState(false);
             const navGroups = [
                 { title: 'MAIN', items: ['Dashboard', 'Live Signals', 'Notes', 'Goal Board'] },
                 { title: 'MARKETS', items: ['Market Overview'] },
                 { title: 'TRADING', items: ['Bot Center', 'Positions', 'Orders', 'Order History', 'Trade History', 'Strategies'] },
                 { title: 'ANALYTICS', items: ['Trading Analytics', 'Portfolio Analytics'] },
-                { title: 'SYSTEM', items: ['Risk', 'Logs'] }
+                { title: 'SYSTEM', items: ['Risk', 'Anomaly Scanner', 'Logs'] }
             ];
             // Below md, this is an off-canvas drawer over the content (fixed,
             // slid off-screen until opened via the Header's hamburger button)
@@ -395,6 +396,7 @@
                                                 // glance how many positions are open without switching tabs.
                                                 const navCount = item === 'Live Signals' ? liveSignalsCount
                                                     : item === 'Positions' ? positionsCount
+                                                    : item === 'Anomaly Scanner' ? anomaliesCount
                                                     : 0;
                                                 return (
                                                     <button key={item} onClick={() => handleNavClick(item)} title={isCollapsed ? item : ''} className={`relative w-full flex items-center px-3 py-2.5 text-sm font-medium rounded-lg outline-none transition-colors ${isActive ? 'bg-emerald-500 dark:bg-emerald-500 text-white shadow-sm' : 'text-slate-600 dark:text-zinc-400 border border-transparent hover:bg-slate-50 dark:hover:bg-zinc-900/50 hover:text-slate-900 dark:hover:text-zinc-100'}`}>
@@ -5947,6 +5949,400 @@
             );
         };
 
+        // --- NEW TAB: ANOMALY SCANNER ---
+        // Front end for monitoring/anomaly_scanner.py: scheduled scans run in
+        // monitor_loop.py at the interval chosen here; "Scan now" runs one
+        // immediately. Anomalies are tracked across scans -- re-detections
+        // update the same entry, and one no scan finds any more resolves itself.
+        const _SEVERITY_META = {
+            critical: { label: 'Critical', dot: 'bg-red-500', stripe: 'bg-red-500', badge: 'text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/25' },
+            warning:  { label: 'Warning',  dot: 'bg-amber-500', stripe: 'bg-amber-500', badge: 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/25' },
+            info:     { label: 'Info',     dot: 'bg-sky-500', stripe: 'bg-sky-500', badge: 'text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-500/10 border-sky-200 dark:border-sky-500/25' },
+        };
+        const _ANOMALY_CATEGORIES = [
+            { key: 'sync',     label: 'Exchange sync', icon: 'M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15' },
+            { key: 'position', label: 'Positions',     icon: 'M4 6h16M4 10h16M4 14h16M4 18h16' },
+            { key: 'order',    label: 'Orders',        icon: 'M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z' },
+            { key: 'trading',  label: 'Trading',       icon: 'M13 7h8m0 0v8m0-8l-8 8-4-4-6 6' },
+            { key: 'risk',     label: 'Risk',          icon: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z' },
+            { key: 'system',   label: 'System',        icon: 'M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h-2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9V9z' },
+        ];
+        const _CATEGORY_LABEL = Object.fromEntries(_ANOMALY_CATEGORIES.map(c => [c.key, c.label]));
+        const _SCAN_INTERVALS = [
+            { value: 'off', label: 'Auto-scan off' },
+            ...[1, 5, 10, 15, 30, 60, 120, 240].map(m => ({ value: String(m), label: `Every ${m < 60 ? `${m} min` : `${m / 60} h`}` })),
+        ];
+        const _ANOMALY_KEY_HINT = 'Enter the API key (key icon in the header) to change the scanner.';
+        const fmtCountdown = (ms) => {
+            if (ms <= 0) return 'due now';
+            const s = Math.round(ms / 1000);
+            const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+            return h ? `in ${h}h ${String(m).padStart(2, '0')}m` : `in ${m}:${String(sec).padStart(2, '0')}`;
+        };
+        const fmtDuration = (ms) => ms == null ? '—' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
+        const fmtDataValue = (v) => {
+            if (v == null) return '—';
+            if (Array.isArray(v)) return v.join(', ');
+            if (typeof v === 'number') return Number.isInteger(v) ? v.toLocaleString() : v.toLocaleString(undefined, { maximumFractionDigits: 4 });
+            return String(v);
+        };
+        const humanizeKey = (k) => k.replace(/_/g, ' ').replace(/\bpct\b/, '%').replace(/^./, c => c.toUpperCase());
+
+        const SeverityBadge = ({ severity }) => {
+            const meta = _SEVERITY_META[severity] || _SEVERITY_META.info;
+            return (
+                <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold ${meta.badge}`}>
+                    <span className={`w-1.5 h-1.5 rounded-full ${meta.dot}`}></span>{meta.label}
+                </span>
+            );
+        };
+
+        const TabAnomalyScanner = ({ showToast }) => {
+            const [status, setStatus] = useState(null);
+            const [anomalies, setAnomalies] = useState([]);
+            const [scans, setScans] = useState([]);
+            const [view, setView] = useState('open');
+            const [severity, setSeverity] = useState('all');
+            const [category, setCategory] = useState('all');
+            const [expanded, setExpanded] = useState(null);
+            const [scanning, setScanning] = useState(false);
+            const [savingInterval, setSavingInterval] = useState(false);
+            const [clockOffset, setClockOffset] = useState(0);
+            const [, setTick] = useState(0);
+
+            const loadStatus = async () => {
+                try {
+                    const res = await fetch('http://localhost:8000/api/anomalies/status');
+                    if (res.ok) {
+                        const data = await res.json();
+                        setStatus(data);
+                        if (data.server_time) setClockOffset(new Date(data.server_time).getTime() - Date.now());
+                    }
+                } catch (err) { console.error('Anomaly status fetch error:', err); }
+            };
+            const loadLists = async () => {
+                try {
+                    const [a, s] = await Promise.all([
+                        fetch(`http://localhost:8000/api/anomalies?status=${view}`),
+                        fetch('http://localhost:8000/api/anomalies/scans?limit=20'),
+                    ]);
+                    if (a.ok) setAnomalies(await a.json());
+                    if (s.ok) setScans(await s.json());
+                } catch (err) { console.error('Anomaly list fetch error:', err); }
+            };
+
+            useEffect(() => {
+                loadStatus();
+                const interval = setInterval(loadStatus, 5000);
+                const clock = setInterval(() => setTick(t => t + 1), 1000);
+                return () => { clearInterval(interval); clearInterval(clock); };
+            }, []);
+            // Lists reload on view change, every 15s, and whenever a newer scan finishes.
+            const lastScanId = status && status.last_scan ? status.last_scan.id : null;
+            useEffect(() => {
+                loadLists();
+                const interval = setInterval(loadLists, 15000);
+                return () => clearInterval(interval);
+            }, [view, lastScanId]);
+
+            const runScan = async () => {
+                setScanning(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/anomalies/scan', { method: 'POST', headers: authHeaders() });
+                    const data = await res.json().catch(() => ({}));
+                    if (res.status === 409) showToast('A scan is already running.');
+                    else if (res.status === 401) showToast(_ANOMALY_KEY_HINT);
+                    else if (!res.ok) showToast(data.detail || 'Scan failed.');
+                    else if (data.status === 'failed') showToast(`Scan failed: ${data.error}`);
+                    else showToast(`Scan complete: ${data.findings} finding${data.findings === 1 ? '' : 's'} (${data.new_findings} new, ${data.resolved} resolved)`);
+                } catch (err) {
+                    showToast('Network error — is the API server running?');
+                } finally {
+                    setScanning(false);
+                    await loadStatus();
+                    await loadLists();
+                }
+            };
+
+            const saveInterval = async (value) => {
+                if (!status) return;
+                const enabled = value !== 'off';
+                const interval = enabled ? Number(value) : status.settings.interval_minutes;
+                setSavingInterval(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/anomalies/settings', {
+                        method: 'POST',
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ interval_minutes: interval, enabled }),
+                    });
+                    if (res.status === 401) showToast(_ANOMALY_KEY_HINT);
+                    else if (res.ok) showToast(enabled ? `Auto-scan every ${interval < 60 ? `${interval} min` : `${interval / 60} h`}` : 'Auto-scan turned off');
+                    else showToast('Could not save the scan interval.');
+                } catch (err) {
+                    showToast('Network error — is the API server running?');
+                } finally {
+                    setSavingInterval(false);
+                    loadStatus();
+                }
+            };
+
+            const setAnomalyState = async (id, action) => {
+                try {
+                    const res = await fetch(`http://localhost:8000/api/anomalies/${id}/${action}`, { method: 'POST', headers: authHeaders() });
+                    if (res.ok) {
+                        showToast(action === 'acknowledge' ? 'Anomaly acknowledged' : 'Anomaly reopened');
+                        setExpanded(null);
+                        loadLists();
+                        loadStatus();
+                    } else showToast(res.status === 401 ? _ANOMALY_KEY_HINT : 'Could not update the anomaly.');
+                } catch (err) { showToast('Network error — is the API server running?'); }
+            };
+
+            const isRunning = scanning || (status && status.running);
+            const last = status ? status.last_scan : null;
+            const openCounts = status ? status.open : { critical: 0, warning: 0, info: 0, total: 0 };
+            const now = Date.now() + clockOffset;
+            const nextMs = status && status.next_scan_at ? new Date(status.next_scan_at).getTime() - now : null;
+            const intervalValue = status ? (status.settings.enabled ? String(status.settings.interval_minutes) : 'off') : '15';
+            const intervalOptions = _SCAN_INTERVALS.some(o => o.value === intervalValue)
+                ? _SCAN_INTERVALS : [..._SCAN_INTERVALS, { value: intervalValue, label: `Every ${intervalValue} min` }];
+            const everyLabel = status ? (status.settings.interval_minutes < 60 ? `${status.settings.interval_minutes} min` : `${status.settings.interval_minutes / 60} h`) : '';
+
+            const filtered = anomalies.filter(a =>
+                (severity === 'all' || a.severity === severity) && (category === 'all' || a.category === category));
+            const sevCounts = ['critical', 'warning', 'info'].reduce((acc, s) => ({ ...acc, [s]: anomalies.filter(a => a.severity === s && (category === 'all' || a.category === category)).length }), {});
+            const catCounts = status ? status.by_category : {};
+            const catMax = Math.max(1, ...Object.values(catCounts));
+
+            const statCard = (label, value, sub, extra = null) => (
+                <DashCard className="flex flex-col gap-1">
+                    <div className="text-[10px] font-bold tracking-wider uppercase text-slate-500 dark:text-zinc-500">{label}</div>
+                    <div className="text-xl font-black text-slate-900 dark:text-white number flex items-center gap-2 min-h-[28px]">{value}</div>
+                    <div className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">{sub}</div>
+                    {extra}
+                </DashCard>
+            );
+
+            return (
+                <div className="space-y-5 pb-5">
+                    <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+                        <div>
+                            <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">Anomaly Scanner</h1>
+                            <p className="text-sm text-slate-500 dark:text-zinc-400 mt-1">
+                                {status ? `${status.check_count} checks across exchange sync, positions, orders, trading, risk and system health.` : 'Loading scanner status...'}
+                            </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <div className={savingInterval ? 'opacity-60 pointer-events-none' : ''}>
+                                <ThemedSelect value={intervalValue} onChange={saveInterval} options={intervalOptions} className="text-sm" />
+                            </div>
+                            <button type="button" onClick={runScan} disabled={isRunning}
+                                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 disabled:cursor-not-allowed text-sm font-bold text-white transition-colors flex items-center gap-2">
+                                {isRunning
+                                    ? <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg>
+                                    : <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>}
+                                {isRunning ? 'Scanning...' : 'Scan now'}
+                            </button>
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-5">
+                        {statCard('Scanner status',
+                            isRunning
+                                ? <><span className="w-2.5 h-2.5 rounded-full bg-indigo-500 live-dot"></span>Scanning</>
+                                : last && last.status === 'failed'
+                                    ? <><span className="w-2.5 h-2.5 rounded-full bg-red-500"></span>Last scan failed</>
+                                    : <><span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>Idle</>,
+                            isRunning ? 'Checking every component now...'
+                                : last ? (last.status === 'failed' ? (last.error || 'See the monitor log') : (last.error ? `Completed with notes · ${last.error}` : `Completed · ${last.findings} finding${last.findings === 1 ? '' : 's'}`))
+                                : 'No scan has run yet')}
+                        {statCard('Last scan',
+                            last ? fmtTimeAgo(last.started_at) : '—',
+                            last ? `${last.trigger === 'manual' ? 'Manual' : 'Scheduled'} · ${last.checks_run} checks · ${fmtDuration(last.duration_ms)}` : 'Run a scan to start')}
+                        {statCard('Next scheduled scan',
+                            !status ? '—' : !status.settings.enabled ? 'Off' : nextMs != null ? fmtCountdown(nextMs) : '—',
+                            !status ? '' : status.settings.enabled ? `Every ${everyLabel} · runs in the monitor loop` : 'Pick an interval to enable auto-scan')}
+                        {statCard('Open anomalies',
+                            <span className={openCounts.critical ? 'text-red-600 dark:text-red-400' : openCounts.total ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}>{openCounts.total}</span>,
+                            status && status.acknowledged ? `${status.acknowledged} acknowledged` : 'Detected and not yet resolved',
+                            <div className="flex flex-wrap gap-1.5 mt-1">
+                                {['critical', 'warning', 'info'].map(s => (
+                                    <span key={s} className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold number ${_SEVERITY_META[s].badge}`}>
+                                        <span className={`w-1.5 h-1.5 rounded-full ${_SEVERITY_META[s].dot}`}></span>{openCounts[s]} {_SEVERITY_META[s].label.toLowerCase()}
+                                    </span>
+                                ))}
+                            </div>)}
+                    </div>
+
+                    <div className="panel rounded-2xl">
+                        <div className="p-5 pb-4 flex flex-col gap-3 border-b border-slate-200 dark:border-zinc-800">
+                            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                                <SegmentedControl
+                                    options={['open', 'acknowledged', 'resolved', 'all']}
+                                    value={view} onChange={(v) => { setView(v); setExpanded(null); }}
+                                    className="self-start" />
+                                <ThemedSelect value={category} onChange={setCategory} className="text-sm"
+                                    options={[{ value: 'all', label: 'All categories' }, ..._ANOMALY_CATEGORIES.map(c => ({ value: c.key, label: c.label }))]} />
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                                {[{ key: 'all', label: 'All', count: sevCounts.critical + sevCounts.warning + sevCounts.info },
+                                  ...['critical', 'warning', 'info'].map(s => ({ key: s, label: _SEVERITY_META[s].label, count: sevCounts[s], dot: _SEVERITY_META[s].dot }))].map(p => (
+                                    <button key={p.key} type="button" onClick={() => setSeverity(p.key)}
+                                        className={`px-3 py-1.5 rounded-full border text-xs font-bold flex items-center gap-1.5 transition-colors ${severity === p.key ? 'border-indigo-300 dark:border-indigo-500/40 bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300' : 'border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800'}`}>
+                                        {p.dot && <span className={`w-1.5 h-1.5 rounded-full ${p.dot}`}></span>}
+                                        {p.label}<span className="number font-medium text-slate-400 dark:text-zinc-500">{p.count}</span>
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+
+                        <div className="divide-y divide-slate-100 dark:divide-zinc-800/70">
+                            {filtered.length === 0 && (
+                                <div className="py-14 flex flex-col items-center text-center gap-2">
+                                    <div className="w-11 h-11 rounded-full bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+                                        <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 13l4 4L19 7"/></svg>
+                                    </div>
+                                    <div className="text-sm font-bold text-slate-900 dark:text-white">{view === 'open' ? 'No open anomalies' : `No ${view === 'all' ? '' : view + ' '}anomalies`}</div>
+                                    <div className="text-xs text-slate-500 dark:text-zinc-500">{last ? `Last scan ${fmtTimeAgo(last.started_at)} · ${last.checks_run} checks` : 'Run a scan to check the system.'}</div>
+                                </div>
+                            )}
+                            {filtered.map(a => {
+                                const isOpen = expanded === a.id;
+                                const meta = _SEVERITY_META[a.severity] || _SEVERITY_META.info;
+                                const dataEntries = Object.entries(a.data || {}).filter(([, v]) => v !== null && v !== undefined && v !== '');
+                                return (
+                                    <div key={a.id} className="relative">
+                                        <span className={`absolute left-0 top-0 bottom-0 w-1 ${a.status === 'resolved' ? 'bg-slate-300 dark:bg-zinc-700' : meta.stripe}`}></span>
+                                        <button type="button" onClick={() => setExpanded(isOpen ? null : a.id)} aria-expanded={isOpen}
+                                            className="w-full text-left pl-6 pr-5 py-4 hover:bg-slate-50 dark:hover:bg-zinc-900/40 transition-colors flex flex-col md:flex-row md:items-start gap-3">
+                                            <div className="min-w-0 flex-1">
+                                                <div className="flex flex-wrap items-center gap-2 mb-1.5">
+                                                    <SeverityBadge severity={a.severity} />
+                                                    <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-zinc-800 text-[11px] font-bold text-slate-600 dark:text-zinc-300">{_CATEGORY_LABEL[a.category] || a.category}</span>
+                                                    {a.status !== 'open' && <span className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-zinc-700 text-[11px] font-bold text-slate-500 dark:text-zinc-400 capitalize">{a.status}</span>}
+                                                    <span className="text-[11px] text-slate-400 dark:text-zinc-500 truncate">{a.component}</span>
+                                                </div>
+                                                <div className={`text-sm font-bold ${a.status === 'resolved' ? 'text-slate-500 dark:text-zinc-400' : 'text-slate-900 dark:text-white'}`}>{a.title}</div>
+                                                <div className="text-xs text-slate-600 dark:text-zinc-400 mt-1 leading-relaxed">{a.detail}</div>
+                                            </div>
+                                            <div className="flex md:flex-col items-center md:items-end gap-3 md:gap-1 shrink-0 text-[11px] text-slate-500 dark:text-zinc-500">
+                                                <span>{a.status === 'resolved' ? `Resolved ${fmtTimeAgo(a.resolved_at)}` : `Seen ${fmtTimeAgo(a.last_seen_at)}`}</span>
+                                                <span className="number">{a.occurrences}× detected</span>
+                                                <svg className={`w-4 h-4 text-slate-400 transition-transform ${isOpen ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7"/></svg>
+                                            </div>
+                                        </button>
+                                        {isOpen && (
+                                            <div className="pl-6 pr-5 pb-5 grid grid-cols-1 lg:grid-cols-5 gap-5">
+                                                <div className="lg:col-span-3 rounded-xl border border-indigo-200 dark:border-indigo-500/20 bg-indigo-50/60 dark:bg-indigo-500/5 p-4">
+                                                    <div className="text-[10px] font-bold tracking-wider uppercase text-indigo-700 dark:text-indigo-300 mb-1.5">How to resolve</div>
+                                                    <p className="text-sm text-slate-700 dark:text-zinc-200 leading-relaxed">{a.recommendation}</p>
+                                                </div>
+                                                <div className="lg:col-span-2">
+                                                    <AnalyticsStatRow label="First detected" value={new Date(a.first_seen_at).toLocaleString()} />
+                                                    <AnalyticsStatRow label="Last detected" value={new Date(a.last_seen_at).toLocaleString()} />
+                                                    {dataEntries.map(([k, v]) => <AnalyticsStatRow key={k} label={humanizeKey(k)} value={fmtDataValue(v)} />)}
+                                                    <div className="flex gap-2 pt-3">
+                                                        {a.status === 'open' && (
+                                                            <button type="button" onClick={() => setAnomalyState(a.id, 'acknowledge')}
+                                                                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">
+                                                                Acknowledge
+                                                            </button>
+                                                        )}
+                                                        {a.status === 'acknowledged' && (
+                                                            <button type="button" onClick={() => setAnomalyState(a.id, 'reopen')}
+                                                                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">
+                                                                Reopen
+                                                            </button>
+                                                        )}
+                                                        <span className="text-[11px] text-slate-400 dark:text-zinc-500 self-center">
+                                                            {a.status === 'open' ? 'Acknowledged issues stay tracked but leave the open list.' : a.status === 'resolved' ? 'No longer detected by the scanner.' : ''}
+                                                        </span>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 xl:grid-cols-3 gap-5">
+                        <DashCard className="flex flex-col">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h16M4 12h10M4 18h6"/>}
+                                title="By category" subtitle="Open anomalies per area" />
+                            <div className="flex flex-col gap-1">
+                                {_ANOMALY_CATEGORIES.map(c => {
+                                    const n = catCounts[c.key] || 0;
+                                    return (
+                                        <button key={c.key} type="button" onClick={() => { setCategory(category === c.key ? 'all' : c.key); setView('open'); }}
+                                            className={`flex items-center gap-3 px-2 py-2 rounded-lg text-left transition-colors ${category === c.key ? 'bg-indigo-50 dark:bg-indigo-500/10' : 'hover:bg-slate-50 dark:hover:bg-zinc-900/40'}`}>
+                                            <svg className="w-4 h-4 shrink-0 text-slate-400 dark:text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={c.icon}/></svg>
+                                            <span className="text-sm font-medium text-slate-700 dark:text-zinc-200 w-28 shrink-0">{c.label}</span>
+                                            <span className="flex-1 h-1.5 rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden">
+                                                <span className={`block h-full rounded-full ${n ? 'bg-indigo-500' : ''}`} style={{ width: `${n / catMax * 100}%` }}></span>
+                                            </span>
+                                            <span className={`text-sm font-bold number w-6 text-right ${n ? 'text-slate-900 dark:text-white' : 'text-slate-400 dark:text-zinc-600'}`}>{n}</span>
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                        </DashCard>
+
+                        <DashCard className="xl:col-span-2 flex flex-col">
+                            <AnalyticsPanelHeader
+                                icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>}
+                                title="Scan history" subtitle="Most recent scans, scheduled and manual" />
+                            <div className="overflow-x-auto no-scrollbar -mx-1">
+                                <table className="w-full min-w-[620px] text-sm">
+                                    <thead>
+                                        <tr className="text-[10px] font-bold tracking-wider uppercase text-slate-400 dark:text-zinc-500 border-b border-slate-200 dark:border-zinc-800">
+                                            <th className="text-left font-bold py-2 px-1">Started</th>
+                                            <th className="text-left font-bold py-2 px-1">Trigger</th>
+                                            <th className="text-right font-bold py-2 px-1">Duration</th>
+                                            <th className="text-right font-bold py-2 px-1">Checks</th>
+                                            <th className="text-left font-bold py-2 px-3">Findings</th>
+                                            <th className="text-right font-bold py-2 px-1">New</th>
+                                            <th className="text-right font-bold py-2 px-1">Resolved</th>
+                                            <th className="text-left font-bold py-2 px-3">Result</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {scans.length === 0 && <tr><td colSpan={8} className="py-8 text-center text-slate-500 dark:text-zinc-500">No scans yet.</td></tr>}
+                                        {scans.map(s => (
+                                            <tr key={s.id} className="border-b border-slate-100 dark:border-zinc-800/60">
+                                                <td className="py-2 px-1 whitespace-nowrap text-slate-700 dark:text-zinc-300" title={new Date(s.started_at).toLocaleString()}>{fmtTimeAgo(s.started_at)}</td>
+                                                <td className="py-2 px-1 text-slate-600 dark:text-zinc-400 capitalize">{s.trigger}</td>
+                                                <td className="py-2 px-1 text-right number text-slate-600 dark:text-zinc-400">{fmtDuration(s.duration_ms)}</td>
+                                                <td className="py-2 px-1 text-right number text-slate-600 dark:text-zinc-400">{s.checks_run}{s.checks_failed ? ` (${s.checks_failed} failed)` : ''}</td>
+                                                <td className="py-2 px-3">
+                                                    <div className="flex gap-1">
+                                                        {['critical', 'warning', 'info'].map(sev => (
+                                                            <span key={sev} title={`${s[sev]} ${sev}`} className={`inline-flex items-center gap-1 px-1.5 rounded text-[10px] font-bold number border ${s[sev] ? _SEVERITY_META[sev].badge : 'border-transparent text-slate-300 dark:text-zinc-700'}`}>
+                                                                <span className={`w-1.5 h-1.5 rounded-full ${s[sev] ? _SEVERITY_META[sev].dot : 'bg-slate-200 dark:bg-zinc-800'}`}></span>{s[sev]}
+                                                            </span>
+                                                        ))}
+                                                    </div>
+                                                </td>
+                                                <td className="py-2 px-1 text-right number text-slate-600 dark:text-zinc-400">{s.new_findings}</td>
+                                                <td className="py-2 px-1 text-right number text-slate-600 dark:text-zinc-400">{s.resolved}</td>
+                                                <td className="py-2 px-3">
+                                                    <span className={`text-xs font-bold ${s.status === 'completed' ? 'text-emerald-600 dark:text-emerald-400' : s.status === 'running' ? 'text-indigo-600 dark:text-indigo-400' : 'text-red-600 dark:text-red-400'}`} title={s.error || undefined}>
+                                                        {s.status === 'completed' ? (s.error ? 'Completed*' : 'Completed') : s.status === 'running' ? 'Running' : 'Failed'}
+                                                    </span>
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </DashCard>
+                    </div>
+                </div>
+            );
+        };
+
         const TabAnalytics = ({ showToast }) => {
             const { BarChart, Bar, Cell, LabelList, ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine } = window.Recharts;
             const [period, setPeriod] = useState('all');
@@ -7153,6 +7549,26 @@
                 return () => clearInterval(interval);
             }, []);
 
+            // --- OPEN ANOMALIES COUNT (sidebar badge) ---
+            // Critical + warning only: info-level findings aren't worth a red badge.
+            const [anomaliesCount, setAnomaliesCount] = useState(0);
+            useEffect(() => {
+                const fetchAnomalies = async () => {
+                    try {
+                        const res = await fetch('http://localhost:8000/api/anomalies/status');
+                        if (res.ok) {
+                            const data = await res.json();
+                            setAnomaliesCount((data.open.critical || 0) + (data.open.warning || 0));
+                        }
+                    } catch (err) {
+                        console.error('Anomaly count fetch error:', err);
+                    }
+                };
+                fetchAnomalies();
+                const interval = setInterval(fetchAnomalies, 15000);
+                return () => clearInterval(interval);
+            }, []);
+
             // --- OPEN POSITIONS COUNT (for the sidebar nav badge) ---
             // Same lifted-to-App reasoning as liveSignalsCount above.
             // /api/positions already scopes to status=OPEN server-side, so
@@ -7217,6 +7633,7 @@
                     case 'Strategies':return <TabStrategies />;
                     case 'Risk':      return <TabRisk showToast={showToast} />;
                     case 'Live Signals': return <TabLiveSignals />;
+                    case 'Anomaly Scanner': return <TabAnomalyScanner showToast={showToast} />;
                     case 'Logs':      return <TabLogs logs={logs} showToast={showToast} />;
                     case 'Notes':     return <TabNotes showToast={showToast} />;
                     case 'Goal Board': return <TabGoalBoard showToast={showToast} />;
@@ -7229,7 +7646,7 @@
             return (
                 <div className="flex h-screen w-full overflow-hidden">
                     <Sidebar
-                        activeTab={activeTab} setActiveTab={setActiveTab} liveSignalsCount={liveSignalsCount}
+                        activeTab={activeTab} setActiveTab={setActiveTab} liveSignalsCount={liveSignalsCount} anomaliesCount={anomaliesCount}
                         positionsCount={positionsCount}
                         mobileOpen={mobileSidebarOpen} onMobileClose={() => setMobileSidebarOpen(false)}
                     />
@@ -7246,7 +7663,7 @@
                         />
                         <main className="flex-1 overflow-y-auto p-4 lg:p-6 no-scrollbar relative">
                             <div className="max-w-[1600px] mx-auto h-full flex flex-col">
-                                {!['Market Overview', 'Bot Center', 'Order History', 'Trade History', 'Trading Analytics', 'Portfolio Analytics'].includes(activeTab) && (
+                                {!['Market Overview', 'Bot Center', 'Order History', 'Trade History', 'Anomaly Scanner', 'Trading Analytics', 'Portfolio Analytics'].includes(activeTab) && (
                                     <div className="flex items-center justify-between mb-5">
                                         <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">{activeTab}</h1>
                                     </div>

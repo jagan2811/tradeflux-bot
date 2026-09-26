@@ -20,6 +20,7 @@ import database.models.live_price
 import database.models.system_setting
 import database.models.note
 import database.models.bot
+import database.models.anomaly
 import database.models.funding_fee
 
 config = context.config
