@@ -7,7 +7,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta
 
@@ -22,6 +22,7 @@ from analytics.trade_analytics import compute_trade_analytics
 from analytics.portfolio_analytics import build_daily_series, compute_portfolio_analytics, mark_to_market
 from analytics.dashboard import summarize_holdings, summarize_monthly_pnl
 from analytics.trade_history import fill_realized_pnl, summarize_fills
+from analytics.order_history import STATUS_GROUPS, slippage_pct, summarize_orders
 from scripts.reset_local_state_after_exchange_reset import (
     check_exchange_clear, get_table_counts, kill_switch_is_active, wipe_tables,
 )
@@ -1452,14 +1453,8 @@ async def get_trade_history(
     plus the headline figures, volume series and per-pair breakdown from
     analytics/trade_history.py. Fill time is the order's updated_at.
     """
-    range_key = range_key.upper()
     now = utcnow()
-    if range_key in _TRADE_HISTORY_RANGES:
-        since = now - _TRADE_HISTORY_RANGES[range_key]
-    elif range_key == "YTD":
-        since = datetime(now.year, 1, 1)
-    else:
-        range_key, since = "ALL", None
+    range_key, since = _history_since(range_key, now)
 
     rows = (await session.execute(text("""
         SELECT o.id, o.symbol, o.side, o.leg, o.client_order_id, o.strategy_id, o.bot_id,
@@ -1500,6 +1495,75 @@ async def get_trade_history(
     for f in fills:
         f["time"] = f["time"].isoformat() + "Z"
     return {"range": range_key, "summary": summary, "fills": fills}
+
+def _history_since(range_key: str, now):
+    """Window start for the history tabs' range picker (24H/7D/30D/YTD/ALL)."""
+    range_key = range_key.upper()
+    if range_key in _TRADE_HISTORY_RANGES:
+        return range_key, now - _TRADE_HISTORY_RANGES[range_key]
+    if range_key == "YTD":
+        return range_key, datetime(now.year, 1, 1)
+    return "ALL", None
+
+@app.get("/api/order-history")
+async def get_order_history(
+    session: AsyncSession = Depends(get_db_session),
+    range_key: str = Query("ALL", alias="range"),
+):
+    """
+    Every finished order (filled, partially filled, cancelled, rejected,
+    expired) completed in the range, with execution quality: slippage
+    against the price the order expected (the signal price for a market
+    order, the trigger for a take-profit / stop) and time from placement to
+    fill. Open orders (NEW / PENDING_NEW) stay on the Orders tab.
+    Completion time is the order's updated_at.
+    """
+    now = utcnow()
+    range_key, since = _history_since(range_key, now)
+    rows = (await session.execute(text("""
+        SELECT id, client_order_id, symbol, side, order_type, status, leg, price, quantity,
+               filled_quantity, avg_fill_price, commission_paid, strategy_id,
+               rejection_reason, review_reason, created_at, updated_at
+        FROM order_executions
+        WHERE CAST(status AS TEXT) IN :statuses AND updated_at IS NOT NULL
+          AND (CAST(:since AS TIMESTAMP) IS NULL OR updated_at >= :since)
+        ORDER BY updated_at DESC
+    """).bindparams(bindparam("statuses", expanding=True)),
+        {"statuses": list(STATUS_GROUPS), "since": since})).mappings().fetchall()
+
+    def _enum(v):
+        return v.value if hasattr(v, "value") else v
+
+    orders = []
+    for r in rows:
+        status, side = _enum(r["status"]), _enum(r["side"])
+        expected = float(r["price"] or 0.0)
+        qty, filled_qty = float(r["quantity"] or 0.0), float(r["filled_quantity"] or 0.0)
+        fill_price = float(r["avg_fill_price"]) if r["avg_fill_price"] else None
+        traded = filled_qty > 0 and fill_price is not None
+        slip = slippage_pct(side, expected, fill_price) if traded else None
+        fill_seconds = (r["updated_at"] - r["created_at"]).total_seconds() if traded and r["created_at"] else None
+        orders.append({
+            "id": r["id"], "client_order_id": r["client_order_id"], "symbol": r["symbol"],
+            "side": side, "type": _enum(r["order_type"]), "status": status, "leg": r["leg"],
+            "strategy": r["strategy_id"],
+            "price": expected or None, "fill_price": fill_price,
+            "quantity": filled_qty if traded else qty,
+            "filled_pct": filled_qty / qty * 100.0 if qty else None,
+            "total": (filled_qty * fill_price) if traded else qty * expected,
+            "fee": float(r["commission_paid"] or 0.0),
+            "slippage_pct": slip,
+            "cost": slip / 100.0 * filled_qty * expected if slip is not None else None,
+            "fill_seconds": fill_seconds,
+            "reason": r["rejection_reason"] or r["review_reason"] or None,
+            "created": r["created_at"], "completed": r["updated_at"],
+        })
+
+    summary = summarize_orders(orders, now)
+    for o in orders:
+        o["created"] = o["created"].isoformat() + "Z" if o["created"] else None
+        o["completed"] = o["completed"].isoformat() + "Z"
+    return {"range": range_key, "summary": summary, "orders": orders}
 
 @app.get("/api/analytics")
 async def get_trade_analytics(

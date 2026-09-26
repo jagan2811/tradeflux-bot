@@ -23,7 +23,7 @@ def pick_bucket(span: timedelta) -> str:
     return "month"
 
 
-def _floor(ts: datetime, bucket: str) -> datetime:
+def floor_bucket(ts: datetime, bucket: str) -> datetime:
     if bucket == "hour":
         return ts.replace(minute=0, second=0, microsecond=0)
     if bucket == "day":
@@ -31,7 +31,7 @@ def _floor(ts: datetime, bucket: str) -> datetime:
     return ts.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
 
-def _next(ts: datetime, bucket: str) -> datetime:
+def next_bucket(ts: datetime, bucket: str) -> datetime:
     if bucket == "hour":
         return ts + timedelta(hours=1)
     if bucket == "day":
@@ -59,13 +59,13 @@ def summarize_fills(fills: Sequence[Dict], now: datetime, top_pairs: int = 6) ->
     if fills:
         first = min(f["time"] for f in fills)
         bucket = pick_bucket(now - first)
-        cursor, end = _floor(first, bucket), _floor(now, bucket)
+        cursor, end = floor_bucket(first, bucket), floor_bucket(now, bucket)
         slots: Dict[datetime, Dict] = {}
         while cursor <= end:
             slots[cursor] = {"time": cursor.isoformat() + "Z", "volume": 0.0, "fills": 0}
-            cursor = _next(cursor, bucket)
+            cursor = next_bucket(cursor, bucket)
         for f in fills:
-            slot = slots.get(_floor(f["time"], bucket))
+            slot = slots.get(floor_bucket(f["time"], bucket))
             if slot is not None:
                 slot["volume"] += f["total"]
                 slot["fills"] += 1
