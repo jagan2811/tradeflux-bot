@@ -138,6 +138,15 @@ class GoalHunterStrategy(BaseStrategy):
             if row:
                 self.config = dict(row)
 
+    async def warm_up(self, candles: List[CandleEvent]) -> None:
+        # Indicators are recomputed from these buffers on every live bar,
+        # so filling them is all a warm-up needs.
+        for candle in candles:
+            if candle.symbol == self.symbol:
+                self._highs.append(candle.high)
+                self._lows.append(candle.low)
+                self._closes.append(candle.close)
+
     async def process_candle(self, candle: CandleEvent) -> List[SignalEvent]:
         if self.is_paused or candle.symbol != self.symbol:
             return []

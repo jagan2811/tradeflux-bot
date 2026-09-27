@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import json
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -19,6 +20,7 @@ from database.connection import AsyncSessionLocal
 
 from market_data.adapters.binance_ws import BinanceWebSocketAdapter
 from market_data.adapters.binance_symbol_validator import symbol_exists_on_binance
+from market_data.adapters.binance_klines import fetch_closed_klines
 from market_data.ingestion.quality_guard import DataQualityGuard
 from market_data.ingestion.aggregator import EventAggregator
 
@@ -84,40 +86,86 @@ STRATEGY_CLASSES = {
 }
 
 
+# Subscribed purely so the dashboard's ticker bar can show real prices for
+# a few coins beyond what the bots trade -- no strategy is registered for
+# them, so FeatureEngine.process_candle's per-strategy symbol match just
+# skips their candles harmlessly.
+WATCHLIST_ONLY_SYMBOLS = ["BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "LINKUSDT"]
+
+# How often the running engine re-reads the `bots` table to pick up bots
+# created, deleted or edited from the dashboard.
+_BOT_ROSTER_POLL_SECONDS = 30
+
+# 1m candles replayed into a newly loaded strategy. Goal Hunter keeps 150
+# bars of history (max lookback 50 x 3); 200 covers every strategy here.
+_WARMUP_CANDLES = 200
+_WARMUP_CONCURRENCY = 5
+
+
+async def fetch_bot_rows() -> list:
+    async with AsyncSessionLocal() as session:
+        return list((await session.execute(
+            text("SELECT id, symbol, strategy_id, strategy_params FROM bots ORDER BY id")
+        )).mappings().fetchall())
+
+
+def bot_signature(row) -> Tuple[str, str, str]:
+    """What a loaded strategy was built from -- a change means rebuild it."""
+    return (row["symbol"], row["strategy_id"], json.dumps(row["strategy_params"] or {}, sort_keys=True, default=str))
+
+
+def plan_roster_changes(loaded: Dict[int, Tuple[str, str, str]], rows: list) -> Tuple[list, List[int]]:
+    """
+    Pure diff between the engine's loaded bots ({bot_id: bot_signature})
+    and the current `bots` rows. Returns (rows_to_load, bot_ids_to_drop);
+    a bot whose symbol, strategy or params changed appears in both, so it
+    is rebuilt fresh rather than mutated in place.
+    """
+    current = {row["id"]: row for row in rows}
+    to_drop = [
+        bot_id for bot_id, sig in loaded.items()
+        if bot_id not in current or bot_signature(current[bot_id]) != sig
+    ]
+    to_load = [
+        row for bot_id, row in current.items()
+        if bot_id not in loaded or bot_id in to_drop
+    ]
+    return to_load, to_drop
+
+
+def build_strategy(row) -> Optional[BaseStrategy]:
+    cls = STRATEGY_CLASSES.get(row["strategy_id"])
+    if cls is None:
+        logger.warning(f"Bot {row['id']} ({row['symbol']}) has unknown strategy_id '{row['strategy_id']}' -- skipped.")
+        return None
+
+    # Filter strategy_params against this class's actual constructor
+    # signature -- defense in depth against a stale/garbage key in the
+    # JSON column (e.g. left over from a strategy_id that was later
+    # changed) raising a TypeError at startup instead of just being
+    # ignored, the same permissive handling api_server.py's Create Bot
+    # endpoint already applies before writing that column.
+    accepted = set(inspect.signature(cls.__init__).parameters)
+    raw_params = row["strategy_params"] or {}
+    params = {k: v for k, v in raw_params.items() if k in accepted}
+    try:
+        strategy = cls(strategy_id=row["strategy_id"], symbol=row["symbol"], bot_id=row["id"], **params)
+    except Exception as e:
+        logger.error(f"Bot {row['id']} ({row['symbol']}) could not be built: {e} -- skipped.")
+        return None
+    strategy.roster_signature = bot_signature(row)
+    return strategy
+
+
 async def load_bots_from_db() -> List[BaseStrategy]:
     """
     Builds the live strategy roster from the `bots` table instead of a
-    hardcoded list, so a bot created or deleted from the dashboard's
-    Create Bot screen changes what this engine runs on its next restart
-    (this engine only reads the bot roster at startup -- see main()
-    below -- a running process keeps whatever it already loaded until
-    restarted).
+    hardcoded list. This is the startup load; after that
+    TradingEngine._poll_bot_roster keeps the running engine in step with
+    bots created, deleted or edited from the dashboard.
     """
-    strategies: List[BaseStrategy] = []
-    async with AsyncSessionLocal() as session:
-        rows = (await session.execute(
-            text("SELECT id, symbol, strategy_id, strategy_params FROM bots ORDER BY id")
-        )).mappings().fetchall()
-
-    for row in rows:
-        cls = STRATEGY_CLASSES.get(row["strategy_id"])
-        if cls is None:
-            logger.warning(f"Bot {row['id']} ({row['symbol']}) has unknown strategy_id '{row['strategy_id']}' -- skipped.")
-            continue
-
-        # Filter strategy_params against this class's actual constructor
-        # signature -- defense in depth against a stale/garbage key in the
-        # JSON column (e.g. left over from a strategy_id that was later
-        # changed) raising a TypeError at startup instead of just being
-        # ignored, the same permissive handling api_server.py's Create Bot
-        # endpoint already applies before writing that column.
-        accepted = set(inspect.signature(cls.__init__).parameters)
-        raw_params = row["strategy_params"] or {}
-        params = {k: v for k, v in raw_params.items() if k in accepted}
-
-        strategies.append(cls(strategy_id=row["strategy_id"], symbol=row["symbol"], bot_id=row["id"], **params))
-
-    return strategies
+    strategies = [build_strategy(row) for row in await fetch_bot_rows()]
+    return [s for s in strategies if s is not None]
 
 
 def _compute_position_mismatches(
@@ -264,8 +312,9 @@ class TradingEngine:
     through OrderManager (execution/oms/order_manager.py), which is the
     only place a fill is allowed to open or close a position.
     """
-    def __init__(self, symbols: List[str], active_strategies: List[BaseStrategy]):
+    def __init__(self, symbols: List[str], active_strategies: List[BaseStrategy], watchlist_only_symbols: Optional[List[str]] = None):
         self.symbols = symbols
+        self._watchlist_only_symbols = list(watchlist_only_symbols or [])
         self.is_running = False
 
         # Shared, updated on every tick, read by OrderManager for
@@ -572,6 +621,101 @@ class TradingEngine:
             except Exception as e:
                 logger.error(f"Bot command poll failed: {e}")
             await asyncio.sleep(10)
+
+    # ------------------------------------------------------------------
+    # BOT ROSTER RELOAD  (bots created / deleted / edited from the dashboard)
+    # ------------------------------------------------------------------
+    async def _poll_bot_roster(self):
+        """
+        Re-reads the `bots` table every _BOT_ROSTER_POLL_SECONDS. Before
+        this, the roster was read only at startup, so recreating bots from
+        the dashboard left the engine evaluating the deleted ones while
+        every new bot showed "Running" and never produced a signal
+        (confirmed live: 100 bots silent for 2h+ after a reset).
+        """
+        while self.is_running:
+            await asyncio.sleep(_BOT_ROSTER_POLL_SECONDS)
+            try:
+                await self._reload_bot_roster()
+            except Exception as e:
+                logger.error(f"Bot roster reload failed: {e}")
+
+    async def _reload_bot_roster(self) -> None:
+        loaded = {s.bot_id: getattr(s, "roster_signature", None) for s in self.active_strategies}
+        to_load, to_drop = plan_roster_changes(loaded, await fetch_bot_rows())
+        if not to_load and not to_drop:
+            return
+
+        added = [s for s in (build_strategy(row) for row in to_load) if s is not None]
+        async with AsyncSessionLocal() as session:
+            statuses = {
+                r[0]: str(r[1]).lower()
+                for r in (await session.execute(text("SELECT bot_id, status FROM bot_status"))).fetchall()
+            }
+        for strategy in added:
+            strategy.position_store = self.position_store
+            if hasattr(strategy, "refresh_config"):
+                try:
+                    await strategy.refresh_config()
+                except Exception as e:
+                    logger.error(f"Config load failed for new bot {strategy.bot_id}: {e}")
+        # A bot with no bot_status row yet is treated as paused until
+        # _poll_bot_commands sees one -- never trade on a missing status.
+        for strategy in added:
+            strategy.is_paused = statuses.get(strategy.bot_id, "paused") in ("paused", "stopped")
+        await self._warm_up(added)
+
+        dropped = set(to_drop)
+        roster = [s for s in self.active_strategies if s.bot_id not in dropped] + added
+        roster.sort(key=lambda s: s.bot_id)
+        # Swap in a new list rather than mutating the old one -- a candle
+        # being evaluated right now keeps iterating the list it started with.
+        self.active_strategies = roster
+        self.feature_engine.strategies = roster
+        self._bot_map = {s.bot_id: s for s in roster}
+        self.symbols = sorted({s.symbol for s in roster}) + [
+            s for s in self._watchlist_only_symbols if s not in {r.symbol for r in roster}
+        ]
+
+        logger.info(
+            f"[ROSTER] Reloaded bots: +{len(added)} / -{len(dropped)} -> "
+            f"{len(roster)} bots on {len({s.symbol for s in roster})} symbols."
+        )
+        await self._sync_ws_subscription()
+
+    async def _warm_up(self, strategies: List[BaseStrategy]) -> None:
+        """
+        Replays recent closed 1m candles from Binance into each strategy
+        (signals discarded) so its indicators are ready now rather than
+        after its full lookback of live candles -- Goal Hunter otherwise
+        sits silent for 51 minutes after every start or bot change.
+        """
+        by_symbol: Dict[str, List[BaseStrategy]] = {}
+        for strategy in strategies:
+            if getattr(strategy, "needs_warmup", True):
+                by_symbol.setdefault(strategy.symbol, []).append(strategy)
+        if not by_symbol:
+            return
+
+        semaphore = asyncio.Semaphore(_WARMUP_CONCURRENCY)
+        warmed = 0
+
+        async def warm(symbol: str, group: List[BaseStrategy]) -> None:
+            nonlocal warmed
+            async with semaphore:
+                candles = await fetch_closed_klines(symbol, "1m", _WARMUP_CANDLES)
+            if not candles:
+                return
+            for strategy in group:
+                try:
+                    await strategy.warm_up(candles)
+                    strategy.last_candle_ts = candles[-1].timestamp
+                    warmed += 1
+                except Exception as e:
+                    logger.error(f"Warm-up failed for bot {strategy.bot_id} ({symbol}): {e}")
+
+        await asyncio.gather(*(warm(sym, grp) for sym, grp in by_symbol.items()))
+        logger.info(f"[WARM-UP] {warmed}/{sum(len(g) for g in by_symbol.values())} strategies warmed from recent 1m candles.")
 
     # ------------------------------------------------------------------
     # MANUAL CLOSE POLLING  (bridges the "Market/Limit Close Position" buttons)
@@ -916,33 +1060,37 @@ class TradingEngine:
         """
         while self.is_running:
             try:
-                async with AsyncSessionLocal() as session:
-                    repo = TradingRepository(session)
-                    custom_symbols = await repo.list_watchlist_symbols()
-
-                desired = {s.upper() for s in self.symbols} | {s.upper() for s in custom_symbols}
-                current = {s.upper() for s in self.ws_adapter.symbols}
-
-                if desired != current:
-                    newly_added = desired - current
-                    validated = set()
-                    for symbol in newly_added:
-                        if await symbol_exists_on_binance(symbol):
-                            validated.add(symbol)
-                        else:
-                            logger.warning(
-                                f"Watchlist symbol {symbol} failed Binance validation — "
-                                f"not adding to the live subscription."
-                            )
-                    # Keep whatever's still desired out of the current set
-                    # (drops anything removed from the DB), plus newly
-                    # validated additions.
-                    final_set = (current & desired) | validated
-                    if final_set != current:
-                        self.ws_adapter.update_symbols(sorted(final_set))
+                await self._sync_ws_subscription()
             except Exception as e:
                 logger.error(f"Custom watchlist poll failed: {e}")
             await asyncio.sleep(30)
+
+    async def _sync_ws_subscription(self) -> None:
+        """Brings the WS subscription in line with bot symbols + dashboard watchlist."""
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            custom_symbols = await repo.list_watchlist_symbols()
+
+        desired = {s.upper() for s in self.symbols} | {s.upper() for s in custom_symbols}
+        current = {s.upper() for s in self.ws_adapter.symbols}
+
+        if desired != current:
+            newly_added = desired - current
+            validated = set()
+            for symbol in newly_added:
+                if await symbol_exists_on_binance(symbol):
+                    validated.add(symbol)
+                else:
+                    logger.warning(
+                        f"Watchlist symbol {symbol} failed Binance validation — "
+                        f"not adding to the live subscription."
+                    )
+            # Keep whatever's still desired out of the current set
+            # (drops anything removed from the DB), plus newly
+            # validated additions.
+            final_set = (current & desired) | validated
+            if final_set != current:
+                self.ws_adapter.update_symbols(sorted(final_set))
 
     # ------------------------------------------------------------------
     # Market data handling
@@ -1061,6 +1209,7 @@ class TradingEngine:
         # ambiguous by a prior crash or broker timeout.
         await self.position_store.load_from_db()
         await self.order_manager.resolve_stale_orders()
+        await self._warm_up(self.active_strategies)
 
         asyncio.create_task(heartbeat_loop("trading_engine", self._singleton_instance_id, lambda: self.is_running))
         asyncio.create_task(self._poll_position_reconciliation())
@@ -1072,6 +1221,7 @@ class TradingEngine:
         asyncio.create_task(self._poll_min_signal_confidence())  # ← bridges the Risk tab's confidence slider
         asyncio.create_task(self._poll_risk_limits())         # ← bridges the Risk tab's position/margin controls
         asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
+        asyncio.create_task(self._poll_bot_roster())         # ← picks up bots created/deleted/edited in the dashboard
         asyncio.create_task(self._poll_manual_close_requests())  # ← bridges the "Market Close Position" button
         asyncio.create_task(self._poll_take_profit_update_requests())  # ← bridges the "Edit Take Profit" action
         asyncio.create_task(self._poll_stop_loss_update_requests())  # ← bridges the "Edit Stop Loss" action
@@ -1153,20 +1303,19 @@ class TradingEngine:
 async def main():
     enable_dashboard_notifications()
 
-    # What the active strategies trade -- built from the `bots` table
-    # (see load_bots_from_db() above) instead of a hardcoded list, so a
-    # bot created/deleted from the dashboard's Create Bot screen changes
-    # what this engine runs on its next restart. watchlist_only_symbols
-    # are subscribed purely so the dashboard's ticker bar can show real
-    # prices for a few coins beyond what the bots trade -- no strategy is
-    # registered for them, so FeatureEngine.process_candle's per-strategy
-    # symbol match just skips their candles harmlessly.
+    # What the active strategies trade -- built from the `bots` table (see
+    # load_bots_from_db() above); _poll_bot_roster keeps it current after
+    # startup.
     active_strategies = await load_bots_from_db()
     trading_symbols = sorted({s.symbol for s in active_strategies})
     logger.info(f"Loaded {len(active_strategies)} bots from the database, trading {len(trading_symbols)} distinct symbols.")
 
-    watchlist_only_symbols = ["BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "LINKUSDT"]
-    engine = TradingEngine(symbols=trading_symbols + watchlist_only_symbols, active_strategies=active_strategies)
+    watchlist_only = [s for s in WATCHLIST_ONLY_SYMBOLS if s not in trading_symbols]
+    engine = TradingEngine(
+        symbols=trading_symbols + watchlist_only,
+        active_strategies=active_strategies,
+        watchlist_only_symbols=WATCHLIST_ONLY_SYMBOLS,
+    )
     try:
         await engine.start()
     except asyncio.CancelledError:

@@ -16,6 +16,10 @@ class FeatureEngine:
         signals = []
         for strategy in self.strategies:
             if strategy.symbol == candle.symbol:
+                last_ts = getattr(strategy, "last_candle_ts", None)
+                if last_ts is not None and candle.timestamp <= last_ts:
+                    continue  # already seen (warm-up replay or a WS resend)
+                strategy.last_candle_ts = candle.timestamp
                 try:
                     returned = await strategy.process_candle(candle)
                     if returned:

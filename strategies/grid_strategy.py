@@ -45,6 +45,10 @@ class GridStrategy(BaseStrategy):
         ledger, same as every other strategy).
     """
 
+    # No indicator history to warm, and replaying old candles would set
+    # _last_entry_cell from signals that were never traded.
+    needs_warmup = False
+
     def __init__(self, strategy_id: str, symbol: str, bot_id: int = 0):
         super().__init__(strategy_id, symbol, bot_id)
         self.config = {

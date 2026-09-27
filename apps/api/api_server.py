@@ -2539,10 +2539,9 @@ async def restart_all_processes(
     """
     Kills and relaunches all 3 backend processes (trading_engine,
     monitor_loop, api_server) -- the click-button replacement for
-    manually stopping and restarting all 3 in separate terminals, which
-    is otherwise the only way a bot created/started after the engine's
-    last boot ever gets loaded (trading_engine only reads the `bots`
-    table at startup — see load_bots_from_db's docstring).
+    manually stopping and restarting all 3 in separate terminals. (New,
+    deleted or edited bots no longer need this -- trading_engine reloads
+    the `bots` table every 30 s, see TradingEngine._poll_bot_roster.)
 
     Each relaunch is delegated to scripts/restart_helper.py, spawned
     detached so it outlives this request (and, for api_server, outlives
