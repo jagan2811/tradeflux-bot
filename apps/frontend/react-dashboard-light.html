@@ -992,7 +992,9 @@
         // no live contract); the rest follow in market-cap order, using the
         // USDC pair where one exists (lower taker fee) and USDT otherwise.
         // Because many large-cap coins have no futures contract, the list
-        // reaches down to about #176 by market cap.
+        // reaches down to about #197 by market cap. Every symbol allows at
+        // least 20x leverage (Binance caps some listings at 5x, where a 20x
+        // bot's orders are rejected), so coins below that are left out.
         const _TOP_100_SYMBOLS = [
             "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDC", "LINKUSDC", "ADAUSDC", "LTCUSDC", "XRPUSDC",
             "XLMUSDT", "BCHUSDC", "TRXUSDT", "DOGEUSDC", "ZECUSDC", "HYPEUSDT", "XMRUSDT",
@@ -1002,14 +1004,16 @@
             "ATOMUSDT", "ALGOUSDT", "JUPUSDT", "DASHUSDT", "RENDERUSDT", "CAKEUSDT", "FILUSDC",
             "VETUSDT", "INJUSDT", "APTUSDT", "CRVUSDC", "STXUSDT", "PYTHUSDT", "FETUSDT",
             // 51-100
-            "CCUSDT", "MUSDT", "WLFIUSDC", "VVVUSDT", "JSTUSDT", "AEROUSDT", "AKEUSDT",
-            "STABLEUSDT", "ETHFIUSDC", "PENGUUSDC", "TRUMPUSDC", "ZROUSDT", "VIRTUALUSDT",
-            "XPLUSDT", "SEIUSDT", "TIAUSDC", "PENDLEUSDT", "BSVUSDT", "NIGHTUSDT", "SPXUSDT",
-            "LDOUSDT", "GRASSUSDT", "KITEUSDT", "UBUSDT", "XTZUSDT", "OPUSDT", "SUNUSDT",
-            "1000BONKUSDC", "JTOUSDT", "ARUSDT", "MONUSDT", "1000LUNCUSDT", "GRTUSDT", "STRKUSDT",
+            "MUSDT", "WLFIUSDC", "VVVUSDT", "JSTUSDT", "AEROUSDT", "AKEUSDT",
+            "ETHFIUSDC", "PENGUUSDC", "TRUMPUSDC", "ZROUSDT", "VIRTUALUSDT",
+            "SEIUSDT", "TIAUSDC", "PENDLEUSDT", "BSVUSDT", "NIGHTUSDT", "SPXUSDT",
+            "LDOUSDT", "GRASSUSDT", "UBUSDT", "XTZUSDT", "OPUSDT", "SUNUSDT",
+            "1000BONKUSDC", "JTOUSDT", "ARUSDT", "1000LUNCUSDT", "GRTUSDT", "STRKUSDT",
             "ENSUSDT", "CFXUSDT", "USELESSUSDT", "1000FLOKIUSDT", "BRUSDT", "KMNOUSDT", "SYRUPUSDT",
             "RUNEUSDT", "EIGENUSDT", "TWTUSDT", "WIFUSDC", "COMPUSDT", "IOTAUSDT", "JASMYUSDT",
             "THETAUSDT", "AIUSDT",
+            // Replacements for coins capped below 20x leverage (CC, STABLE, XPL, KITE, MON)
+            "KAIAUSDT", "AKTUSDT", "AXSUSDT", "FARTCOINUSDT", "QUSDT",
         ];
         const _TOP_100_SYMBOL_OPTIONS = _TOP_100_SYMBOLS.map(s => ({ value: s, label: s }));
 
