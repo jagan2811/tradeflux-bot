@@ -2472,7 +2472,7 @@ async def list_anomalies(session: AsyncSession = Depends(get_db_session), status
 async def list_anomaly_scans(session: AsyncSession = Depends(get_db_session), limit: int = 25):
     rows = (await session.execute(text(
         "SELECT * FROM anomaly_scans ORDER BY started_at DESC LIMIT :limit"
-    ), {"limit": min(max(limit, 1), 200)})).mappings().fetchall()
+    ), {"limit": min(max(limit, 1), anomaly_scanner.KEEP_SCANS)})).mappings().fetchall()
     return [_scan_row(r) for r in rows]
 
 

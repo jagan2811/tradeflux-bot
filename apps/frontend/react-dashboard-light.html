@@ -4993,6 +4993,36 @@
             return sorted.flatMap((p, i) => (i && p - sorted[i - 1] > 1 ? ['…', p] : [p]));
         };
 
+        // Footer for a client-side paginated table: "Showing a–b of n", a
+        // rows-per-page picker and page buttons.
+        const TablePagination = ({ page, pageSize, total, noun, onPage, onPageSize, sizes = [10, 25, 50, 100] }) => {
+            const totalPages = Math.max(1, Math.ceil(total / pageSize));
+            const navBtn = 'w-8 h-8 rounded-lg border border-slate-200 dark:border-zinc-700 flex items-center justify-center text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed';
+            return (
+                <div className="pt-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
+                        <span>Showing <span className="font-bold text-slate-900 dark:text-white number">{total ? `${(page - 1) * pageSize + 1}–${Math.min(page * pageSize, total)}` : 0}</span> of <span className="font-bold text-slate-900 dark:text-white number">{total.toLocaleString()}</span> {noun}</span>
+                        <ThemedSelect value={String(pageSize)} onChange={(v) => onPageSize(Number(v))} className="text-xs px-2 py-1"
+                            options={sizes.map(n => ({ value: String(n), label: `${n} / page` }))} />
+                    </div>
+                    {totalPages > 1 && (
+                        <div className="flex items-center gap-1.5">
+                            <button type="button" onClick={() => onPage(Math.max(1, page - 1))} disabled={page === 1} aria-label="Previous page" className={navBtn}>
+                                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M15 19l-7-7 7-7"/></svg>
+                            </button>
+                            {pageWindow(page, totalPages).map((p, i) => p === '…'
+                                ? <span key={`gap-${i}`} className="px-1 text-xs text-slate-400">…</span>
+                                : <button key={p} type="button" onClick={() => onPage(p)} aria-current={p === page ? 'page' : undefined}
+                                    className={`min-w-[2rem] h-8 px-2 rounded-lg text-xs font-bold number transition-colors ${p === page ? 'bg-indigo-600 text-white' : 'border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800'}`}>{p}</button>)}
+                            <button type="button" onClick={() => onPage(Math.min(totalPages, page + 1))} disabled={page === totalPages} aria-label="Next page" className={navBtn}>
+                                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M9 5l7 7-7 7"/></svg>
+                            </button>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
         const TabTradeHistory = ({ onNavigate = () => {} }) => {
             const { ComposedChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } = window.Recharts;
             const [range, setRange] = useState('ALL');
@@ -5827,7 +5857,7 @@
                 try {
                     const [a, s] = await Promise.all([
                         fetch(`http://localhost:8000/api/anomalies?status=${view}`),
-                        fetch('http://localhost:8000/api/anomalies/scans?limit=20'),
+                        fetch('http://localhost:8000/api/anomalies/scans?limit=500'),
                     ]);
                     if (a.ok) setAnomalies(await a.json());
                     if (s.ok) setScans(await s.json());
@@ -5923,6 +5953,11 @@
                 resolved: { get: x => x.resolved },
                 result:   { get: x => x.status, type: 'text' },
             });
+            const [scanPage, setScanPage] = useState(1);
+            const [scanPageSize, setScanPageSize] = useState(10);
+            const scanPages = Math.max(1, Math.ceil(scans.length / scanPageSize));
+            const scanCurrent = Math.min(scanPage, scanPages);
+            const scanRows = scanSort.sorted.slice((scanCurrent - 1) * scanPageSize, scanCurrent * scanPageSize);
             const sevCounts = ['critical', 'warning', 'info'].reduce((acc, s) => ({ ...acc, [s]: anomalies.filter(a => a.severity === s && (category === 'all' || a.category === category)).length }), {});
             const catCounts = status ? status.by_category : {};
             const catMax = Math.max(1, ...Object.values(catCounts));
@@ -6106,7 +6141,7 @@
                         <DashCard className="xl:col-span-2 flex flex-col">
                             <AnalyticsPanelHeader
                                 icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/>}
-                                title="Scan history" subtitle="Most recent scans, scheduled and manual" />
+                                title="Scan history" subtitle="Scheduled and manual scans, newest first (last 500 kept)" />
                             <div className="overflow-x-auto no-scrollbar -mx-1">
                                 <table className="w-full min-w-[620px] text-sm">
                                     <thead>
@@ -6123,7 +6158,7 @@
                                     </thead>
                                     <tbody>
                                         {scans.length === 0 && <tr><td colSpan={8} className="py-8 text-center text-slate-500 dark:text-zinc-500">No scans yet.</td></tr>}
-                                        {scanSort.sorted.map(s => (
+                                        {scanRows.map(s => (
                                             <tr key={s.id} className="border-b border-slate-100 dark:border-zinc-800/60">
                                                 <td className="py-2 px-1 whitespace-nowrap text-slate-700 dark:text-zinc-300" title={new Date(s.started_at).toLocaleString()}>{fmtTimeAgo(s.started_at)}</td>
                                                 <td className="py-2 px-1 text-slate-600 dark:text-zinc-400 capitalize">{s.trigger}</td>
@@ -6150,6 +6185,10 @@
                                     </tbody>
                                 </table>
                             </div>
+                            {scans.length > 0 && (
+                                <TablePagination page={scanCurrent} pageSize={scanPageSize} total={scans.length} noun="scans"
+                                    onPage={setScanPage} onPageSize={(n) => { setScanPageSize(n); setScanPage(1); }} />
+                            )}
                         </DashCard>
                     </div>
                 </div>
