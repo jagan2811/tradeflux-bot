@@ -366,6 +366,25 @@ class TradingRepository:
         result = await self.session.execute(text("SELECT MAX(income_time) FROM funding_fee_events"))
         return result.scalar()
 
+    LEDGER_RESET_KEY = "ledger_reset_at"  # system_settings: epoch seconds of the last Reset Account wipe
+
+    async def get_funding_poll_start(self):
+        """
+        Where _poll_funding_fees should resume from: the newest recorded
+        funding event, but never earlier than the last Reset Account wipe.
+        Without that floor, the poll right after a wipe (empty table, no
+        watermark) re-imported the whole funding history -- confirmed live:
+        365 charges back to Sep 20 from before the reset, -$4.39, landed in
+        the fresh account's ledger.
+        """
+        latest = await self.get_latest_funding_event_time()
+        reset_epoch = (await self.session.execute(
+            text("SELECT value FROM system_settings WHERE key = :k"), {"k": self.LEDGER_RESET_KEY}
+        )).scalar()
+        reset_at = utcfromtimestamp(float(reset_epoch)) if reset_epoch else None
+        candidates = [t for t in (latest, reset_at) if t is not None]
+        return max(candidates) if candidates else None
+
     async def record_funding_fee_events(self, events: list) -> int:
         """
         Idempotently persists funding-fee events from Binance's income

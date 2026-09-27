@@ -822,7 +822,7 @@ class TradingEngine:
             try:
                 async with AsyncSessionLocal() as session:
                     repo = TradingRepository(session)
-                    since = await repo.get_latest_funding_event_time()
+                    since = await repo.get_funding_poll_start()
                     start_time_ms = to_epoch_ms(since) if since else None
                     events = await self.broker.get_funding_fee_history(start_time_ms=start_time_ms)
                     inserted = await repo.record_funding_fee_events(events)

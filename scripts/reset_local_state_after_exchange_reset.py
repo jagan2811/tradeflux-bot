@@ -37,6 +37,7 @@ etc. aren't importable, since only scripts/ itself lands on sys.path):
 """
 import asyncio
 import sys
+import time
 from typing import Dict, Optional, Tuple
 
 from sqlalchemy import text
@@ -143,6 +144,13 @@ async def wipe_tables() -> None:
     async with AsyncSessionLocal() as session:
         for table in TABLES_TO_CLEAR:
             await session.execute(text(f"DELETE FROM {table}"))
+        # Marks where the fresh ledger starts, so the funding poller doesn't
+        # re-import the old account's funding history into the emptied table
+        # (see TradingRepository.get_funding_poll_start).
+        await session.execute(text("""
+            INSERT INTO system_settings (key, value) VALUES ('ledger_reset_at', :now)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+        """), {"now": time.time()})
         await session.commit()
     logger.critical(
         "Local position/order/equity-snapshot state cleared to match an exchange reset. "

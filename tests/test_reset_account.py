@@ -73,3 +73,40 @@ async def test_paper_mode_reports_nothing(monkeypatch):
     monkeypatch.setattr(reset.settings, "TRADING_MODE", "paper")
     state = await reset.exchange_balance_state(LAST_TRADE)
     assert state == {"balances": {}, "equity_usd": None, "reset_detected": None, "last_transfer_at": None}
+
+
+async def test_funding_poll_never_resumes_before_the_last_reset(db_session):
+    """After a wipe the funding table is empty; the poll must start at the
+    reset, not re-import the old account's whole funding history."""
+    from datetime import timedelta
+    from sqlalchemy import text
+    from core.time_utils import utcnow
+    from database.repository import TradingRepository
+
+    repo = TradingRepository(db_session)
+    key = TradingRepository.LEDGER_RESET_KEY
+    original = (await db_session.execute(text("SELECT value FROM system_settings WHERE key = :k"), {"k": key})).scalar()
+    latest = await repo.get_latest_funding_event_time()
+
+    async def set_reset(dt):
+        await db_session.execute(text("""
+            INSERT INTO system_settings (key, value) VALUES (:k, :v)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+        """), {"k": key, "v": dt.timestamp() if dt.tzinfo else (dt - datetime(1970, 1, 1)).total_seconds()})
+        await db_session.commit()
+
+    try:
+        future = utcnow() + timedelta(days=1)
+        await set_reset(future)
+        start = await repo.get_funding_poll_start()
+        assert abs((start - future).total_seconds()) < 1        # reset later than any event wins
+
+        if latest is not None:
+            await set_reset(latest - timedelta(days=30))
+            assert await repo.get_funding_poll_start() == latest   # newer recorded events win
+    finally:
+        if original is None:
+            await db_session.execute(text("DELETE FROM system_settings WHERE key = :k"), {"k": key})
+        else:
+            await db_session.execute(text("UPDATE system_settings SET value = :v WHERE key = :k"), {"k": key, "v": original})
+        await db_session.commit()
