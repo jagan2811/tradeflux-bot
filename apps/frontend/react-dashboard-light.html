@@ -2233,6 +2233,14 @@
             </div>
         );
 
+        // Font size for a value centred in a donut hole (~136px across at
+        // the Dashboard's 200px donuts): steps down as the text gets longer
+        // so e.g. "-$1,100.33" or "+$99,999.99" never spills onto the ring.
+        const donutValueSize = (text) => {
+            const len = (text || '').length;
+            return len <= 8 ? 'text-xl' : len <= 10 ? 'text-lg' : len <= 11 ? 'text-base' : 'text-sm';
+        };
+
         const DashCard = ({ children, className = '' }) => (
             <div className={`panel rounded-2xl p-5 ${className}`}>{children}</div>
         );
@@ -2647,17 +2655,17 @@
                             {!composition || compositionSlices.length === 0
                                 ? <div className="flex-1 flex items-center justify-center text-sm text-slate-500 dark:text-zinc-500 py-10">{composition ? 'No P&L yet.' : 'Loading...'}</div>
                                 : (
-                                    <div className="relative h-[180px]">
+                                    <div className="relative h-[200px] w-[200px] max-w-full mx-auto">
                                         <ResponsiveContainer width="100%" height="100%">
                                             <PieChart>
-                                                <Pie data={compositionSlices} dataKey="abs" nameKey="label" innerRadius="62%" outerRadius="90%" startAngle={90} endAngle={-270} paddingAngle={2} stroke="none" isAnimationActive={false}>
+                                                <Pie data={compositionSlices} dataKey="abs" nameKey="label" innerRadius="68%" outerRadius="92%" startAngle={90} endAngle={-270} paddingAngle={2} stroke="none" isAnimationActive={false}>
                                                     {compositionSlices.map(c => <Cell key={c.key} fill={c.color} />)}
                                                 </Pie>
                                                 <Tooltip content={<AnalyticsChartTooltip render={(c) => `${c.label}: ${fmtSignedUsd(c.value)}`} />} />
                                             </PieChart>
                                         </ResponsiveContainer>
                                         <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-                                            <div className={`text-xl font-black number ${pnlTone(composition.total)}`}>{fmtSignedUsd(composition.total)}</div>
+                                            <div className={`${donutValueSize(fmtSignedUsd(composition.total))} font-black number whitespace-nowrap max-w-[132px] ${pnlTone(composition.total)}`} title={fmtSignedUsd(composition.total)}>{fmtSignedUsd(composition.total)}</div>
                                             <div className="text-[11px] text-slate-500 dark:text-zinc-500">Total P&L</div>
                                         </div>
                                     </div>
