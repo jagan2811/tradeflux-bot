@@ -2475,7 +2475,9 @@
                     : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
             };
 
-            const statCard = (label, value, sub, subTone, iconPath, iconClass, filter = null) => (
+            // unit: small word after the value ("closed"); aside: right end of
+            // the value row; detail: replaces the sub line with custom content.
+            const statCard = (label, value, sub, subTone, iconPath, iconClass, filter = null, { unit = null, aside = null, detail = null } = {}) => (
                 <DashCard className="flex items-center gap-3 px-4">
                     <div className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${iconClass}`}>
                         <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">{iconPath}</svg>
@@ -2485,11 +2487,32 @@
                             <div className="text-[10px] font-bold tracking-wider uppercase text-slate-500 dark:text-zinc-500">{label}</div>
                             {filter}
                         </div>
-                        <div className="text-xl font-black text-slate-900 dark:text-white number truncate">{value}</div>
-                        <div className={`text-[11px] font-bold mt-0.5 truncate ${subTone}`}>{sub}</div>
+                        <div className="flex items-baseline gap-2 min-w-0">
+                            <div className="text-xl font-black text-slate-900 dark:text-white number truncate">{value}</div>
+                            {unit && <span className="text-xs font-bold text-slate-500 dark:text-zinc-400 shrink-0">{unit}</span>}
+                            {aside && <div className="ml-auto self-center shrink-0">{aside}</div>}
+                        </div>
+                        {detail || <div className={`text-[11px] font-bold mt-0.5 truncate ${subTone}`}>{sub}</div>}
                     </div>
                 </DashCard>
             );
+            const feeSplit = (s) => {
+                const total = s.entry_fees + s.exit_fees;
+                const entryPct = total > 0 ? (s.entry_fees / total) * 100 : 0;
+                return (
+                    <div className="mt-1">
+                        <div className="flex h-1 rounded-full overflow-hidden bg-slate-100 dark:bg-zinc-800" role="img"
+                            aria-label={`Opening fees ${fmtUsd2(s.entry_fees)}, closing fees ${fmtUsd2(s.exit_fees)}`}>
+                            <div className="bg-cyan-500 dark:bg-cyan-400" style={{ width: `${entryPct}%` }} />
+                            <div className="bg-violet-500 dark:bg-violet-400" style={{ width: `${total > 0 ? 100 - entryPct : 0}%` }} />
+                        </div>
+                        <div className="flex flex-wrap justify-between gap-x-3 mt-1 text-[11px] font-bold text-slate-500 dark:text-zinc-400">
+                            <span className="truncate" title="Paid when an entry order fills"><span className="inline-block w-1.5 h-1.5 rounded-full bg-cyan-500 dark:bg-cyan-400 mr-1 align-middle" />Opening <span className="number text-slate-700 dark:text-zinc-200">{fmtUsd2(s.entry_fees)}</span> · {s.entry_fills} fill{s.entry_fills === 1 ? '' : 's'}</span>
+                            <span className="truncate" title="Paid when a take-profit, stop-loss or manual close fills"><span className="inline-block w-1.5 h-1.5 rounded-full bg-violet-500 dark:bg-violet-400 mr-1 align-middle" />Closing <span className="number text-slate-700 dark:text-zinc-200">{fmtUsd2(s.exit_fees)}</span> · {s.exit_fills} fill{s.exit_fills === 1 ? '' : 's'}</span>
+                        </div>
+                    </div>
+                );
+            };
             const periodPicker = (value, onChange) => (
                 <SegmentedControl options={_DASHBOARD_PERIODS} value={value} onChange={onChange} size="xs" className="shrink-0" />
             );
@@ -2551,12 +2574,22 @@
                                 tradeStats ? `${tradeStats.wins} win${tradeStats.wins === 1 ? '' : 's'} · ${tradeStats.losses} loss${tradeStats.losses === 1 ? '' : 'es'}` : '—', 'text-slate-500 dark:text-zinc-400',
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"/>,
                                 'bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400',
-                                periodPicker(tradesPeriod, setTradesPeriod))}
+                                periodPicker(tradesPeriod, setTradesPeriod),
+                                {
+                                    unit: tradeStats ? 'closed' : null,
+                                    aside: tradeStats && tradeStats.open_positions > 0 && (
+                                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 whitespace-nowrap"
+                                            title="Positions open right now (not affected by the period filter)">
+                                            {tradeStats.open_positions} open now
+                                        </span>
+                                    ),
+                                })}
                             {statCard('Fees', feeStats ? fmtUsd2(feeStats.fees) : '—',
                                 'commission paid', 'text-slate-500 dark:text-zinc-400',
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z"/>,
                                 'bg-cyan-50 dark:bg-cyan-500/10 text-cyan-600 dark:text-cyan-400',
-                                periodPicker(feesPeriod, setFeesPeriod))}
+                                periodPicker(feesPeriod, setFeesPeriod),
+                                { detail: feeStats && feeStats.entry_fees != null ? feeSplit(feeStats) : null })}
                         </div>
                     </div>
 

@@ -1888,11 +1888,30 @@ async def get_dashboard_period_stats(
         SELECT COUNT(*) AS n, COUNT(*) FILTER (WHERE realized_pnl - commission_paid > 0) AS wins
         FROM positions WHERE status = 'CLOSED' AND closed_at >= :since
     """), {"since": since})).mappings().fetchone()
-    fees = float((await session.execute(text("""
-        SELECT COALESCE(SUM(commission_paid), 0) FROM order_executions WHERE updated_at >= :since
-    """), {"since": since})).scalar() or 0.0)
+    # Split by leg: an entry pays its fee the moment it fills, so a window
+    # with open positions but no closes shows fees and zero trades.
+    fee_rows = (await session.execute(text("""
+        SELECT client_order_id LIKE :exit_like AS is_exit,
+               COALESCE(SUM(commission_paid), 0) AS fees,
+               COUNT(*) FILTER (WHERE filled_quantity > 0) AS fills
+        FROM order_executions WHERE updated_at >= :since
+        GROUP BY 1
+    """), {"since": since, "exit_like": TradingRepository.EXIT_ORDER_ID_LIKE})).mappings().fetchall()
+    by_leg = {bool(r["is_exit"]): r for r in fee_rows}
+    entry, exit_ = by_leg.get(False), by_leg.get(True)
+    entry_fees = float(entry["fees"]) if entry else 0.0
+    exit_fees = float(exit_["fees"]) if exit_ else 0.0
+    open_positions = (await session.execute(text(
+        "SELECT COUNT(*) FROM positions WHERE status = 'OPEN'"
+    ))).scalar() or 0
     n, wins = int(trades["n"] or 0), int(trades["wins"] or 0)
-    return {"period": period, "since": since.isoformat() + "Z", "trades": n, "wins": wins, "losses": n - wins, "fees": fees}
+    return {
+        "period": period, "since": since.isoformat() + "Z", "trades": n, "wins": wins, "losses": n - wins,
+        "open_positions": int(open_positions),
+        "fees": entry_fees + exit_fees,
+        "entry_fees": entry_fees, "entry_fills": int(entry["fills"]) if entry else 0,
+        "exit_fees": exit_fees, "exit_fills": int(exit_["fills"]) if exit_ else 0,
+    }
 
 @app.get("/api/portfolio/analytics")
 async def get_portfolio_analytics(
