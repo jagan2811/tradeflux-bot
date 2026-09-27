@@ -222,7 +222,7 @@ class BinanceRestClient:
 
         url = f"{self.base_url}{endpoint}"
         headers = {"X-MBX-APIKEY": self.api_key} if self.api_key else {}
-        request_params = self._build_signed_params(params or {}) if signed else (params or {})
+        base_params = {k: v for k, v in (params or {}).items() if k not in ("timestamp", "recvWindow", "signature")}
 
         client = self._client_or_raise()
         attempts = _READ_RETRY_ATTEMPTS if retryable else 1
@@ -231,6 +231,14 @@ class BinanceRestClient:
         rate_limit_attempt = 0
         attempt = 1
         while attempt <= attempts:
+            # Signed fresh on EVERY attempt (from a clean copy -- the signer
+            # mutates its input): a retry after a 429 backoff or a network
+            # error can be 10s+ after the first try, and resending the
+            # original timestamp fails with -1021 "outside of the
+            # recvWindow". Confirmed live: the drawdown check's balance read
+            # hit a 429, waited 9s, then failed -1021 and fell back to the
+            # local ledger.
+            request_params = self._build_signed_params(dict(base_params)) if signed else dict(base_params)
             try:
                 response = await client.request(method, url, params=request_params, headers=headers)
 

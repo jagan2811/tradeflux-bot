@@ -301,3 +301,39 @@ async def test_total_margin_balance_usd_refetches_after_ttl_expires(monkeypatch)
 
     assert first == pytest.approx(100.0)
     assert second == pytest.approx(150.0), "a stale cache entry must not be served past its TTL"
+
+
+async def test_retry_after_429_is_signed_with_a_fresh_timestamp(monkeypatch):
+    """A retry after a rate-limit backoff must carry a new timestamp and
+    signature -- resending the original one fails with -1021 once the
+    backoff outlasts Binance's recvWindow (confirmed live after a 9s wait)."""
+    clock = {"ms": 1_790_000_000_000}
+    seen = []
+
+    async def slow_sleep(seconds):
+        clock["ms"] += int(seconds * 1000)
+    monkeypatch.setattr("execution.brokers.binance_rest.asyncio.sleep", slow_sleep)
+    monkeypatch.setattr("execution.brokers.binance_rest.time.time", lambda: clock["ms"] / 1000)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        q = dict(request.url.params)
+        seen.append(q)
+        if len(seen) == 1:
+            return httpx.Response(429, headers={"Retry-After": "9"}, json={"code": -1003})
+        return httpx.Response(200, json=[{"asset": "USDT", "balance": "5000"}])
+
+    client = _client_with_transport(handler)
+    result = await client._request("GET", "/fapi/v2/balance", {}, retryable=True)
+
+    assert result == [{"asset": "USDT", "balance": "5000"}]
+    first, second = seen
+    assert int(second["timestamp"]) - int(first["timestamp"]) >= 9000
+    assert second["signature"] != first["signature"]
+    assert list(second).count("signature") == 1 and "signature" not in second["signature"]
+
+
+async def test_callers_params_are_not_mutated_by_signing(monkeypatch):
+    params = {"symbol": "BTCUSDT"}
+    client = _client_with_transport(lambda request: httpx.Response(200, json={}))
+    await client._request("GET", "/fapi/v1/order", params, retryable=True)
+    assert params == {"symbol": "BTCUSDT"}
