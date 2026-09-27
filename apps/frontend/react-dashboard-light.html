@@ -83,7 +83,7 @@
     <div id="root"></div>
 
     <script type="text/babel">
-        const { useState, useEffect, useRef } = React;
+        const { useState, useEffect, useRef, useMemo } = React;
 
         // --- API KEY (required by the backend on every mutating endpoint:
         // bot start/pause/stop, settings save, emergency stop/reset — see
@@ -143,6 +143,57 @@
             'Goal Board': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 11l3 3L22 4M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11"/>,
             'Trading Analytics': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 3v18h18M7 15l4-4 3 3 5-6"/>,
             'Portfolio Analytics': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 3.055A9.001 9.001 0 1020.945 13H11V3.055zM20.488 9H15V3.512A9.025 9.025 0 0120.488 9z"/>
+        };
+
+        // --- SORTABLE TABLES ---
+        // Shared click-to-sort for every table. `columns` maps a sort key to
+        // { get: row => value, type: 'number' | 'text' }. Clicking a header
+        // cycles: first click (numbers largest-first, text A-Z) -> reversed ->
+        // back to the table's own default order. Missing values (null,
+        // undefined, NaN, '') always sort last, in either direction.
+        const useTableSort = (rows, columns) => {
+            const [sort, setSort] = useState(null); // { key, dir: 'asc' | 'desc' }
+            const sorted = useMemo(() => {
+                if (!sort || !columns[sort.key]) return rows;
+                const { get, type = 'number' } = columns[sort.key];
+                const sign = sort.dir === 'asc' ? 1 : -1;
+                const missing = (v) => v === null || v === undefined || v === '' || (typeof v === 'number' && isNaN(v));
+                return [...rows].sort((a, b) => {
+                    const va = get(a), vb = get(b);
+                    if (missing(va) || missing(vb)) return missing(va) === missing(vb) ? 0 : missing(va) ? 1 : -1;
+                    if (type === 'text') return sign * String(va).localeCompare(String(vb), undefined, { numeric: true, sensitivity: 'base' });
+                    return sign * (Number(va) - Number(vb));
+                });
+                // eslint-disable-next-line react-hooks/exhaustive-deps
+            }, [rows, sort]);
+            const onSort = (key) => setSort(current => {
+                const firstDir = (columns[key] && columns[key].type === 'text') ? 'asc' : 'desc';
+                if (!current || current.key !== key) return { key, dir: firstDir };
+                if (current.dir === firstDir) return { key, dir: firstDir === 'asc' ? 'desc' : 'asc' };
+                return null;
+            });
+            return { sorted, sort, onSort };
+        };
+
+        const _NO_ROWS = [];
+
+        // A header cell that sorts its column on click. Works both as a grid
+        // cell (default) and inside a <th> (pass as="th").
+        const SortHeader = ({ label, sortKey, sort, onSort, align = 'left', className = '', as = 'div' }) => {
+            const active = sort && sort.key === sortKey;
+            const Tag = as;
+            return (
+                <Tag className={`${align === 'right' ? 'text-right' : align === 'center' ? 'text-center' : 'text-left'} ${className}`}
+                    aria-sort={active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                    <button type="button" onClick={() => onSort(sortKey)} title={`Sort by ${label}`}
+                        className={`group inline-flex items-center gap-1 uppercase tracking-wider font-bold hover:text-slate-700 dark:hover:text-zinc-200 transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-indigo-500 rounded ${align === 'right' ? 'flex-row-reverse' : ''} ${active ? 'text-slate-700 dark:text-zinc-200' : ''}`}>
+                        <span>{label}</span>
+                        <span className={`text-[9px] leading-none ${active ? 'opacity-100' : 'opacity-0 group-hover:opacity-50'}`} aria-hidden="true">
+                            {active && sort.dir === 'asc' ? '▲' : '▼'}
+                        </span>
+                    </button>
+                </Tag>
+            );
         };
 
         // --- THEMED SELECT ---
@@ -1739,6 +1790,22 @@
                 return () => { cancelled = true; };
             }, [bot?.id]);
 
+            const filtered = trades.filter(t => {
+                const matchStatus = statusFilter === 'All' || t.status === statusFilter;
+                const matchSearch = t.side.toLowerCase().includes(searchQuery.toLowerCase())
+                    || t.status.toLowerCase().includes(searchQuery.toLowerCase());
+                return matchStatus && matchSearch;
+            });
+            // Before the early return below: hooks must run on every render.
+            const tradeSort = useTableSort(filtered, {
+                date:   { get: t => t.timestamp ? new Date(t.timestamp).getTime() : null },
+                side:   { get: t => t.side, type: 'text' },
+                entry:  { get: t => t.entry },
+                exit:   { get: t => t.exit },
+                pnl:    { get: t => t.pnl },
+                status: { get: t => t.status, type: 'text' },
+            });
+
             if (!bot) return null;
 
             const statusStyle = (s) => {
@@ -1748,13 +1815,6 @@
             };
             const fmtPrice = (n) => n == null ? '—' : `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
             const fmtPnl   = (n) => n == null ? '—' : `${n >= 0 ? '+' : ''}$${n.toFixed(2)}`;
-
-            const filtered = trades.filter(t => {
-                const matchStatus = statusFilter === 'All' || t.status === statusFilter;
-                const matchSearch = t.side.toLowerCase().includes(searchQuery.toLowerCase())
-                    || t.status.toLowerCase().includes(searchQuery.toLowerCase());
-                return matchStatus && matchSearch;
-            });
 
             return (
                 <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/20 dark:bg-black/80 backdrop-blur-sm px-4" onClick={onClose}>
@@ -1800,9 +1860,14 @@
                             {!isLoading && filtered.length > 0 && (
                                 <div className="min-w-[620px]">
                                     <div className="grid grid-cols-[1.1fr_0.7fr_1fr_1fr_1fr_0.9fr] gap-3 px-2 pb-2 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
-                                        <div>Date (UTC)</div><div>Side</div><div className="text-right">Entry</div><div className="text-right">Exit</div><div className="text-right">P&amp;L</div><div>Status</div>
+                                        <SortHeader label="Date (UTC)" sortKey="date" {...tradeSort} />
+                                        <SortHeader label="Side" sortKey="side" {...tradeSort} />
+                                        <SortHeader label="Entry" sortKey="entry" align="right" {...tradeSort} />
+                                        <SortHeader label="Exit" sortKey="exit" align="right" {...tradeSort} />
+                                        <SortHeader label="P&L" sortKey="pnl" align="right" {...tradeSort} />
+                                        <SortHeader label="Status" sortKey="status" {...tradeSort} />
                                     </div>
-                                    {filtered.map(t => (
+                                    {tradeSort.sorted.map(t => (
                                         <div key={t.id} className="grid grid-cols-[1.1fr_0.7fr_1fr_1fr_1fr_0.9fr] gap-3 items-center px-2 py-3 border-b border-slate-100 dark:border-zinc-800/50 text-sm">
                                             <div>
                                                 <div className="text-xs font-bold text-slate-900 dark:text-white">
@@ -2335,6 +2400,16 @@
             const hour = new Date().getHours();
             const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
             const holdings = overview ? overview.holdings : null;
+            const holdingsSort = useTableSort(holdings ? holdings.rows : _NO_ROWS, {
+                asset:      { get: r => baseAsset(r.symbol), type: 'text' },
+                size:       { get: r => r.size },
+                entry:      { get: r => r.avg_entry },
+                price:      { get: r => prices[r.symbol] || r.mark },
+                change:     { get: r => priceChanges[r.symbol] },
+                value:      { get: r => r.value },
+                unrealized: { get: r => r.unrealized },
+                allocation: { get: r => r.allocation_pct },
+            });
             const pairsHeld = holdings ? holdings.rows.length : 0;
             const winRate30d = overview && overview.trades_30d ? overview.wins_30d / overview.trades_30d * 100 : null;
             const roi = summary && overview ? summary.pnl_all_time / overview.starting_balance * 100 : null;
@@ -2788,10 +2863,17 @@
                             <div className="overflow-x-auto no-scrollbar">
                                 <div className="min-w-[680px]">
                                     <div className="grid grid-cols-[1.4fr_0.9fr_1fr_1fr_0.8fr_1fr_1fr_0.8fr] gap-2 px-2 py-2.5 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
-                                        <div>Asset</div><div className="text-right">Size</div><div className="text-right">Entry</div><div className="text-right">Price</div><div className="text-right">24h</div><div className="text-right">Value</div><div className="text-right">Unrealized</div><div className="text-right">Allocation</div>
+                                        <SortHeader label="Asset" sortKey="asset" {...holdingsSort} />
+                                        <SortHeader label="Size" sortKey="size" align="right" {...holdingsSort} />
+                                        <SortHeader label="Entry" sortKey="entry" align="right" {...holdingsSort} />
+                                        <SortHeader label="Price" sortKey="price" align="right" {...holdingsSort} />
+                                        <SortHeader label="24h" sortKey="change" align="right" {...holdingsSort} />
+                                        <SortHeader label="Value" sortKey="value" align="right" {...holdingsSort} />
+                                        <SortHeader label="Unrealized" sortKey="unrealized" align="right" {...holdingsSort} />
+                                        <SortHeader label="Allocation" sortKey="allocation" align="right" {...holdingsSort} />
                                     </div>
                                     {holdings && holdings.rows.length === 0 && <div className="py-8 text-center text-sm text-slate-500 dark:text-zinc-500">No open positions.</div>}
-                                    {holdings && holdings.rows.slice(0, 8).map(r => {
+                                    {holdings && holdingsSort.sorted.slice(0, 8).map(r => {
                                         const change = priceChanges[r.symbol];
                                         return (
                                             <div key={r.symbol} className="grid grid-cols-[1.4fr_0.9fr_1fr_1fr_0.8fr_1fr_1fr_0.8fr] gap-2 items-center px-2 py-2.5 border-b border-slate-100 dark:border-zinc-800/50 text-sm">
@@ -3107,6 +3189,13 @@
             );
         };
 
+        const _ECONOMIC_EVENTS = [
+            { time: '14:30', country: 'US', event: 'Non-Farm Payrolls',  impact: 'High',   previous: '272K',  forecast: '180K',  actual: null },
+            { time: '15:00', country: 'US', event: 'Unemployment Rate',  impact: 'High',   previous: '4.0%',  forecast: '4.1%',  actual: null },
+            { time: '16:30', country: 'CA', event: 'Employment Change',  impact: 'High',   previous: '26.7K', forecast: '22.5K', actual: null },
+            { time: '18:00', country: 'US', event: 'ISM Services PMI',   impact: 'Medium', previous: '53.8',  forecast: '53.5',  actual: null },
+        ];
+
         const TabMarketOverview = ({ theme, customSymbols = [] }) => {
             const [selectedSymbol, setSelectedSymbol] = useState("BINANCE:BTCUSDT");
 
@@ -3115,6 +3204,16 @@
             // Binance symbol regardless of whether our own engine has a
             // live WS subscription for it, so this isn't limited to what
             // the bots actually trade.
+            // Placeholder rows (no economic-calendar feed is wired up yet).
+            const eventSort = useTableSort(_ECONOMIC_EVENTS, {
+                time:     { get: e => e.time, type: 'text' },
+                country:  { get: e => e.country, type: 'text' },
+                event:    { get: e => e.event, type: 'text' },
+                impact:   { get: e => e.impact === 'High' ? 2 : 1 },
+                previous: { get: e => parseFloat(e.previous) },
+                forecast: { get: e => parseFloat(e.forecast) },
+                actual:   { get: e => e.actual ? parseFloat(e.actual) : null },
+            });
             const chartableCoins = [
                 ...TICKER_WATCHLIST_UNIVERSE,
                 ...customSymbols
@@ -3172,45 +3271,26 @@
                         <div className="flex-1 overflow-x-auto no-scrollbar">
                             <div className="min-w-[900px]">
                                 <div className="grid grid-cols-[1fr_1.5fr_3fr_1.5fr_1fr_1fr_1fr] gap-4 px-4 py-3 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
-                                    <div>TIME</div><div>COUNTRY</div><div>EVENT</div><div>IMPACT</div><div>PREVIOUS</div><div>FORECAST</div><div>ACTUAL</div>
+                                    <SortHeader label="Time" sortKey="time" {...eventSort} />
+                                    <SortHeader label="Country" sortKey="country" {...eventSort} />
+                                    <SortHeader label="Event" sortKey="event" {...eventSort} />
+                                    <SortHeader label="Impact" sortKey="impact" {...eventSort} />
+                                    <SortHeader label="Previous" sortKey="previous" {...eventSort} />
+                                    <SortHeader label="Forecast" sortKey="forecast" {...eventSort} />
+                                    <SortHeader label="Actual" sortKey="actual" {...eventSort} />
                                 </div>
                                 <div className="flex flex-col">
-                                    <div className="grid grid-cols-[1fr_1.5fr_3fr_1.5fr_1fr_1fr_1fr] gap-4 items-center px-4 py-3 border-b border-slate-100 dark:border-zinc-800/50 hover:bg-slate-50 dark:hover:bg-zinc-900/30 transition-colors">
-                                        <div className="font-bold text-slate-900 dark:text-white font-mono text-sm">14:30</div>
-                                        <div className="text-[11px] text-slate-500 dark:text-zinc-400 uppercase font-mono tracking-widest">us <span className="font-bold text-slate-900 dark:text-white ml-1">US</span></div>
-                                        <div className="font-bold text-slate-900 dark:text-white text-sm">Non-Farm Payrolls</div>
-                                        <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-white"><span className="w-1.5 h-1.5 rounded-full bg-red-500"></span> High</div>
-                                        <div className="font-bold text-slate-600 dark:text-zinc-400">272K</div>
-                                        <div className="font-bold text-slate-900 dark:text-white">180K</div>
-                                        <div className="text-slate-500 dark:text-zinc-500">--</div>
-                                    </div>
-                                    <div className="grid grid-cols-[1fr_1.5fr_3fr_1.5fr_1fr_1fr_1fr] gap-4 items-center px-4 py-3 border-b border-slate-100 dark:border-zinc-800/50 hover:bg-slate-50 dark:hover:bg-zinc-900/30 transition-colors">
-                                        <div className="font-bold text-slate-900 dark:text-white font-mono text-sm">15:00</div>
-                                        <div className="text-[11px] text-slate-500 dark:text-zinc-400 uppercase font-mono tracking-widest">us <span className="font-bold text-slate-900 dark:text-white ml-1">US</span></div>
-                                        <div className="font-bold text-slate-900 dark:text-white text-sm">Unemployment Rate</div>
-                                        <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-white"><span className="w-1.5 h-1.5 rounded-full bg-red-500"></span> High</div>
-                                        <div className="font-bold text-slate-600 dark:text-zinc-400">4.0%</div>
-                                        <div className="font-bold text-slate-900 dark:text-white">4.1%</div>
-                                        <div className="text-slate-500 dark:text-zinc-500">--</div>
-                                    </div>
-                                    <div className="grid grid-cols-[1fr_1.5fr_3fr_1.5fr_1fr_1fr_1fr] gap-4 items-center px-4 py-3 border-b border-slate-100 dark:border-zinc-800/50 hover:bg-slate-50 dark:hover:bg-zinc-900/30 transition-colors">
-                                        <div className="font-bold text-slate-900 dark:text-white font-mono text-sm">16:30</div>
-                                        <div className="text-[11px] text-slate-500 dark:text-zinc-400 uppercase font-mono tracking-widest">CA <span className="font-bold text-slate-900 dark:text-white ml-1">CA</span></div>
-                                        <div className="font-bold text-slate-900 dark:text-white text-sm">Employment Change</div>
-                                        <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-white"><span className="w-1.5 h-1.5 rounded-full bg-red-500"></span> High</div>
-                                        <div className="font-bold text-slate-600 dark:text-zinc-400">26.7K</div>
-                                        <div className="font-bold text-slate-900 dark:text-white">22.5K</div>
-                                        <div className="text-slate-500 dark:text-zinc-500">--</div>
-                                    </div>
-                                    <div className="grid grid-cols-[1fr_1.5fr_3fr_1.5fr_1fr_1fr_1fr] gap-4 items-center px-4 py-3 hover:bg-slate-50 dark:hover:bg-zinc-900/30 transition-colors">
-                                        <div className="font-bold text-slate-900 dark:text-white font-mono text-sm">18:00</div>
-                                        <div className="text-[11px] text-slate-500 dark:text-zinc-400 uppercase font-mono tracking-widest">us <span className="font-bold text-slate-900 dark:text-white ml-1">US</span></div>
-                                        <div className="font-bold text-slate-900 dark:text-white text-sm">ISM Services PMI</div>
-                                        <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-white"><span className="w-1.5 h-1.5 rounded-full bg-amber-500"></span> Medium</div>
-                                        <div className="font-bold text-slate-600 dark:text-zinc-400">53.8</div>
-                                        <div className="font-bold text-slate-900 dark:text-white">53.5</div>
-                                        <div className="text-slate-500 dark:text-zinc-500">--</div>
-                                    </div>
+                                    {eventSort.sorted.map((ev, i) => (
+                                        <div key={ev.event} className={`grid grid-cols-[1fr_1.5fr_3fr_1.5fr_1fr_1fr_1fr] gap-4 items-center px-4 py-3 ${i < eventSort.sorted.length - 1 ? 'border-b border-slate-100 dark:border-zinc-800/50' : ''} hover:bg-slate-50 dark:hover:bg-zinc-900/30 transition-colors`}>
+                                            <div className="font-bold text-slate-900 dark:text-white font-mono text-sm">{ev.time}</div>
+                                            <div className="text-[11px] text-slate-500 dark:text-zinc-400 uppercase font-mono tracking-widest">{ev.country.toLowerCase()} <span className="font-bold text-slate-900 dark:text-white ml-1">{ev.country}</span></div>
+                                            <div className="font-bold text-slate-900 dark:text-white text-sm">{ev.event}</div>
+                                            <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-white"><span className={`w-1.5 h-1.5 rounded-full ${ev.impact === 'High' ? 'bg-red-500' : 'bg-amber-500'}`}></span> {ev.impact}</div>
+                                            <div className="font-bold text-slate-600 dark:text-zinc-400">{ev.previous}</div>
+                                            <div className="font-bold text-slate-900 dark:text-white">{ev.forecast}</div>
+                                            <div className="text-slate-500 dark:text-zinc-500">{ev.actual || '--'}</div>
+                                        </div>
+                                    ))}
                                 </div>
                             </div>
                         </div>
@@ -4309,34 +4389,7 @@
             const [statusFilter, setStatusFilter] = useState('All');
             const [page, setPage] = useState(1);
             const [pageSize, setPageSize] = useState(25); // number, or 'All'
-            // Newest first by default — order.id increments with insertion,
-            // and /api/orders already returns rows ordered by created_at DESC,
-            // so id doubles as a reliable proxy for "Date" without needing to
-            // parse the pre-formatted date/time display strings back apart.
-            const [sortConfig, setSortConfig] = useState({ key: 'date', direction: 'desc' });
-
-            const toggleSort = (key) => {
-                setSortConfig(prev => prev.key === key
-                    ? { key, direction: prev.direction === 'asc' ? 'desc' : 'asc' }
-                    : { key, direction: 'asc' });
-                setPage(1);
-            };
-
             const parseMoney = (s) => parseFloat(String(s).replace(/[^0-9.-]/g, '')) || 0;
-            const getSortValue = (order, key) => {
-                switch (key) {
-                    case 'date':   return order.id;
-                    case 'pair':   return order.pair;
-                    case 'type':   return order.type;
-                    case 'side':   return order.side;
-                    case 'price':  return parseMoney(order.price);
-                    case 'amount': return parseFloat(order.amount) || 0;
-                    case 'filled': return order.filledPct;
-                    case 'total':  return parseMoney(order.total);
-                    case 'status': return order.status;
-                    default:       return order.id;
-                }
-            };
 
             useEffect(() => {
                 const fetchOrders = async () => {
@@ -4361,12 +4414,21 @@
                 return matchSide && matchStatus && matchSearch;
             });
 
-            const sorted = [...filtered].sort((a, b) => {
-                const va = getSortValue(a, sortConfig.key);
-                const vb = getSortValue(b, sortConfig.key);
-                const cmp = typeof va === 'string' ? va.localeCompare(vb) : va - vb;
-                return sortConfig.direction === 'asc' ? cmp : -cmp;
+            // Default order is the API's (newest first); header clicks re-sort
+            // the whole filtered list before paging, and jump back to page 1.
+            const orderSort = useTableSort(filtered, {
+                date:   { get: o => o.id },
+                pair:   { get: o => o.pair, type: 'text' },
+                type:   { get: o => o.type, type: 'text' },
+                side:   { get: o => o.side, type: 'text' },
+                price:  { get: o => parseMoney(o.price) },
+                amount: { get: o => parseFloat(o.amount) },
+                filled: { get: o => o.filledPct },
+                total:  { get: o => parseMoney(o.total) },
+                status: { get: o => o.status, type: 'text' },
             });
+            const sorted = orderSort.sorted;
+            const sortOrders = (key) => { orderSort.onSort(key); setPage(1); };
 
             const totalPages = pageSize === 'All' ? 1 : Math.max(1, Math.ceil(sorted.length / pageSize));
             const paginated  = pageSize === 'All' ? sorted : sorted.slice((page - 1) * pageSize, page * pageSize);
@@ -4454,23 +4516,7 @@
                                         ['price', 'Price'], ['amount', 'Amount'], ['filled', 'Filled'],
                                         ['total', 'Total'], ['status', 'Status'],
                                     ].map(([key, label]) => (
-                                        <button
-                                            key={key}
-                                            onClick={() => toggleSort(key)}
-                                            className="group flex items-center gap-1 text-left uppercase tracking-wider text-[10px] font-bold text-slate-400 dark:text-zinc-500 hover:text-slate-700 dark:hover:text-zinc-300 transition-colors"
-                                        >
-                                            {label}
-                                            <svg
-                                                className={`w-3 h-3 shrink-0 transition-opacity ${sortConfig.key === key ? 'opacity-100' : 'opacity-0 group-hover:opacity-40'}`}
-                                                fill="none" stroke="currentColor" viewBox="0 0 24 24"
-                                            >
-                                                {sortConfig.key === key && sortConfig.direction === 'asc' ? (
-                                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M5 15l7-7 7 7" />
-                                                ) : (
-                                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M19 9l-7 7-7-7" />
-                                                )}
-                                            </svg>
-                                        </button>
+                                        <SortHeader key={key} label={label} sortKey={key} sort={orderSort.sort} onSort={sortOrders} />
                                     ))}
                                 </div>
 
@@ -5341,9 +5387,21 @@
                 if (query && !f.symbol.toLowerCase().includes(query) && !String(f.id).includes(query)) return false;
                 return true;
             });
+            const fillSort = useTableSort(filtered, {
+                pair:   { get: f => f.symbol, type: 'text' },
+                side:   { get: f => f.side, type: 'text' },
+                leg:    { get: f => legBadge(f.leg).label, type: 'text' },
+                price:  { get: f => f.price },
+                amount: { get: f => f.quantity },
+                total:  { get: f => f.total },
+                fee:    { get: f => f.fee },
+                pnl:    { get: f => f.realized_pnl },
+                time:   { get: f => new Date(f.time).getTime() },
+            });
+            const sortFills = (key) => { fillSort.onSort(key); setPage(1); };
             const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
             const current = Math.min(page, totalPages);
-            const rows = filtered.slice((current - 1) * pageSize, current * pageSize);
+            const rows = fillSort.sorted.slice((current - 1) * pageSize, current * pageSize);
             const sum = (list, key) => list.reduce((acc, f) => acc + (f[key] || 0), 0);
             const filteredPnl = sum(filtered, 'realized_pnl');
 
@@ -5501,7 +5559,10 @@
                         <div className="overflow-x-auto no-scrollbar">
                             <div className="min-w-[1000px]">
                                 <div className={`${cols} px-5 py-3 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase`}>
-                                    <div>Pair</div><div>Side</div><div>Leg</div><div className="text-right">Price</div><div className="text-right">Amount</div><div className="text-right">Total</div><div className="text-right">Fee</div><div className="text-right">Realised P&amp;L</div><div className="text-right">Time (UTC)</div>
+                                    {[['pair', 'Pair'], ['side', 'Side'], ['leg', 'Leg'], ['price', 'Price', 'right'], ['amount', 'Amount', 'right'],
+                                      ['total', 'Total', 'right'], ['fee', 'Fee', 'right'], ['pnl', 'Realised P&L', 'right'], ['time', 'Time (UTC)', 'right']].map(([key, label, align]) => (
+                                        <SortHeader key={key} label={label} sortKey={key} align={align} sort={fillSort.sort} onSort={sortFills} />
+                                    ))}
                                 </div>
                                 <div className="relative min-h-[120px]">
                                     {isLoading && !data && <div className="absolute inset-0 flex items-center justify-center text-sm font-bold text-slate-500 dark:text-zinc-500">Loading fills...</div>}
@@ -5722,9 +5783,22 @@
                 if (query && !o.symbol.toLowerCase().includes(query) && !String(o.id).includes(query) && !(o.client_order_id || '').toLowerCase().includes(query)) return false;
                 return true;
             });
+            const historySort = useTableSort(filtered, {
+                pair:      { get: o => o.symbol, type: 'text' },
+                type:      { get: o => orderTypeMeta(o.type).label, type: 'text' },
+                side:      { get: o => o.side, type: 'text' },
+                price:     { get: o => o.price },
+                fill:      { get: o => o.fill_price },
+                amount:    { get: o => o.quantity },
+                total:     { get: o => o.total },
+                slippage:  { get: o => o.slippage_pct },
+                status:    { get: o => _ORDER_STATUS_META[_STATUS_GROUP[o.status]].label, type: 'text' },
+                completed: { get: o => new Date(o.completed).getTime() },
+            });
+            const sortHistory = (key) => { historySort.onSort(key); setPage(1); };
             const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
             const current = Math.min(page, totalPages);
-            const rows = filtered.slice((current - 1) * pageSize, current * pageSize);
+            const rows = historySort.sorted.slice((current - 1) * pageSize, current * pageSize);
 
             const bucket = s ? s.bucket : null;
             const fmtBucket = (iso, long = false) => {
@@ -5865,7 +5939,11 @@
                         <div className="overflow-x-auto no-scrollbar">
                             <div className="min-w-[1080px]">
                                 <div className={`${cols} px-5 py-3 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase`}>
-                                    <div>Pair</div><div>Type</div><div>Side</div><div className="text-right">Order price</div><div className="text-right">Exec. price</div><div className="text-right">Amount</div><div className="text-right">Total</div><div className="text-right">Slippage</div><div className="pl-3">Status</div><div className="text-right">Completed (UTC)</div>
+                                    {[['pair', 'Pair'], ['type', 'Type'], ['side', 'Side'], ['price', 'Order price', 'right'], ['fill', 'Exec. price', 'right'],
+                                      ['amount', 'Amount', 'right'], ['total', 'Total', 'right'], ['slippage', 'Slippage', 'right'], ['status', 'Status', 'left', 'pl-3'],
+                                      ['completed', 'Completed (UTC)', 'right']].map(([key, label, align, cls]) => (
+                                        <SortHeader key={key} label={label} sortKey={key} align={align} className={cls || ''} sort={historySort.sort} onSort={sortHistory} />
+                                    ))}
                                 </div>
                                 <div className="relative min-h-[120px]">
                                     {isLoading && !data && <div className="absolute inset-0 flex items-center justify-center text-sm font-bold text-slate-500 dark:text-zinc-500">Loading orders...</div>}
@@ -6174,6 +6252,16 @@
 
             const filtered = anomalies.filter(a =>
                 (severity === 'all' || a.severity === severity) && (category === 'all' || a.category === category));
+            const scanSort = useTableSort(scans, {
+                started:  { get: x => new Date(x.started_at).getTime() },
+                trigger:  { get: x => x.trigger, type: 'text' },
+                duration: { get: x => x.duration_ms },
+                checks:   { get: x => x.checks_run },
+                findings: { get: x => x.critical * 10000 + x.warning * 100 + x.info },
+                new:      { get: x => x.new_findings },
+                resolved: { get: x => x.resolved },
+                result:   { get: x => x.status, type: 'text' },
+            });
             const sevCounts = ['critical', 'warning', 'info'].reduce((acc, s) => ({ ...acc, [s]: anomalies.filter(a => a.severity === s && (category === 'all' || a.category === category)).length }), {});
             const catCounts = status ? status.by_category : {};
             const catMax = Math.max(1, ...Object.values(catCounts));
@@ -6362,19 +6450,19 @@
                                 <table className="w-full min-w-[620px] text-sm">
                                     <thead>
                                         <tr className="text-[10px] font-bold tracking-wider uppercase text-slate-400 dark:text-zinc-500 border-b border-slate-200 dark:border-zinc-800">
-                                            <th className="text-left font-bold py-2 px-1">Started</th>
-                                            <th className="text-left font-bold py-2 px-1">Trigger</th>
-                                            <th className="text-right font-bold py-2 px-1">Duration</th>
-                                            <th className="text-right font-bold py-2 px-1">Checks</th>
-                                            <th className="text-left font-bold py-2 px-3">Findings</th>
-                                            <th className="text-right font-bold py-2 px-1">New</th>
-                                            <th className="text-right font-bold py-2 px-1">Resolved</th>
-                                            <th className="text-left font-bold py-2 px-3">Result</th>
+                                            <SortHeader as="th" label="Started" sortKey="started" className="py-2 px-1" {...scanSort} />
+                                            <SortHeader as="th" label="Trigger" sortKey="trigger" className="py-2 px-1" {...scanSort} />
+                                            <SortHeader as="th" label="Duration" sortKey="duration" align="right" className="py-2 px-1" {...scanSort} />
+                                            <SortHeader as="th" label="Checks" sortKey="checks" align="right" className="py-2 px-1" {...scanSort} />
+                                            <SortHeader as="th" label="Findings" sortKey="findings" className="py-2 px-3" {...scanSort} />
+                                            <SortHeader as="th" label="New" sortKey="new" align="right" className="py-2 px-1" {...scanSort} />
+                                            <SortHeader as="th" label="Resolved" sortKey="resolved" align="right" className="py-2 px-1" {...scanSort} />
+                                            <SortHeader as="th" label="Result" sortKey="result" className="py-2 px-3" {...scanSort} />
                                         </tr>
                                     </thead>
                                     <tbody>
                                         {scans.length === 0 && <tr><td colSpan={8} className="py-8 text-center text-slate-500 dark:text-zinc-500">No scans yet.</td></tr>}
-                                        {scans.map(s => (
+                                        {scanSort.sorted.map(s => (
                                             <tr key={s.id} className="border-b border-slate-100 dark:border-zinc-800/60">
                                                 <td className="py-2 px-1 whitespace-nowrap text-slate-700 dark:text-zinc-300" title={new Date(s.started_at).toLocaleString()}>{fmtTimeAgo(s.started_at)}</td>
                                                 <td className="py-2 px-1 text-slate-600 dark:text-zinc-400 capitalize">{s.trigger}</td>
@@ -6431,6 +6519,15 @@
                 const interval = setInterval(fetchAnalytics, 30000);
                 return () => { cancelled = true; clearInterval(interval); };
             }, [period]);
+
+            // Before the early return below: hooks must run on every render.
+            const pairSort = useTableSort(data ? data.pair_performance.pairs : _NO_ROWS, {
+                pair:   { get: p => p.symbol, type: 'text' },
+                trades: { get: p => p.trades },
+                win:    { get: p => p.win_rate },
+                avg:    { get: p => p.avg_return_pct },
+                total:  { get: p => p.total_pnl },
+            });
 
             if (!data) {
                 return (
@@ -6644,10 +6741,14 @@
                             <div className="overflow-x-auto no-scrollbar">
                                 <div className="min-w-[520px]">
                                     <div className="grid grid-cols-[1.6fr_0.7fr_0.9fr_1fr_1fr] gap-3 px-2 py-2.5 border-b border-slate-200 dark:border-zinc-800 text-[10px] font-bold tracking-wider text-slate-400 dark:text-zinc-500 uppercase">
-                                        <div>Pair</div><div className="text-right">Trades</div><div className="text-right">Win rate</div><div className="text-right">Avg. return</div><div className="text-right">Total P/L</div>
+                                        <SortHeader label="Pair" sortKey="pair" {...pairSort} />
+                                        <SortHeader label="Trades" sortKey="trades" align="right" {...pairSort} />
+                                        <SortHeader label="Win rate" sortKey="win" align="right" {...pairSort} />
+                                        <SortHeader label="Avg. return" sortKey="avg" align="right" {...pairSort} />
+                                        <SortHeader label="Total P/L" sortKey="total" align="right" {...pairSort} />
                                     </div>
                                     <div className="max-h-[420px] overflow-y-auto no-scrollbar">
-                                        {pp.pairs.map(p => (
+                                        {pairSort.sorted.map(p => (
                                             <div key={p.symbol} className="grid grid-cols-[1.6fr_0.7fr_0.9fr_1fr_1fr] gap-3 items-center px-2 py-2.5 border-b border-slate-100 dark:border-zinc-800/50 text-sm">
                                                 <div className="flex items-center gap-2.5 min-w-0">
                                                     <div className="w-7 h-7 shrink-0 rounded-lg flex items-center justify-center font-bold text-[9px] bg-indigo-500/20 text-indigo-500">{p.symbol.replace('1000', '').substring(0, 3)}</div>
@@ -7261,6 +7362,12 @@
                 catch (e) { console.warn('localStorage unavailable — margin used % will not persist across reloads.', e); }
             };
             const goalBoardRows = _computeGoalBoardRows(marginUsedPct);
+            const goalSort = useTableSort(goalBoardRows, {
+                day:    { get: r => r.day },
+                target: { get: r => r.target },
+                margin: { get: r => r.marginUsed },
+                done:   { get: r => achievedDays.has(r.day) ? 1 : 0 },
+            });
             // Day currently showing the "unmark as achieved?" confirm strip
             // in place of its normal row -- marking a day needs no
             // confirmation (it's the whole point of the board), but
@@ -7418,14 +7525,14 @@
                                 <table className="w-full text-sm border-collapse">
                                     <thead className="sticky top-0 bg-slate-50 dark:bg-zinc-900 z-10">
                                         <tr>
-                                            <th className="w-16 py-3 px-4 text-center text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800">Day</th>
-                                            <th className="py-3 px-4 text-right text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800">Total Margin ($)</th>
-                                            <th className="py-3 px-4 text-right text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800">Margin Used ($)</th>
-                                            <th className="w-16 py-3 px-4 text-center text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800">Done</th>
+                                            <SortHeader as="th" label="Day" sortKey="day" align="center" className="w-16 py-3 px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
+                                            <SortHeader as="th" label="Total Margin ($)" sortKey="target" align="right" className="py-3 px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
+                                            <SortHeader as="th" label="Margin Used ($)" sortKey="margin" align="right" className="py-3 px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
+                                            <SortHeader as="th" label="Done" sortKey="done" align="center" className="w-16 py-3 px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {goalBoardRows.map(({ day, target, marginUsed }) => {
+                                        {goalSort.sorted.map(({ day, target, marginUsed }) => {
                                             const achieved = achievedDays.has(day);
                                             const color = _goalDayColor(day);
 
