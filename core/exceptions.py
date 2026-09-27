@@ -42,6 +42,20 @@ class ReduceOnlyRejectedError(ExecutionError):
     """
     pass
 
+class OrderRejectedError(ExecutionError):
+    """
+    Raised only when Binance has positively refused to accept a new order
+    because the order itself fails a rule (quantity above the symbol's
+    maximum, below its minimum notional, bad precision, insufficient
+    margin...) -- the order never reached the book, so there is nothing to
+    reconcile. Distinct from a generic ExecutionError, whose outcome is
+    ambiguous and must be left for reconciliation. Confirmed live: an
+    AIUSDT entry above MARKET_LOT_SIZE's maxQty (-4005) was left
+    PENDING_NEW, expired by reconciliation a minute later, and re-sent by
+    the strategy every minute -- 16 identical doomed orders in an hour.
+    """
+    pass
+
 class DataQualityError(TradingBotException):
     """Raised when incoming market data is malformed, missing, or exhibits severe timestamp drift."""
     pass

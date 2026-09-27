@@ -9,7 +9,7 @@ from typing import Dict, Any, List, Optional
 import httpx
 from core.config.settings import settings
 from core.logging import setup_logger
-from core.exceptions import ExecutionError, ConfigurationError, OrderNotFoundError, ReduceOnlyRejectedError
+from core.exceptions import ExecutionError, ConfigurationError, OrderNotFoundError, OrderRejectedError, ReduceOnlyRejectedError
 
 logger = setup_logger("BinanceREST")
 
@@ -66,6 +66,20 @@ _ORDER_NOT_FOUND_CODES = {-2013, -2011}
 # already flat on the exchange, not just a generic failure.
 _REDUCE_ONLY_REJECTED_CODES = {-2022}
 
+# Business codes meaning "this order breaks a rule and was not accepted" --
+# the order never reached the book, so the outcome is certain (see
+# OrderRejectedError). Deliberately a short, explicit list: anything not
+# here stays an ambiguous ExecutionError and goes through reconciliation.
+_ORDER_REJECTED_CODES = {
+    -1111,  # precision is over the maximum defined for this asset
+    -1013,  # filter failure
+    -2019,  # margin is insufficient
+    -2027,  # exceeded the maximum allowable position at current leverage
+    -4003,  # quantity less than or equal to zero
+    -4005,  # quantity greater than max quantity
+    -4164,  # order's notional must be no smaller than the minimum
+}
+
 
 def _rate_limit_wait_seconds(response: httpx.Response, attempt: int) -> float:
     """Honors Binance's Retry-After header when present, else exponential backoff."""
@@ -121,6 +135,10 @@ class BinanceRestClient:
         # — and Binance rejects the whole order (-1111) rather than
         # rounding for you.
         self._symbol_filters: Dict[str, tuple] = {}
+        # symbol -> (LOT_SIZE maxQty, MARKET_LOT_SIZE maxQty), filled by the
+        # same exchangeInfo load. MARKET orders are capped by the (usually
+        # much smaller) MARKET_LOT_SIZE limit.
+        self._max_quantities: Dict[str, tuple] = {}
 
         # (value, monotonic_timestamp) -- see get_total_margin_balance_usd's
         # TTL cache. None until the first successful call.
@@ -271,6 +289,8 @@ class BinanceRestClient:
                         raise OrderNotFoundError(f"API HTTP Error: {e.response.text}")
                     if code in _REDUCE_ONLY_REJECTED_CODES:
                         raise ReduceOnlyRejectedError(f"API HTTP Error: {e.response.text}")
+                    if code in _ORDER_REJECTED_CODES:
+                        raise OrderRejectedError(f"API HTTP Error: {e.response.text}")
                     raise ExecutionError(f"API HTTP Error: {e.response.text}")
                 last_error = e
             except httpx.RequestError as e:
@@ -297,15 +317,19 @@ class BinanceRestClient:
 
         info = await self._request("GET", "/fapi/v1/exchangeInfo", {}, signed=False, retryable=True)
         for s in info.get("symbols", []):
-            tick_size = step_size = min_notional = None
+            tick_size = step_size = min_notional = lot_max = market_max = None
             for f in s.get("filters", []):
                 if f.get("filterType") == "PRICE_FILTER":
                     tick_size = float(f["tickSize"])
                 elif f.get("filterType") == "LOT_SIZE":
                     step_size = float(f["stepSize"])
+                    lot_max = float(f["maxQty"]) if f.get("maxQty") else None
+                elif f.get("filterType") == "MARKET_LOT_SIZE":
+                    market_max = float(f["maxQty"]) if f.get("maxQty") else None
                 elif f.get("filterType") == "MIN_NOTIONAL":
                     min_notional = float(f["notional"])
             self._symbol_filters[s["symbol"]] = (tick_size, step_size, min_notional)
+            self._max_quantities[s["symbol"]] = (lot_max, market_max)
 
         return self._symbol_filters.get(symbol, (None, None, None))
 
@@ -315,6 +339,17 @@ class BinanceRestClient:
         MIN_NOTIONAL filter for it (shouldn't normally happen)."""
         _, _, min_notional = await self._get_symbol_filters(symbol)
         return min_notional if min_notional is not None else default
+
+    async def get_max_quantity(self, symbol: str, order_type: str = "MARKET") -> Optional[float]:
+        """The largest quantity Binance accepts in one order of this type
+        (MARKET_LOT_SIZE for market orders, LOT_SIZE otherwise), or None if
+        exchangeInfo doesn't say."""
+        await self._get_symbol_filters(symbol)
+        lot_max, market_max = self._max_quantities.get(symbol.upper(), (None, None))
+        if order_type.upper() == "MARKET":
+            limits = [q for q in (lot_max, market_max) if q]
+            return min(limits) if limits else None
+        return lot_max
 
     @staticmethod
     def _round_to_step(value: float, step: Optional[float]) -> float:

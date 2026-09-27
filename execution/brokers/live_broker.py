@@ -81,6 +81,9 @@ class LiveBrokerClient(BrokerClient):
     async def get_min_notional(self, symbol: str) -> float:
         return await self.rest.get_min_notional(symbol)
 
+    async def get_max_quantity(self, symbol: str, order_type: str = "MARKET") -> Optional[float]:
+        return await self.rest.get_max_quantity(symbol, order_type)
+
     async def set_leverage(self, symbol: str, leverage: int) -> None:
         await self.rest.set_leverage(symbol, leverage)
 

@@ -5,7 +5,7 @@ from typing import Dict, List, Optional, Tuple
 from sqlalchemy import text
 
 from core.config.settings import settings
-from core.exceptions import RiskViolationError, ExecutionError, OrderNotFoundError, ReduceOnlyRejectedError
+from core.exceptions import RiskViolationError, ExecutionError, OrderNotFoundError, OrderRejectedError, ReduceOnlyRejectedError
 from core.logging import setup_logger, notify
 from core.alerting import send_alert
 from core.time_utils import utcnow, utcfromtimestamp, to_epoch_ms
@@ -188,6 +188,8 @@ class OrderManager:
                 logger.debug(f"[{signal.strategy_id}] {symbol}: bot {bot_id} already holds a position; entry ignored.")
                 return
 
+            qty = await self._cap_to_max_quantity(symbol, signal.order_type.value, qty, signal.strategy_id)
+
             try:
                 equity_baseline = await self._get_daily_equity_baseline()
                 leverage = await self._get_bot_leverage(bot_id, symbol)
@@ -239,6 +241,26 @@ class OrderManager:
             logger.info(f"[SIGNAL] {symbol} {signal.side.value} qty={qty} strategy={signal.strategy_id} client_order_id={client_order_id}")
             await self._place_and_track(client_order_id, symbol, signal.side.value, signal.order_type.value, qty)
 
+    async def _cap_to_max_quantity(self, symbol: str, order_type: str, qty: float, strategy_id: str) -> float:
+        """
+        Trims an entry to the exchange's per-order maximum (Binance's
+        MARKET_LOT_SIZE for market orders) instead of sending a quantity
+        it is certain to reject with -4005. Best-effort: if the limit can't
+        be read, the order goes out unchanged.
+        """
+        try:
+            max_qty = await self.broker.get_max_quantity(symbol, order_type)
+        except Exception as e:
+            logger.warning(f"Couldn't read the max order quantity for {symbol}: {e}")
+            return qty
+        if max_qty and qty > max_qty:
+            logger.warning(
+                f"[QTY CAPPED] {symbol} ({strategy_id}): {qty} exceeds the exchange's max {order_type} "
+                f"quantity {max_qty} -- sending {max_qty}."
+            )
+            return max_qty
+        return qty
+
     # ------------------------------------------------------------------
     # Broker call + ack handling
     # ------------------------------------------------------------------
@@ -287,6 +309,19 @@ class OrderManager:
             # position record is stale, not a transient failure worth
             # blindly retrying. See _reconcile_reduce_only_rejection.
             await self._reconcile_reduce_only_rejection(client_order_id, symbol, e)
+            return False
+        except OrderRejectedError as e:
+            # Binance refused the order outright (it never reached the
+            # book), so the outcome is certain -- record REJECTED now
+            # rather than leaving it PENDING_NEW for reconciliation to
+            # expire a minute later.
+            logger.error(f"[REJECTED] {client_order_id} {symbol} {side} {qty}: {e}")
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                order = await repo.get_order_by_client_id(client_order_id)
+                await repo.update_order(client_order_id, status=OrderStatus.REJECTED, rejection_reason=str(e)[:255])
+            if order is not None and order.position_id is None:
+                self.position_store.clear_pending(order.bot_id, symbol, client_order_id)
             return False
         except Exception as e:
             # Ambiguous outcome (timeout / network error / unexpected

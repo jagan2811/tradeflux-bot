@@ -149,6 +149,14 @@ class BrokerClient(ABC):
         """
         return 5.0
 
+    async def get_max_quantity(self, symbol: str, order_type: str = "MARKET") -> Optional[float]:
+        """
+        The largest quantity the exchange accepts in a single order of this
+        type, or None for no known limit (paper trading). LiveBrokerClient
+        overrides this with Binance's MARKET_LOT_SIZE / LOT_SIZE maxQty.
+        """
+        return None
+
     async def set_leverage(self, symbol: str, leverage: int) -> None:
         """
         Applies this symbol's configured leverage on the real exchange.

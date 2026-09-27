@@ -47,7 +47,21 @@ async def _drain(broker: PaperBrokerClient):
 
 
 @pytest.fixture
-async def om(db_session):
+async def om(db_session, monkeypatch):
+    # This suite shares the LIVE trading database (see conftest.py), and
+    # resolve_stale_orders() sweeps every non-terminal order account-wide.
+    # Unscoped, it reconciled the real engine's resting brackets against
+    # this test's paper broker -- which knows none of them -- and stamped
+    # "not found" misses on them (confirmed live: two real take-profits
+    # got flagged "kept open" by a test run). Scope the sweep to this
+    # suite's bot_id=999 rows for every test using this fixture.
+    real_needing = TradingRepository.get_orders_needing_reconciliation
+
+    async def scoped_needing(self, *args, **kwargs):
+        return [o for o in await real_needing(self, *args, **kwargs) if o.bot_id == 999]
+
+    monkeypatch.setattr(TradingRepository, "get_orders_needing_reconciliation", scoped_needing)
+
     # Clean slate for this bot/symbol so the test is repeatable.
     await db_session.execute(text("DELETE FROM order_executions WHERE bot_id = 999"))
     await db_session.execute(text("DELETE FROM positions WHERE bot_id = 999"))
@@ -2433,3 +2447,52 @@ async def test_untracked_bracket_for_a_closed_position_is_cancelled(om, db_sessi
 
 async def test_foreign_untracked_order_is_left_for_the_alert(om):
     assert await om._repair_untracked_exit_order({"clientOrderId": "web_manual_123", "symbol": "BTCUSDT"}, []) is False
+
+
+async def test_entry_above_the_exchange_max_quantity_is_capped(om, db_session):
+    """Confirmed live: AIUSDT entries above MARKET_LOT_SIZE maxQty were
+    rejected (-4005) every minute. The OMS now sends the maximum instead."""
+    broker = om.broker
+
+    async def max_qty(symbol, order_type="MARKET"):
+        return 0.4
+    broker.get_max_quantity = max_qty
+
+    await om.submit_entry(SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    ))
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    entry_qty = (await db_session.execute(text(
+        "SELECT quantity FROM order_executions WHERE bot_id = 999 AND leg = 'ENTRY'"
+    ))).scalar()
+    assert entry_qty == pytest.approx(0.4)
+    assert om.position_store.get(999, "BTCUSDT").size == pytest.approx(0.4)
+
+
+async def test_definitive_exchange_rejection_is_recorded_immediately(om, db_session):
+    """A rule violation Binance refuses outright is REJECTED at once and
+    frees the bot for its next signal -- not left PENDING_NEW for
+    reconciliation to expire a minute later."""
+    from core.exceptions import OrderRejectedError
+    broker = om.broker
+
+    async def reject(**kwargs):
+        raise OrderRejectedError('API HTTP Error: {"code":-4005,"msg":"Quantity greater than max quantity."}')
+    broker.place_order = reject
+
+    await om.submit_entry(SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    ))
+
+    row = (await db_session.execute(text(
+        "SELECT status, rejection_reason FROM order_executions WHERE bot_id = 999 AND leg = 'ENTRY'"
+    ))).mappings().fetchone()
+    assert row["status"] == "REJECTED"
+    assert "-4005" in row["rejection_reason"]
+    assert om.position_store.is_flat(999, "BTCUSDT")

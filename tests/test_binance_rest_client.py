@@ -361,3 +361,29 @@ async def test_total_margin_balance_values_assets_at_mark_price(monkeypatch):
     total = await client.get_total_margin_balance_usd()
     # 5000 + 5000 * 0.9996 + 0.01 * 85000 + 10 (FDUSD: no USDT mark -> $1)
     assert total == pytest.approx(5000 + 4998 + 850 + 10)
+
+
+async def test_market_orders_are_limited_by_market_lot_size():
+    from execution.brokers.binance_rest import BinanceRestClient
+    client = BinanceRestClient()
+
+    async def fake_request(method, endpoint, params, signed=True, retryable=False):
+        return {"symbols": [{"symbol": "AIUSDT", "filters": [
+            {"filterType": "PRICE_FILTER", "tickSize": "0.00001"},
+            {"filterType": "LOT_SIZE", "stepSize": "1", "maxQty": "10000000"},
+            {"filterType": "MARKET_LOT_SIZE", "stepSize": "1", "maxQty": "20000"},
+            {"filterType": "MIN_NOTIONAL", "notional": "5"},
+        ]}]}
+    client._request = fake_request
+
+    assert await client.get_max_quantity("AIUSDT", "MARKET") == 20000
+    assert await client.get_max_quantity("AIUSDT", "LIMIT") == 10000000
+    assert await client.get_max_quantity("NOPEUSDT", "MARKET") is None
+
+
+async def test_rule_violations_raise_order_rejected():
+    from core.exceptions import OrderRejectedError
+    client = _client_with_transport(lambda request: httpx.Response(
+        400, json={"code": -4005, "msg": "Quantity greater than max quantity."}))
+    with pytest.raises(OrderRejectedError):
+        await client._request("POST", "/fapi/v1/order", {"symbol": "AIUSDT"})
