@@ -794,50 +794,6 @@ _STRATEGY_DESCRIPTIONS = {
     "GOAL_HUNTER_TRAILING_V1": "Confluence Entry + ATR Stop + Trailing Stop-Loss (No Fixed Target)",
 }
 
-@app.get("/api/strategies/summary")
-async def get_strategies_summary(session: AsyncSession = Depends(get_db_session)):
-    """
-    Real per-strategy-type rollup for the Strategies tab, aggregating
-    across every bot running that strategy. Previously this tab was two
-    fully static cards -- one of which ("MEAN_REV_V2") isn't a strategy
-    that exists anywhere in this codebase at all.
-    """
-    status_rows = await session.execute(text("SELECT bot_id, status FROM bot_status"))
-    status_by_bot = {row.bot_id: row.status for row in status_rows}
-
-    bot_metadata = await _load_bot_metadata(session)
-    bots_by_strategy = {}
-    for meta in bot_metadata:
-        bots_by_strategy.setdefault(meta["strategy"], []).append(meta)
-
-    strategies = []
-    for strategy_id, bots in bots_by_strategy.items():
-        bot_ids = [b["id"] for b in bots]
-        running_count = sum(1 for bid in bot_ids if status_by_bot.get(bid, "Running") == "Running")
-
-        perf = (await session.execute(text("""
-            SELECT
-                COUNT(*) FILTER (WHERE status = 'CLOSED') AS closed_trades,
-                COUNT(*) FILTER (WHERE status = 'CLOSED' AND realized_pnl > 0) AS wins
-            FROM positions
-            WHERE bot_id = ANY(:bot_ids)
-        """), {"bot_ids": bot_ids})).mappings().fetchone()
-        closed_trades = int(perf["closed_trades"] or 0)
-        wins = int(perf["wins"] or 0)
-        win_rate_pct = round((wins / closed_trades * 100), 1) if closed_trades else None
-
-        strategies.append({
-            "strategy_id":    strategy_id,
-            "description":    _STRATEGY_DESCRIPTIONS.get(strategy_id, strategy_id),
-            "bot_count":      len(bot_ids),
-            "running_count":  running_count,
-            "status":         "Running" if running_count > 0 else "Paused",
-            "symbols":        [b["pair"] for b in bots],
-            "closed_trades":  closed_trades,
-            "win_rate_pct":   win_rate_pct,
-        })
-    return strategies
-
 @app.get("/api/bots/summary")
 async def get_bots_summary(session: AsyncSession = Depends(get_db_session)):
     """
