@@ -22,6 +22,7 @@ import database.models.note
 import database.models.bot
 import database.models.anomaly
 import database.models.funding_fee
+import database.models.engine_roster
 
 config = context.config
 

@@ -37,6 +37,9 @@ CONCENTRATION_MIN_POSITIONS = 10
 HEARTBEAT_STALE_SECONDS = 30
 MARKET_DATA_WARN_SECONDS = 30
 MARKET_DATA_CRITICAL_SECONDS = 120
+ROSTER_GRACE_SECONDS = 120           # a new bot / fresh engine gets this long to load
+ROSTER_STALE_SECONDS = 120           # the engine republishes its roster every ~30s
+COLD_START_WINDOW_SECONDS = 3600     # an unwarmed bot is warm from live candles after this
 
 _EXIT_ID = re.compile(r"^NXS_EXIT_(\d+)_")
 CATEGORIES = ("trading", "order", "position", "sync", "risk", "system")
@@ -81,6 +84,10 @@ class ScanContext:
     equity: Optional[float] = None
     baseline: Optional[float] = None
     margin_used: float = 0.0
+    bots: List[Dict] = field(default_factory=list)            # id, symbol, status, created_at
+    engine_roster: List[Dict] = field(default_factory=list)   # engine_bots rows
+    engine_instance: Optional[str] = None
+    engine_uptime_s: Optional[float] = None
 
 
 def _age(ctx: ScanContext, ts: Optional[datetime]) -> Optional[float]:
@@ -512,6 +519,135 @@ def check_market_data(ctx: ScanContext) -> List[Finding]:
     )]
 
 
+def _engine_up(ctx: ScanContext) -> bool:
+    age = ctx.heartbeats.get("trading_engine")
+    return age is not None and age <= HEARTBEAT_STALE_SECONDS  # down is engine_down's finding
+
+
+def _current_roster(ctx: ScanContext) -> Optional[Dict[int, Dict]]:
+    """The running engine's loaded bots, or None when it hasn't reported
+    (rows left by a previous engine run don't count)."""
+    rows = [r for r in ctx.engine_roster if ctx.engine_instance and r["instance_id"] == ctx.engine_instance]
+    return {r["bot_id"]: r for r in rows} if rows else None
+
+
+def _bot_list(bots: List[Dict], limit: int = 8) -> str:
+    names = [f"{b['symbol']} (#{b['id']})" for b in bots[:limit]]
+    return ", ".join(names) + (f" and {len(bots) - limit} more" if len(bots) > limit else "")
+
+
+def _plural(n: int, one: str, many: str) -> str:
+    return one if n == 1 else many
+
+
+def check_engine_roster_unreported(ctx: ScanContext) -> List[Finding]:
+    if not _engine_up(ctx) or not ctx.bots:
+        return []
+    roster = _current_roster(ctx)
+    if roster is None:
+        if ctx.engine_uptime_s is not None and ctx.engine_uptime_s < ROSTER_GRACE_SECONDS:
+            return []  # still starting up / warming
+        return [Finding(
+            "engine_roster_unreported", "engine_roster_unreported", "system", "warning", "Trading engine · bot roster",
+            "Trading engine isn't reporting its loaded bots",
+            f"The engine is running but hasn't published which of the {len(ctx.bots)} bots it has loaded, "
+            "so the scanner can't confirm they're actually being evaluated.",
+            "Restart the trading engine -- a build from before live bot reloading only reads the bot list "
+            "at startup and doesn't report it.",
+        )]
+    age = min((ctx.now - r["reported_at"]).total_seconds() for r in roster.values())
+    if age <= ROSTER_STALE_SECONDS:
+        return []
+    return [Finding(
+        "engine_roster_unreported", "engine_roster_unreported", "system", "warning", "Trading engine · bot roster",
+        "Trading engine stopped refreshing its bot list",
+        f"The engine's loaded-bot list was last refreshed {_fmt_age(age)} ago (normally every 30s), so bots "
+        "created, deleted or edited since then may not have been picked up.",
+        "Check the trading engine log for 'Bot roster reload failed' errors, then restart the engine.",
+        {"age_seconds": age},
+    )]
+
+
+def check_bot_not_loaded(ctx: ScanContext) -> List[Finding]:
+    if not _engine_up(ctx):
+        return []
+    roster = _current_roster(ctx)
+    if roster is None:
+        return []  # engine_roster_unreported covers this
+    missing = [
+        b for b in ctx.bots
+        if b["id"] not in roster and (_age(ctx, b["created_at"]) or 0) > ROSTER_GRACE_SECONDS
+    ]
+    if not missing:
+        return []
+    running = [b for b in missing if str(b.get("status") or "").lower() == "running"]
+    n = len(missing)
+    return [Finding(
+        "bot_not_loaded", "bot_not_loaded", "trading", "critical" if running else "warning",
+        f"{n} {_plural(n, 'bot', 'bots')}",
+        f"{n} {_plural(n, 'bot', 'bots')} not loaded by the trading engine",
+        f"{_bot_list(missing)} {_plural(n, 'exists', 'exist')} in Bot Center but the engine isn't evaluating "
+        f"{_plural(n, 'it', 'them')}"
+        + (f" -- {len(running)} {_plural(len(running), 'shows', 'show')} \"Running\" yet can never produce a signal."
+           if running else "."),
+        "The engine reloads bots every 30s, so this usually means the bot failed to build (unknown strategy or "
+        "bad parameters -- see the engine log) or the reload is failing. Restart the trading engine if it persists.",
+        {"bot_ids": [b["id"] for b in missing], "running": len(running)},
+    )]
+
+
+def check_deleted_bot_loaded(ctx: ScanContext) -> List[Finding]:
+    if not _engine_up(ctx):
+        return []
+    roster = _current_roster(ctx)
+    if roster is None:
+        return []
+    existing = {b["id"] for b in ctx.bots}
+    ghosts = [
+        {"id": bot_id, "symbol": r["symbol"]} for bot_id, r in sorted(roster.items())
+        if bot_id not in existing
+    ]
+    if not ghosts:
+        return []
+    n = len(ghosts)
+    return [Finding(
+        "deleted_bot_loaded", "deleted_bot_loaded", "trading", "warning",
+        f"{n} deleted {_plural(n, 'bot', 'bots')}",
+        "Trading engine still running deleted bots",
+        f"{_bot_list(ghosts)} no longer {_plural(n, 'exists', 'exist')} but the engine is still evaluating "
+        f"{_plural(n, 'it', 'them')} and could open positions for {_plural(n, 'it', 'them')}.",
+        "The engine drops deleted bots within 30s, so this means its reload is failing. Restart the trading engine.",
+        {"bot_ids": [g["id"] for g in ghosts]},
+    )]
+
+
+def check_bot_cold_start(ctx: ScanContext) -> List[Finding]:
+    if not _engine_up(ctx):
+        return []
+    roster = _current_roster(ctx)
+    if roster is None:
+        return []
+    by_id = {b["id"]: b for b in ctx.bots}
+    cold = [
+        by_id[bot_id] for bot_id, r in sorted(roster.items())
+        if not r["warmed"] and bot_id in by_id
+        and (_age(ctx, r["loaded_at"]) or 0) < COLD_START_WINDOW_SECONDS
+    ]
+    if not cold:
+        return []
+    n = len(cold)
+    return [Finding(
+        "bot_cold_start", "bot_cold_start", "trading", "info",
+        f"{n} {_plural(n, 'bot', 'bots')}",
+        "Bots warming up on live candles",
+        f"Recent candles couldn't be loaded for {_bot_list(cold)}, so {_plural(n, 'it', 'they')} won't signal "
+        "until enough live 1-minute candles arrive (up to ~50 minutes for Goal Hunter).",
+        "Usually a temporary Binance REST hiccup that clears on its own. If it persists, check the engine log "
+        "for 'Kline warm-up fetch' warnings.",
+        {"bot_ids": [b["id"] for b in cold]},
+    )]
+
+
 # (key, category, needs_broker, check)
 CHECKS: List[Tuple[str, str, bool, Callable[[ScanContext], List[Finding]]]] = [
     ("ledger_broker_mismatch", "sync", True, check_ledger_broker_mismatch),
@@ -535,6 +671,10 @@ CHECKS: List[Tuple[str, str, bool, Callable[[ScanContext], List[Finding]]]] = [
     ("directional_concentration", "risk", False, check_directional_concentration),
     ("engine_down", "system", False, check_engine_heartbeats),
     ("market_data_stale", "system", False, check_market_data),
+    ("engine_roster_unreported", "system", False, check_engine_roster_unreported),
+    ("bot_not_loaded", "trading", False, check_bot_not_loaded),
+    ("deleted_bot_loaded", "trading", False, check_deleted_bot_loaded),
+    ("bot_cold_start", "trading", False, check_bot_cold_start),
 ]
 
 

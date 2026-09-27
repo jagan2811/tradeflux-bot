@@ -144,10 +144,22 @@ async def collect_context(session, rest_client) -> ScanContext:
     ), {"since": now - timedelta(hours=STALL_HOURS)})).scalar() or 0
     ctx.bot_count = (await session.execute(text("SELECT COUNT(*) FROM bots"))).scalar() or 0
 
-    ctx.heartbeats = {
-        name: (now - updated).total_seconds()
-        for name, updated in (await session.execute(text("SELECT process_name, updated_at FROM process_heartbeats"))).fetchall()
-    }
+    ctx.bots = [dict(r) for r in (await session.execute(text("""
+        SELECT b.id, b.symbol, b.created_at, s.status
+        FROM bots b LEFT JOIN bot_status s ON s.bot_id = b.id
+    """))).mappings().fetchall()]
+
+    heartbeat_rows = (await session.execute(text(
+        "SELECT process_name, updated_at, started_at, instance_id FROM process_heartbeats"
+    ))).mappings().fetchall()
+    ctx.heartbeats = {r["process_name"]: (now - r["updated_at"]).total_seconds() for r in heartbeat_rows}
+    engine_hb = next((r for r in heartbeat_rows if r["process_name"] == "trading_engine"), None)
+    if engine_hb is not None:
+        ctx.engine_instance = engine_hb["instance_id"]
+        ctx.engine_uptime_s = (now - engine_hb["started_at"]).total_seconds()
+    ctx.engine_roster = [dict(r) for r in (await session.execute(text(
+        "SELECT bot_id, symbol, instance_id, loaded_at, warmed, reported_at FROM engine_bots"
+    ))).mappings().fetchall()]
     latest_tick = (await session.execute(text("SELECT MAX(updated_at) FROM live_prices"))).scalar()
     ctx.market_data_age_s = (now - latest_tick).total_seconds() if latest_tick else None
     flags = dict((await session.execute(text("SELECT key, value FROM system_flags"))).fetchall())

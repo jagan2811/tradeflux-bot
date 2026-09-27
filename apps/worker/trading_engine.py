@@ -154,6 +154,8 @@ def build_strategy(row) -> Optional[BaseStrategy]:
         logger.error(f"Bot {row['id']} ({row['symbol']}) could not be built: {e} -- skipped.")
         return None
     strategy.roster_signature = bot_signature(row)
+    strategy.loaded_at = utcnow()
+    strategy.warmed = False
     return strategy
 
 
@@ -639,6 +641,33 @@ class TradingEngine:
                 await self._reload_bot_roster()
             except Exception as e:
                 logger.error(f"Bot roster reload failed: {e}")
+            await self._publish_roster()
+
+    async def _publish_roster(self) -> None:
+        """
+        Mirrors the loaded roster into engine_bots for the Anomaly Scanner
+        (monitoring/anomaly_checks.py check_engine_roster). Rewritten whole
+        every poll so reported_at doubles as proof this loop is alive.
+        """
+        now = utcnow()
+        rows = [
+            {"bot_id": s.bot_id, "symbol": s.symbol, "strategy_id": s.strategy_id,
+             "instance_id": self._singleton_instance_id, "loaded_at": getattr(s, "loaded_at", None) or now,
+             "warmed": bool(getattr(s, "warmed", False)) or not getattr(s, "needs_warmup", True),
+             "reported_at": now}
+            for s in self.active_strategies
+        ]
+        try:
+            async with AsyncSessionLocal() as session:
+                await session.execute(text("DELETE FROM engine_bots"))
+                if rows:
+                    await session.execute(text("""
+                        INSERT INTO engine_bots (bot_id, symbol, strategy_id, instance_id, loaded_at, warmed, reported_at)
+                        VALUES (:bot_id, :symbol, :strategy_id, :instance_id, :loaded_at, :warmed, :reported_at)
+                    """), rows)
+                await session.commit()
+        except Exception as e:
+            logger.error(f"Publishing the engine roster failed: {e}")
 
     async def _reload_bot_roster(self) -> None:
         loaded = {s.bot_id: getattr(s, "roster_signature", None) for s in self.active_strategies}
@@ -710,6 +739,7 @@ class TradingEngine:
                 try:
                     await strategy.warm_up(candles)
                     strategy.last_candle_ts = candles[-1].timestamp
+                    strategy.warmed = True
                     warmed += 1
                 except Exception as e:
                     logger.error(f"Warm-up failed for bot {strategy.bot_id} ({symbol}): {e}")
@@ -1210,6 +1240,7 @@ class TradingEngine:
         await self.position_store.load_from_db()
         await self.order_manager.resolve_stale_orders()
         await self._warm_up(self.active_strategies)
+        await self._publish_roster()
 
         asyncio.create_task(heartbeat_loop("trading_engine", self._singleton_instance_id, lambda: self.is_running))
         asyncio.create_task(self._poll_position_reconciliation())

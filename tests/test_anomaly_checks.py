@@ -146,3 +146,70 @@ def test_exchange_checks_are_skipped_without_a_broker_and_failures_are_isolated(
     monkeypatch.setattr(ac, "CHECKS", [("x", "system", False, boom)] + ac.CHECKS[4:5])
     findings, ran, failed, skipped = run_checks(healthy())
     assert failed == ["x"] and ran == ["broker_unreachable"]
+
+
+# --- engine roster (bots the trading engine actually has loaded) -------------
+ENGINE = "engine-1"
+
+
+def bot(bid, symbol="BTCUSDT", status="Running", age_min=60):
+    return {"id": bid, "symbol": symbol, "status": status, "created_at": NOW - timedelta(minutes=age_min)}
+
+
+def loaded(bid, symbol="BTCUSDT", warmed=True, instance=ENGINE, reported_s=10, loaded_min=30):
+    return {"bot_id": bid, "symbol": symbol, "instance_id": instance, "warmed": warmed,
+            "reported_at": NOW - timedelta(seconds=reported_s), "loaded_at": NOW - timedelta(minutes=loaded_min)}
+
+
+def roster_ctx(bots, roster, uptime_s=3600, **kw):
+    return healthy(bots=bots, engine_roster=roster, engine_instance=ENGINE, engine_uptime_s=uptime_s, **kw)
+
+
+def test_roster_in_sync_is_clean():
+    ctx = roster_ctx([bot(1), bot(2, "ETHUSDT")], [loaded(1), loaded(2, "ETHUSDT")])
+    assert run_checks(ctx)[0] == []
+
+
+def test_recreated_bots_the_engine_never_loaded_are_critical():
+    """The live incident: roster recreated, engine still on the deleted bots."""
+    ctx = roster_ctx([bot(568), bot(569, "ETHUSDT")], [loaded(464), loaded(465, "ETHUSDT")])
+    found = {f.check_key: f for f in run_checks(ctx)[0]}
+    assert set(found) == {"bot_not_loaded", "deleted_bot_loaded"}
+    assert found["bot_not_loaded"].severity == "critical"
+    assert found["bot_not_loaded"].data == {"bot_ids": [568, 569], "running": 2}
+    assert found["deleted_bot_loaded"].data == {"bot_ids": [464, 465]}
+
+
+def test_paused_unloaded_bot_is_only_a_warning():
+    ctx = roster_ctx([bot(1), bot(2, status="Paused")], [loaded(1)])
+    [f] = ac.check_bot_not_loaded(ctx)
+    assert f.severity == "warning"
+
+
+def test_brand_new_bot_gets_a_grace_period():
+    ctx = roster_ctx([bot(1), bot(2, age_min=1)], [loaded(1)])
+    assert ac.check_bot_not_loaded(ctx) == []
+
+
+def test_roster_from_a_previous_engine_run_counts_as_unreported():
+    ctx = roster_ctx([bot(1)], [loaded(1, instance="old-engine")])
+    assert keys(run_checks(ctx)[0]) == ["engine_roster_unreported"]
+
+
+def test_unreported_roster_waits_for_startup():
+    assert ac.check_engine_roster_unreported(roster_ctx([bot(1)], [], uptime_s=30)) == []
+
+
+def test_stale_roster_means_the_reload_loop_stopped():
+    [f] = ac.check_engine_roster_unreported(roster_ctx([bot(1)], [loaded(1, reported_s=600)]))
+    assert f.title == "Trading engine stopped refreshing its bot list"
+
+
+def test_unwarmed_bot_is_flagged_only_during_its_live_warmup_window():
+    assert keys(ac.check_bot_cold_start(roster_ctx([bot(1)], [loaded(1, warmed=False, loaded_min=5)]))) == ["bot_cold_start"]
+    assert ac.check_bot_cold_start(roster_ctx([bot(1)], [loaded(1, warmed=False, loaded_min=90)])) == []
+
+
+def test_roster_checks_stay_quiet_while_the_engine_is_down():
+    ctx = roster_ctx([bot(1)], [], heartbeats={"trading_engine": 600, "monitor_loop": 4})
+    assert keys(run_checks(ctx)[0]) == ["engine_down"]
