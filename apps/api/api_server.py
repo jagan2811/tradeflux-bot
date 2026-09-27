@@ -133,8 +133,10 @@ _STRATEGY_PARAM_FIELDS = {
 # --- PYDANTIC MODELS ---
 class BotSettingsPayload(BaseModel):
     investment_amount: float
-    grid_lower: float
-    grid_upper: float
+    # Only GRID_V1 (and the grid-rail strategies) use these; other bots
+    # store NULL, so a save must be able to keep it NULL.
+    grid_lower: Optional[float] = None
+    grid_upper: Optional[float] = None
     grids: int
     stop_loss_pct: float
     take_profit_pct: float
@@ -2140,7 +2142,7 @@ async def get_active_positions(
         pending_rows = await session.execute(text("""
             SELECT o.id, o.bot_id, o.strategy_id, o.symbol, o.side, o.quantity, o.price,
                    o.status, o.created_at, o.override_take_profit_price, o.override_stop_loss_price,
-                   COALESCE(bc.leverage, 5.0) AS leverage
+                   COALESCE(bc.leverage, 5.0) AS leverage, COALESCE(bc.stop_loss_enabled, TRUE) AS stop_loss_enabled
             FROM order_executions o
             LEFT JOIN bot_configs bc ON bc.bot_id = o.bot_id
             WHERE o.position_id IS NULL
@@ -2171,7 +2173,11 @@ async def get_active_positions(
                 "mark_price":      mark_price,
                 "unrealized_pnl":  None,
                 "take_profit":     row["override_take_profit_price"],
-                "stop_loss":       row["override_stop_loss_price"],
+                # The strategy always suggests a stop, but the OMS drops it at
+                # fill time when the bot has stop-loss turned off -- showing it
+                # here made a disabled stop look armed.
+                "stop_loss":       row["override_stop_loss_price"] if row["stop_loss_enabled"] else None,
+                "stop_loss_enabled": bool(row["stop_loss_enabled"]),
                 "opened_at":       row["created_at"].strftime("%b %d, %H:%M") if row["created_at"] else None,
                 "opened_at_iso":   row["created_at"].isoformat() + "Z" if row["created_at"] else None,
                 "leverage":        live_leverage_by_symbol.get(row["symbol"], float(row["leverage"])),

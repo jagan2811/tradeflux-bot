@@ -3695,7 +3695,7 @@
                                                 </div>
                                             ) : (
                                                 <>
-                                                    <div className="text-sm font-bold text-red-500 dark:text-red-400 number">{pos.stop_loss != null ? `$${pos.stop_loss.toFixed(4)}` : '—'}</div>
+                                                    <div className="text-sm font-bold text-red-500 dark:text-red-400 number">{pos.stop_loss != null ? `$${pos.stop_loss.toFixed(4)}` : pos.stop_loss_enabled === false ? <span className="text-slate-400 dark:text-zinc-500">Disabled</span> : '—'}</div>
                                                     {pos.pending_stop_loss_price != null && (
                                                         <div className="text-[10px] font-bold text-orange-500 dark:text-orange-400 mt-0.5 flex items-center gap-1">
                                                             <span className="w-1.5 h-1.5 rounded-full bg-orange-500 animate-pulse"></span>
