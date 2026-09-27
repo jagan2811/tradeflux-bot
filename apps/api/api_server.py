@@ -1519,8 +1519,12 @@ async def get_order_history(
     expired) completed in the range, with execution quality: slippage
     against the price the order expected (the signal price for a market
     order, the trigger for a take-profit / stop) and time from placement to
-    fill. Open orders (NEW / PENDING_NEW) stay on the Orders tab.
-    Completion time is the order's updated_at.
+    fill. Completion time is the order's updated_at.
+
+    Also every order still OPEN (NEW / PENDING_NEW -- e.g. a resting
+    take-profit), whatever its age, since this tab replaced the Orders
+    tab. They're listed with status_group "open" but kept out of the
+    summary: fill rate, slippage and timing describe resolved orders only.
     """
     now = utcnow()
     range_key, since = _history_since(range_key, now)
@@ -1534,12 +1538,20 @@ async def get_order_history(
         ORDER BY updated_at DESC
     """).bindparams(bindparam("statuses", expanding=True)),
         {"statuses": list(STATUS_GROUPS), "since": since})).mappings().fetchall()
+    open_rows = (await session.execute(text("""
+        SELECT id, client_order_id, symbol, side, order_type, status, leg, price, quantity,
+               filled_quantity, avg_fill_price, commission_paid, strategy_id,
+               rejection_reason, review_reason, created_at, updated_at
+        FROM order_executions
+        WHERE CAST(status AS TEXT) IN ('NEW', 'PENDING_NEW')
+        ORDER BY created_at DESC
+    """))).mappings().fetchall()
 
     def _enum(v):
         return v.value if hasattr(v, "value") else v
 
     orders = []
-    for r in rows:
+    for r in list(open_rows) + list(rows):
         status, side = _enum(r["status"]), _enum(r["side"])
         expected = float(r["price"] or 0.0)
         qty, filled_qty = float(r["quantity"] or 0.0), float(r["filled_quantity"] or 0.0)
@@ -1560,13 +1572,16 @@ async def get_order_history(
             "cost": slip / 100.0 * filled_qty * expected if slip is not None else None,
             "fill_seconds": fill_seconds,
             "reason": r["rejection_reason"] or r["review_reason"] or None,
-            "created": r["created_at"], "completed": r["updated_at"],
+            "created": r["created_at"], "completed": r["updated_at"] if status in STATUS_GROUPS else None,
         })
 
-    summary = summarize_orders(orders, now)
+    finished = [o for o in orders if o["status"] in STATUS_GROUPS]
+    summary = summarize_orders(finished, now)
+    summary["counts"]["open"] = len(orders) - len(finished)
+    summary["counts"]["all"] = len(orders)
     for o in orders:
         o["created"] = o["created"].isoformat() + "Z" if o["created"] else None
-        o["completed"] = o["completed"].isoformat() + "Z"
+        o["completed"] = o["completed"].isoformat() + "Z" if o["completed"] else None
     return {"range": range_key, "summary": summary, "orders": orders}
 
 @app.get("/api/analytics")
