@@ -807,14 +807,31 @@ async def get_bots_summary(session: AsyncSession = Depends(get_db_session)):
 
     bot_metadata = await _load_bot_metadata(session)
     active_count = paused_count = stopped_count = 0
+    # Per-strategy rollup for Bot Center's "Strategies" strip (what used to
+    # be the separate Strategies tab).
+    by_strategy: dict = {}
     for meta in bot_metadata:
         status = status_by_bot.get(meta["id"], "Running")
+        row = by_strategy.setdefault(meta["strategy"], {
+            "strategy_id": meta["strategy"],
+            "name": _STRATEGY_NAME_PREFIX.get(meta["strategy"], meta["strategy"]),
+            "total": 0, "running": 0, "paused": 0, "stopped": 0, "open_positions": 0,
+        })
+        row["total"] += 1
         if status == "Running":
             active_count += 1
+            row["running"] += 1
         elif status == "Paused":
             paused_count += 1
+            row["paused"] += 1
         else:
             stopped_count += 1
+            row["stopped"] += 1
+    for strategy_id, n in (await session.execute(text(
+        "SELECT strategy_id, COUNT(*) FROM positions WHERE status = 'OPEN' GROUP BY strategy_id"
+    ))).fetchall():
+        if strategy_id in by_strategy:
+            by_strategy[strategy_id]["open_positions"] = int(n)
 
     perf_24h_rows = (await session.execute(text("""
         SELECT bot_id, COALESCE(SUM(realized_pnl), 0) AS pnl_24h
@@ -859,6 +876,7 @@ async def get_bots_summary(session: AsyncSession = Depends(get_db_session)):
         "win_rate_pct":      round(win_rate_pct, 1),
         "active_trades":     active_trades,
         "total_volume":      round(total_volume, 2),
+        "strategies":        sorted(by_strategy.values(), key=lambda r: (-r["running"], -r["total"], r["name"])),
     }
 
 @app.post("/api/bots/{bot_id}/action", dependencies=[Depends(verify_api_key)])
