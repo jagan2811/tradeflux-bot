@@ -37,7 +37,7 @@ etc. aren't importable, since only scripts/ itself lands on sys.path):
 """
 import asyncio
 import sys
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 from sqlalchemy import text
 
@@ -79,6 +79,53 @@ async def check_exchange_clear() -> Tuple[bool, int, int]:
         open_positions = [p for p in positions if float(p.get("positionAmt", 0) or 0) != 0]
         open_orders = await client.get_open_orders()
         return (not open_positions and not open_orders), len(open_positions), len(open_orders)
+    finally:
+        await client.stop()
+
+
+async def last_local_activity():
+    """When the local ledger last recorded an order update, or None if it's
+    empty -- the reference point for "has the balance been reset since?"."""
+    async with AsyncSessionLocal() as session:
+        return (await session.execute(text("SELECT MAX(updated_at) FROM order_executions"))).scalar()
+
+
+async def exchange_balance_state(since=None) -> Dict:
+    """
+    What the exchange balance looks like now, and whether it was reset after
+    `since`. Checking for no open positions/orders alone isn't enough: the
+    emergency stop already guarantees that, so the wipe could run before the
+    balance was ever reset on Binance -- confirmed live, which left today's
+    drawdown baseline at the pre-reset balance. Binance records a demo/testnet
+    balance reset as TRANSFER income, so a TRANSFER after the last local
+    order is the signal. Live mode only; paper mode returns Nones.
+    """
+    empty = {"balances": {}, "equity_usd": None, "reset_detected": None, "last_transfer_at": None}
+    if settings.TRADING_MODE != "live":
+        return empty
+
+    from core.time_utils import to_epoch_ms, utcfromtimestamp
+    from execution.brokers.binance_rest import BinanceRestClient
+
+    client = BinanceRestClient()
+    await client.start()
+    try:
+        account = await client._request("GET", "/fapi/v2/account", {}, retryable=True)
+        balances = {
+            a["asset"]: float(a["walletBalance"])
+            for a in account.get("assets", []) if float(a.get("walletBalance") or 0) != 0
+        }
+        equity = await client.get_total_margin_balance_usd()
+        transfers = await client.get_income_history(
+            income_type="TRANSFER", start_time_ms=to_epoch_ms(since) if since else None, limit=100,
+        )
+        last_ms = max((int(t["time"]) for t in transfers), default=None)
+        return {
+            "balances": balances,
+            "equity_usd": equity,
+            "reset_detected": bool(transfers) if since else None,
+            "last_transfer_at": utcfromtimestamp(last_ms / 1000).isoformat() + "Z" if last_ms else None,
+        }
     finally:
         await client.stop()
 

@@ -4621,10 +4621,17 @@
             const [resetStatus, setResetStatus] = useState(null);
             const [resetCounts, setResetCounts] = useState(null);
             const [resetConfirmText, setResetConfirmText] = useState('');
+            // The status check can't tell an un-reset balance from a reset one
+            // by positions/orders alone (the emergency stop already clears
+            // those), so it also reports whether Binance recorded a balance
+            // reset after the last local trade; wiping without one needs an
+            // explicit override.
+            const [resetSkipBalance, setResetSkipBalance] = useState(false);
 
             const cancelResetFlow = () => {
                 setResetStep('idle');
                 setResetConfirmText('');
+                setResetSkipBalance(false);
                 setResetStatus(null);
                 setResetCounts(null);
             };
@@ -4856,6 +4863,33 @@
                         {resetStep === 'ready' && (
                             <div className="mt-4 pt-4 border-t border-slate-200 dark:border-zinc-800 space-y-3">
                                 <p className="text-xs text-emerald-700 dark:text-emerald-400 font-bold">✓ Binance confirmed clear — no open positions or orders.</p>
+                                {resetStatus && resetStatus.equity_usd != null && (
+                                    <div className={`rounded-lg border p-3 text-xs space-y-1.5 ${resetStatus.reset_detected === false ? 'border-amber-300 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10' : 'border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/50'}`}>
+                                        <div className="flex flex-wrap items-baseline justify-between gap-2">
+                                            <span className="font-bold text-slate-900 dark:text-white">Binance balance now: {fmtUsd2(resetStatus.equity_usd)}</span>
+                                            <span className="text-slate-500 dark:text-zinc-400 number">
+                                                {Object.entries(resetStatus.balances || {}).map(([asset, amount]) => `${amount.toLocaleString(undefined, { maximumFractionDigits: 8 })} ${asset}`).join(' · ')}
+                                            </span>
+                                        </div>
+                                        {resetStatus.reset_detected === true && (
+                                            <p className="text-emerald-700 dark:text-emerald-400 font-bold">✓ Balance reset detected on Binance ({new Date(resetStatus.last_transfer_at).toLocaleString()}).</p>
+                                        )}
+                                        {resetStatus.reset_detected === false && (
+                                            <>
+                                                <p className="text-amber-700 dark:text-amber-300 font-bold">
+                                                    No balance reset on Binance since your last trade ({new Date(resetStatus.last_local_activity).toLocaleString()}).
+                                                </p>
+                                                <p className="text-slate-600 dark:text-zinc-300">
+                                                    Reset it on <a href="https://demo.binance.com" target="_blank" rel="noopener noreferrer" className="underline text-brand-purple">demo.binance.com</a> first, then Check Again — otherwise the new history starts from this balance.
+                                                </p>
+                                                <label className="flex items-center gap-2 text-slate-700 dark:text-zinc-200 cursor-pointer">
+                                                    <input id="reset-skip-balance" type="checkbox" checked={resetSkipBalance} onChange={e => setResetSkipBalance(e.target.checked)} className="accent-red-500" />
+                                                    Continue without a balance reset
+                                                </label>
+                                            </>
+                                        )}
+                                    </div>
+                                )}
                                 <div className="text-xs text-slate-600 dark:text-zinc-300 space-y-1">
                                     <p>About to permanently delete:</p>
                                     <ul className="list-disc list-inside pl-1">
@@ -4873,7 +4907,13 @@
                                     <button onClick={cancelResetFlow} className="px-3 h-9 rounded-lg text-xs font-bold bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors">
                                         Cancel
                                     </button>
-                                    <button onClick={handleWipe} disabled={resetBusy || resetConfirmText.trim().toUpperCase() !== 'RESET'}
+                                    {resetStatus && resetStatus.reset_detected === false && (
+                                        <button onClick={handleCheckExchange} disabled={resetBusy}
+                                            className="px-3 h-9 rounded-lg text-xs font-bold bg-brand-purple hover:bg-indigo-500 text-white transition-colors disabled:opacity-50">
+                                            {resetBusy ? 'Checking...' : 'Check Again'}
+                                        </button>
+                                    )}
+                                    <button onClick={handleWipe} disabled={resetBusy || resetConfirmText.trim().toUpperCase() !== 'RESET' || (resetStatus && resetStatus.reset_detected === false && !resetSkipBalance)}
                                         className="px-3 h-9 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
                                         {resetBusy ? 'Wiping...' : 'Permanently Wipe Local History'}
                                     </button>
@@ -4883,7 +4923,7 @@
 
                         {resetStep === 'done' && (
                             <div className="mt-4 pt-4 border-t border-slate-200 dark:border-zinc-800 space-y-3">
-                                <p className="text-xs text-emerald-700 dark:text-emerald-400 font-bold">✓ Local trade history cleared. Kill switch is still ACTIVE — resume trading from the header when ready.</p>
+                                <p className="text-xs text-emerald-700 dark:text-emerald-400 font-bold">✓ Local trade history cleared and today's drawdown baseline set to the current balance. Kill switch is still ACTIVE — resume trading from the header when ready.</p>
                                 <div className="flex justify-end">
                                     <button onClick={cancelResetFlow} className="px-3 h-9 rounded-lg text-xs font-bold bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors">
                                         Close

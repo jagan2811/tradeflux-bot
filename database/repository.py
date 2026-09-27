@@ -562,6 +562,24 @@ class TradingRepository:
             return current_equity
         return snapshot.starting_equity
 
+    async def reset_daily_baseline(self, current_equity: float) -> None:
+        """
+        Overwrites today's baseline -- ONLY for a freshly reset account
+        (see apps/api/api_server.py's reset-account wipe and emergency-reset
+        endpoints, which call this only while the local ledger is empty).
+        Otherwise get_or_create_daily_baseline's first-caller-wins value is
+        deliberate: re-basing after a real drawdown would let the kill
+        switch's daily limit be spent twice in one day.
+        """
+        today = date.today()
+        snapshot = await self.session.get(DailyEquitySnapshot, today)
+        if snapshot is None:
+            self.session.add(DailyEquitySnapshot(trading_day=today, starting_equity=current_equity))
+        else:
+            snapshot.starting_equity = current_equity
+        await self.session.commit()
+        logger.info(f"Daily equity baseline reset to ${current_equity:,.2f} for a freshly reset account.")
+
     # ------------------------------------------------------------------
     # Bot configuration (stop_loss_pct / take_profit_pct / grid band)
     # ------------------------------------------------------------------

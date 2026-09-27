@@ -25,7 +25,8 @@ from analytics.trade_history import fill_realized_pnl, summarize_fills
 from analytics.order_history import STATUS_GROUPS, slippage_pct, summarize_orders
 from monitoring import anomaly_scanner
 from scripts.reset_local_state_after_exchange_reset import (
-    check_exchange_clear, get_table_counts, kill_switch_is_active, wipe_tables,
+    check_exchange_clear, exchange_balance_state, get_table_counts, kill_switch_is_active,
+    last_local_activity, wipe_tables,
 )
 from risk.kill_switch import EmergencyKillSwitch
 from execution.brokers.binance_rest import BinanceRestClient
@@ -2318,6 +2319,27 @@ async def trigger_emergency_stop(
         "affected_symbols": active_symbols,
     }
 
+async def _rebase_fresh_account_baseline() -> Optional[float]:
+    """Sets today's drawdown baseline to the current real equity, but only
+    while the local ledger is empty (a just-reset account). Returns the new
+    baseline, or None when it was left alone."""
+    try:
+        async with AsyncSessionLocal() as session:
+            has_history = (await session.execute(text(
+                "SELECT EXISTS (SELECT 1 FROM positions) OR EXISTS (SELECT 1 FROM order_executions)"
+            ))).scalar()
+            if has_history:
+                return None
+            cfg = get_current_settings()
+            repo = TradingRepository(session)
+            equity = await repo.get_risk_equity(_rest_client if cfg.TRADING_MODE == "live" else None, cfg.INITIAL_PAPER_BALANCE)
+            await repo.reset_daily_baseline(equity)
+            return equity
+    except Exception as e:
+        logger.error(f"Could not re-base the daily baseline for a fresh account: {e}")
+        return None
+
+
 @app.post("/api/emergency-reset")
 async def reset_emergency_stop(
     session: AsyncSession = Depends(get_db_session),
@@ -2327,6 +2349,10 @@ async def reset_emergency_stop(
     """Deactivates the kill switch. The engine picks up the DB change within 5 seconds."""
     logger.warning("Emergency stop RESET requested via API.")
     _kill_switch.reset()
+    # A freshly reset account (empty ledger) may have had its balance reset
+    # on Binance after the wipe -- re-base today's baseline before trading
+    # resumes. Never after real trading: see reset_daily_baseline.
+    await _rebase_fresh_account_baseline()
 
     try:
         await _set_kill_switch_flag(session, active=False)
@@ -2568,11 +2594,15 @@ async def reset_account_status(
 ):
     active = await kill_switch_is_active()
     is_clear, open_positions, open_orders = await check_exchange_clear()
+    since = await last_local_activity()
+    balance = await exchange_balance_state(since)
     return {
         "kill_switch_active": active,
         "exchange_clear":     is_clear,
         "open_positions":     open_positions,
         "open_orders":        open_orders,
+        "last_local_activity": since.isoformat() + "Z" if since else None,
+        **balance,
     }
 
 @app.get("/api/system/reset-account/local-state-summary")
@@ -2616,6 +2646,9 @@ async def reset_account_wipe(
     counts_before = await get_table_counts()
     await wipe_tables()
     logger.critical("Reset Account: local position/order/equity-snapshot state wiped via dashboard, matching an exchange reset.")
+    # Start today's drawdown baseline from the balance as it is now, rather
+    # than whatever the monitor loop happens to snapshot next.
+    await _rebase_fresh_account_baseline()
     return {
         "status":  "reset_complete",
         "cleared": counts_before,
