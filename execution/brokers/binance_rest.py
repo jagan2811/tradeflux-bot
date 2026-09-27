@@ -614,8 +614,14 @@ class BinanceRestClient:
         account holding USDT, USDC, and BTC as margin (Multi-Assets Mode
         off), totalMarginBalance reported only the USDT portion (~$5,037)
         while the account's real combined balance was ~$10,797. This sums
-        every asset explicitly instead, pricing non-stable assets off
-        their own <ASSET>USDT ticker.
+        every asset explicitly instead, valuing each non-USDT asset at its
+        <ASSET>USDT MARK price (/fapi/v1/premiumIndex) -- the price Binance
+        itself values collateral and PnL at. It used to count USDC and other
+        stables at exactly $1 and price the rest off the last trade, which
+        read ~$4 above Binance's own figure on a ~$10.8k account (USDC at
+        ~$0.9997, BTC's mark vs last trade). Binance may still apply a
+        small collateral discount on top, which isn't published, so the
+        two can differ by a little.
 
         Cached for _EQUITY_CACHE_TTL_SECONDS: this now backs every
         risk-critical equity read (monitor_loop's drawdown check every
@@ -623,8 +629,8 @@ class BinanceRestClient:
         snapshot every 60s, the dashboard's /api/portfolio/summary poll
         every 15s from every open tab), and each call costs two real,
         moderately-heavy Binance requests (/fapi/v2/balance +
-        /fapi/v1/ticker/price, the latter returning every symbol's
-        price). Confirmed live: monitor_loop's 5s cadence alone drove
+        /fapi/v1/premiumIndex, the latter returning every symbol's
+        mark price). Confirmed live: monitor_loop's 5s cadence alone drove
         this to a 429 rate-limit warning shortly after that equity fix
         shipped -- this was previously a pure local DB read with no
         Binance call at all. The cache means every one of those callers
@@ -636,8 +642,8 @@ class BinanceRestClient:
                 return cached_value
 
         balances = await self._request("GET", "/fapi/v2/balance", {}, retryable=True)
-        prices = await self._request("GET", "/fapi/v1/ticker/price", {}, signed=False, retryable=True)
-        price_by_symbol = {p["symbol"]: float(p["price"]) for p in prices}
+        marks = await self._request("GET", "/fapi/v1/premiumIndex", {}, signed=False, retryable=True)
+        mark_by_symbol = {m["symbol"]: float(m["markPrice"]) for m in marks if float(m.get("markPrice") or 0) > 0}
 
         total_usd = 0.0
         for b in balances:
@@ -645,12 +651,14 @@ class BinanceRestClient:
             if value == 0:
                 continue
             asset = b["asset"]
-            if asset in self._USD_STABLES:
+            if asset == "USDT":
                 total_usd += value
                 continue
-            price = price_by_symbol.get(f"{asset}USDT")
+            price = mark_by_symbol.get(f"{asset}USDT")
+            if price is None and asset in self._USD_STABLES:
+                price = 1.0  # a stable with no USDT perpetual to mark it against
             if price is None:
-                logger.warning(f"No USDT ticker for margin asset {asset}; excluding ${value:.4f} from total equity")
+                logger.warning(f"No USDT mark price for margin asset {asset}; excluding ${value:.4f} from total equity")
                 continue
             total_usd += value * price
 

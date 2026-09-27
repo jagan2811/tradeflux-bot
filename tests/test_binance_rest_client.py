@@ -337,3 +337,27 @@ async def test_callers_params_are_not_mutated_by_signing(monkeypatch):
     client = _client_with_transport(lambda request: httpx.Response(200, json={}))
     await client._request("GET", "/fapi/v1/order", params, retryable=True)
     assert params == {"symbol": "BTCUSDT"}
+
+
+async def test_total_margin_balance_values_assets_at_mark_price(monkeypatch):
+    """Non-USDT margin assets are valued at their <ASSET>USDT mark price --
+    including USDC, which used to be counted at exactly $1 (reading ~$4
+    above Binance's own figure on a ~$10.8k account)."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fapi/v2/balance":
+            return httpx.Response(200, json=[
+                {"asset": "USDT", "crossWalletBalance": "5000", "crossUnPnl": "0"},
+                {"asset": "USDC", "crossWalletBalance": "5000", "crossUnPnl": "0"},
+                {"asset": "BTC", "crossWalletBalance": "0.01", "crossUnPnl": "0"},
+                {"asset": "FDUSD", "crossWalletBalance": "10", "crossUnPnl": "0"},
+            ])
+        assert request.url.path == "/fapi/v1/premiumIndex"
+        return httpx.Response(200, json=[
+            {"symbol": "USDCUSDT", "markPrice": "0.9996"},
+            {"symbol": "BTCUSDT", "markPrice": "85000"},
+        ])
+
+    client = _client_with_transport(handler)
+    total = await client.get_total_margin_balance_usd()
+    # 5000 + 5000 * 0.9996 + 0.01 * 85000 + 10 (FDUSD: no USDT mark -> $1)
+    assert total == pytest.approx(5000 + 4998 + 850 + 10)
