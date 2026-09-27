@@ -934,22 +934,33 @@
         };
 
         // --- CREATE BOT DRAWER ---
-        // Same top-50-by-market-cap roster used when the bot roster itself
-        // was expanded (Binance-Futures-tradeable, excluding stablecoins/
-        // wrapped tokens/exchange tokens with no futures listing) -- the
-        // candidate universe for the Create Bot symbol picker, not just
-        // whatever bots happen to exist already.
-        const _TOP_50_SYMBOLS = [
-            "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDC", "LINKUSDC", "ADAUSDC", "LTCUSDC",
-            "XRPUSDC", "XLMUSDT", "BCHUSDC", "TRXUSDT", "DOGEUSDC", "ZECUSDC", "HYPEUSDT",
-            "XMRUSDT", "UNIUSDC", "AVAXUSDC", "HBARUSDC", "NEARUSDC", "1000SHIBUSDC",
-            "SUIUSDC", "TAOUSDT", "AAVEUSDC", "ASTERUSDT", "DOTUSDT", "ONDOUSDT",
-            "MORPHOUSDT", "ICPUSDT", "WLDUSDC", "ENAUSDC", "1000PEPEUSDC", "SKYUSDT",
-            "ETCUSDT", "POLUSDT", "KASUSDT", "ARBUSDC", "QNTUSDT", "ATOMUSDT", "ALGOUSDT",
-            "JUPUSDT", "DASHUSDT", "RENDERUSDT", "CAKEUSDT", "FILUSDC", "VETUSDT",
-            "INJUSDT", "APTUSDT", "CRVUSDC", "STXUSDT", "PYTHUSDT", "FETUSDT",
+        // Candidate symbols for the Create Bot picker: the top 100 coins by
+        // market cap (CoinGecko, Sep 2026) that have a TRADING perpetual on
+        // the connected Binance Futures, excluding stablecoins and wrapped/
+        // staked tokens. The first 50 are the original roster (ICP dropped:
+        // no live contract); the rest follow in market-cap order, using the
+        // USDC pair where one exists (lower taker fee) and USDT otherwise.
+        // Because many large-cap coins have no futures contract, the list
+        // reaches down to about #176 by market cap.
+        const _TOP_100_SYMBOLS = [
+            "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDC", "LINKUSDC", "ADAUSDC", "LTCUSDC", "XRPUSDC",
+            "XLMUSDT", "BCHUSDC", "TRXUSDT", "DOGEUSDC", "ZECUSDC", "HYPEUSDT", "XMRUSDT",
+            "UNIUSDC", "AVAXUSDC", "HBARUSDC", "NEARUSDC", "1000SHIBUSDC", "SUIUSDC", "TAOUSDT",
+            "AAVEUSDC", "ASTERUSDT", "DOTUSDT", "ONDOUSDT", "MORPHOUSDT", "WLDUSDC", "ENAUSDC",
+            "1000PEPEUSDC", "SKYUSDT", "ETCUSDT", "POLUSDT", "KASUSDT", "ARBUSDC", "QNTUSDT",
+            "ATOMUSDT", "ALGOUSDT", "JUPUSDT", "DASHUSDT", "RENDERUSDT", "CAKEUSDT", "FILUSDC",
+            "VETUSDT", "INJUSDT", "APTUSDT", "CRVUSDC", "STXUSDT", "PYTHUSDT", "FETUSDT",
+            // 51-100
+            "CCUSDT", "MUSDT", "WLFIUSDC", "VVVUSDT", "JSTUSDT", "AEROUSDT", "AKEUSDT",
+            "STABLEUSDT", "ETHFIUSDC", "PENGUUSDC", "TRUMPUSDC", "ZROUSDT", "VIRTUALUSDT",
+            "XPLUSDT", "SEIUSDT", "TIAUSDC", "PENDLEUSDT", "BSVUSDT", "NIGHTUSDT", "SPXUSDT",
+            "LDOUSDT", "GRASSUSDT", "KITEUSDT", "UBUSDT", "XTZUSDT", "OPUSDT", "SUNUSDT",
+            "1000BONKUSDC", "JTOUSDT", "ARUSDT", "MONUSDT", "1000LUNCUSDT", "GRTUSDT", "STRKUSDT",
+            "ENSUSDT", "CFXUSDT", "USELESSUSDT", "1000FLOKIUSDT", "BRUSDT", "KMNOUSDT", "SYRUPUSDT",
+            "RUNEUSDT", "EIGENUSDT", "TWTUSDT", "WIFUSDC", "COMPUSDT", "IOTAUSDT", "JASMYUSDT",
+            "THETAUSDT", "AIUSDT",
         ];
-        const _TOP_50_SYMBOL_OPTIONS = _TOP_50_SYMBOLS.map(s => ({ value: s, label: s }));
+        const _TOP_100_SYMBOL_OPTIONS = _TOP_100_SYMBOLS.map(s => ({ value: s, label: s }));
 
         const _CREATE_BOT_DEFAULTS = {
             name: '', symbols: [], strategy: 'EMA_CROSS_V1',
@@ -1222,11 +1233,11 @@
                                 <ThemedMultiSelect
                                     values={form.symbols}
                                     onChange={v => setField('symbols', v)}
-                                    options={_TOP_50_SYMBOL_OPTIONS}
+                                    options={_TOP_100_SYMBOL_OPTIONS}
                                     placeholder="Select one or more symbols…"
                                 />
                                 <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">
-                                    {form.symbols.length > 1 ? `Creates ${form.symbols.length} separate bots, one per symbol, all with this strategy and these settings.` : 'Top-50-by-market-cap, Binance-Futures-tradeable symbols.'}
+                                    {form.symbols.length > 1 ? `Creates ${form.symbols.length} separate bots, one per symbol, all with this strategy and these settings.` : 'Top 100 coins by market cap that trade on Binance Futures.'}
                                 </p>
                             </div>
                             <div>

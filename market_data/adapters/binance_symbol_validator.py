@@ -7,7 +7,8 @@ from core.logging import setup_logger
 
 logger = setup_logger("SymbolValidator")
 
-_SYMBOL_FORMAT = re.compile(r"^[A-Z0-9]{2,15}(?:USDT|USDC)$")
+# 1-character bases exist on Binance Futures (e.g. MUSDT, WUSDT, TUSDT).
+_SYMBOL_FORMAT = re.compile(r"^[A-Z0-9]{1,15}(?:USDT|USDC)$")
 
 
 def is_well_formed_symbol(symbol: str) -> bool:
