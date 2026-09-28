@@ -1437,13 +1437,29 @@ async def get_trade_history(
     rows = (await session.execute(text("""
         SELECT o.id, o.symbol, o.side, o.leg, o.client_order_id, o.strategy_id, o.bot_id,
                o.filled_quantity, o.avg_fill_price, o.commission_paid, o.commission_asset,
-               o.updated_at, p.side AS position_side, p.avg_entry_price, p.status AS position_status
+               o.updated_at, p.side AS position_side, p.avg_entry_price, p.status AS position_status,
+               entry.fee AS entry_fee, entry.qty AS entry_qty,
+               p.realized_pnl AS position_realized, ex.qty AS exits_qty, ex.fee AS exits_fee,
+               ex.notional AS exits_notional
         FROM order_executions o
         LEFT JOIN positions p ON p.id = o.position_id
+        LEFT JOIN LATERAL (
+            SELECT SUM(x.filled_quantity) AS qty, SUM(x.commission_paid) AS fee,
+                   SUM(x.filled_quantity * x.avg_fill_price) AS notional
+            FROM order_executions x
+            WHERE x.position_id = o.position_id AND x.filled_quantity > 0
+              AND (x.leg <> 'ENTRY' OR (x.leg IS NULL AND x.client_order_id LIKE :exit_like))
+        ) ex ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT SUM(e.commission_paid) AS fee, SUM(e.filled_quantity) AS qty
+            FROM order_executions e
+            WHERE e.position_id = o.position_id AND e.status = 'FILLED'
+              AND (e.leg = 'ENTRY' OR (e.leg IS NULL AND e.client_order_id NOT LIKE :exit_like))
+        ) entry ON TRUE
         WHERE o.status = 'FILLED' AND o.filled_quantity > 0 AND o.updated_at IS NOT NULL
           AND (CAST(:since AS TIMESTAMP) IS NULL OR o.updated_at >= :since)
         ORDER BY o.updated_at DESC
-    """), {"since": since})).mappings().fetchall()
+    """), {"since": since, "exit_like": TradingRepository.EXIT_ORDER_ID_LIKE})).mappings().fetchall()
 
     def _enum(v):
         return v.value if hasattr(v, "value") else v
@@ -1456,8 +1472,26 @@ async def get_trade_history(
         leg = r["leg"] or ("EXIT" if (r["client_order_id"] or "").startswith("NXS_EXIT_") else "ENTRY")
         is_exit = leg != "ENTRY"
         pnl = None
+        entry_fee_share = None
         if is_exit and r["avg_entry_price"] is not None and r["position_side"] is not None:
             pnl = fill_realized_pnl(_enum(r["position_side"]), float(r["avg_entry_price"]), price, qty)
+            # An exit that filled in several trades stores one average
+            # price rounded to the tick, which drifts from the P/L the OMS
+            # booked per trade (confirmed live: a 15,090 GRT take-profit
+            # was 1.4 cents off). Spread the position's booked-vs-recomputed
+            # gap over its exits by quantity so the totals match exactly.
+            if r["position_realized"] is not None and r["exits_qty"]:
+                exits_qty = float(r["exits_qty"])
+                booked_gross = float(r["position_realized"]) + float(r["exits_fee"] or 0.0)
+                recomputed = fill_realized_pnl(
+                    _enum(r["position_side"]), float(r["avg_entry_price"]),
+                    float(r["exits_notional"] or 0.0) / exits_qty, exits_qty,
+                )
+                pnl += (booked_gross - recomputed) * qty / exits_qty
+            # This exit's slice of the opening fee, so Realised P&L is net
+            # of both legs' fees like the Dashboard's P&L Composition.
+            if r["entry_fee"] and r["entry_qty"]:
+                entry_fee_share = float(r["entry_fee"]) * min(1.0, qty / float(r["entry_qty"]))
         fills.append({
             "id": r["id"], "symbol": r["symbol"], "side": _enum(r["side"]),
             "leg": leg, "role": "Exit" if is_exit else "Entry",
@@ -1465,6 +1499,8 @@ async def get_trade_history(
             "price": price, "quantity": qty, "total": qty * price,
             "fee": float(r["commission_paid"] or 0.0), "fee_asset": r["commission_asset"],
             "realized_pnl": pnl,
+            "entry_fee_share": entry_fee_share,
+            "has_position": r["position_status"] is not None,
             "position_open": _enum(r["position_status"]) == "OPEN",
             "time": r["updated_at"],
         })

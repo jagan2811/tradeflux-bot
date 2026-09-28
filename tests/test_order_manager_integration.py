@@ -2496,3 +2496,40 @@ async def test_definitive_exchange_rejection_is_recorded_immediately(om, db_sess
     assert row["status"] == "REJECTED"
     assert "-4005" in row["rejection_reason"]
     assert om.position_store.is_flat(999, "BTCUSDT")
+
+
+async def test_position_keeps_the_fee_of_every_partial_entry_fill(om, db_session):
+    """An entry filled in pieces: the position's commission must be the
+    whole order's fee, not just the last piece's (confirmed live: 21
+    positions under-stated their opening fee this way)."""
+    broker = om.broker
+
+    async def resting_ack(**kwargs):
+        return {"orderId": "77", "clientOrderId": kwargs["client_order_id"], "status": "NEW",
+                "executedQty": "0", "avgPrice": "0"}
+    broker.place_order = resting_ack
+
+    await om.submit_entry(SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol="BTCUSDT",
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    ))
+    cid = (await db_session.execute(text(
+        "SELECT client_order_id FROM order_executions WHERE bot_id = 999 AND leg = 'ENTRY'"
+    ))).scalar()
+
+    await om.on_execution_report(ExecutionReportEvent(
+        order_id="77", client_order_id=cid, symbol="BTCUSDT", side=OrderSide.BUY,
+        status=OrderStatus.PARTIALLY_FILLED, filled_quantity=0.4, average_price=100.0,
+        last_filled_quantity=0.4, last_filled_price=100.0, commission_paid=0.02,
+    ))
+    await om.on_execution_report(ExecutionReportEvent(
+        order_id="77", client_order_id=cid, symbol="BTCUSDT", side=OrderSide.BUY,
+        status=OrderStatus.FILLED, filled_quantity=1.0, average_price=100.0,
+        last_filled_quantity=0.6, last_filled_price=100.0, commission_paid=0.03,
+    ))
+    db_session.expire_all()
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    position = await db_session.get(Position, snap.id)
+    assert position.commission_paid == pytest.approx(0.05)

@@ -605,6 +605,13 @@ class OrderManager:
                         commission_asset=event.commission_asset or order.commission_asset,
                         avg_fill_price=event.average_price or order.avg_fill_price,
                     )
+                    # An entry's fee also lives on its position (exit fees
+                    # are netted into realized_pnl instead).
+                    if order.position_id is not None and (order.leg or "ENTRY") == "ENTRY"                             and not (order.client_order_id or "").startswith("NXS_EXIT_"):
+                        await session.execute(text(
+                            "UPDATE positions SET commission_paid = COALESCE(commission_paid, 0) + :fee WHERE id = :id"
+                        ), {"fee": event.commission_paid, "id": order.position_id})
+                        await session.commit()
                     logger.info(
                         f"Backfilled commission for {event.client_order_id} "
                         f"from a later execution report ({current_status.value} repeat)."
@@ -723,6 +730,12 @@ class OrderManager:
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
             config = await repo.get_bot_config(order.bot_id)
+            # The whole entry order's fee, as already accumulated on its row
+            # by _apply_execution_report (every partial fill adds its own).
+            # event.commission_paid alone is just the last piece's fee
+            # (confirmed live: 21 positions under-stated their opening fee).
+            current = await repo.get_order_by_client_id(order.client_order_id)
+            entry_fee = float(current.commission_paid or 0.0) if current is not None else (event.commission_paid or 0.0)
             position = await repo.create_position({
                 "bot_id": order.bot_id,
                 "strategy_id": order.strategy_id,
@@ -730,7 +743,7 @@ class OrderManager:
                 "side": position_side,
                 "size": event.filled_quantity,
                 "avg_entry_price": event.average_price,
-                "commission_paid": event.commission_paid or 0.0,
+                "commission_paid": entry_fee,
                 "status": PositionStatus.OPEN,
             })
             await repo.update_order(order.client_order_id, position_id=position.id)

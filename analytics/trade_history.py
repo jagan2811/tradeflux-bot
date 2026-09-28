@@ -45,13 +45,27 @@ def summarize_fills(fills: Sequence[Dict], now: datetime, top_pairs: int = 6) ->
     per-pair volume breakdown for the Trade History tab. Each fill dict
     needs symbol, side ('BUY'/'SELL'), role ('Entry'/'Exit'), total
     (notional), fee, realized_pnl (None on entries) and time.
+
+    Realised P/L is reported net of fees, on the same basis as the
+    Dashboard's P&L Composition: an exit's net is its gross price P/L minus
+    its own fee and its share of the position's opening fee
+    (entry_fee_share, pro-rated by quantity; optional, 0 when absent). The
+    fee total is also split into fees on closed trades, fees on entries
+    whose position is still open (position_open), and anything else.
     """
     exits = [f for f in fills if f["role"] == "Exit" and f["realized_pnl"] is not None]
     volume = sum(f["total"] for f in fills)
     fees = sum(f["fee"] for f in fills)
     realized = sum(f["realized_pnl"] for f in exits)
-    best = max(exits, key=lambda f: f["realized_pnl"]) if exits else None
-    worst = min(exits, key=lambda f: f["realized_pnl"]) if exits else None
+    trade_fees = sum(f["fee"] + (f.get("entry_fee_share") or 0.0) for f in exits)
+    net_by_exit = [(f, f["realized_pnl"] - f["fee"] - (f.get("entry_fee_share") or 0.0)) for f in exits]
+    best = max(net_by_exit, key=lambda x: x[1]) if exits else None
+    worst = min(net_by_exit, key=lambda x: x[1]) if exits else None
+    fees_open = sum(f["fee"] for f in fills if f["role"] == "Entry" and f.get("position_open"))
+    fees_closed = sum(
+        f["fee"] for f in fills
+        if f["role"] == "Exit" or (f["role"] == "Entry" and f.get("has_position") and not f.get("position_open"))
+    )
     largest = max(fills, key=lambda f: f["total"]) if fills else None
 
     series: List[Dict] = []
@@ -92,11 +106,15 @@ def summarize_fills(fills: Sequence[Dict], now: datetime, top_pairs: int = 6) ->
         "volume": volume,
         "fees": fees,
         "fee_rate_pct": fees / volume * 100.0 if volume else None,
-        "realized_pnl": realized,
-        "net_realized_pnl": realized - fees,
-        "profitable_exits_pct": sum(1 for f in exits if f["realized_pnl"] > 0) / len(exits) * 100.0 if exits else None,
-        "best_fill": {"symbol": best["symbol"], "pnl": best["realized_pnl"]} if best else None,
-        "worst_fill": {"symbol": worst["symbol"], "pnl": worst["realized_pnl"]} if worst else None,
+        "gross_realized_pnl": realized,
+        "trade_fees": trade_fees,
+        "realized_pnl": realized - trade_fees,
+        "fees_closed": fees_closed,
+        "fees_open": fees_open,
+        "fees_other": fees - fees_closed - fees_open,
+        "profitable_exits_pct": sum(1 for _, net in net_by_exit if net > 0) / len(exits) * 100.0 if exits else None,
+        "best_fill": {"symbol": best[0]["symbol"], "pnl": best[1]} if best else None,
+        "worst_fill": {"symbol": worst[0]["symbol"], "pnl": worst[1]} if worst else None,
         "largest_fill": largest["total"] if largest else None,
         "avg_fill": volume / len(fills) if fills else None,
         "fills_per_day": len(fills) / days if days else None,

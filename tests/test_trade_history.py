@@ -40,11 +40,12 @@ def test_headline_figures():
     assert s["counts"] == {"all": 4, "buy": 2, "sell": 2, "entry": 2, "exit": 2}
     assert s["volume"] == pytest.approx(606.0)
     assert s["fees"] == pytest.approx(0.3)
-    assert s["realized_pnl"] == pytest.approx(6.0)
-    assert s["net_realized_pnl"] == pytest.approx(5.7)
+    assert s["gross_realized_pnl"] == pytest.approx(6.0)
+    # No entry_fee_share given: only the exits' own fees come off.
+    assert s["realized_pnl"] == pytest.approx(5.85)
     assert s["profitable_exits_pct"] == pytest.approx(50.0)
-    assert s["best_fill"] == {"symbol": "BTCUSDT", "pnl": 10.0}
-    assert s["worst_fill"] == {"symbol": "ETHUSDT", "pnl": -4.0}
+    assert s["best_fill"] == {"symbol": "BTCUSDT", "pnl": pytest.approx(9.9)}
+    assert s["worst_fill"] == {"symbol": "ETHUSDT", "pnl": pytest.approx(-4.05)}
     assert s["largest_fill"] == pytest.approx(210.0)
     assert [p["symbol"] for p in s["pairs"]] == ["BTCUSDT", "ETHUSDT"]
     assert s["top_pair_share_pct"] == pytest.approx(410.0 / 606.0 * 100.0)
@@ -67,3 +68,21 @@ def test_monthly_series_crosses_year_end():
     assert s["series"][0]["time"] == "2026-07-01T00:00:00Z"
     assert s["series"][-1]["time"] == "2027-02-01T00:00:00Z"
     assert len(s["series"]) == 8
+
+
+def test_realised_pnl_is_net_of_both_legs_fees_and_fees_are_split():
+    """Matches the Dashboard's P&L Composition: gross minus the exit fee and
+    the exit's share of the opening fee. Fees split by closed/open position."""
+    fills = [
+        {**fill(fee=0.2), "has_position": True, "position_open": False},                        # closed trade's entry
+        {**fill(side="SELL", role="Exit", fee=0.3, pnl=10.0), "entry_fee_share": 0.2,
+         "has_position": True, "position_open": False},
+        {**fill(symbol="ETHUSDT", fee=0.4), "has_position": True, "position_open": True},       # still open
+        {**fill(symbol="SOLUSDT", fee=0.1)},                                                     # no position
+    ]
+    s = summarize_fills(fills, NOW)
+    assert s["gross_realized_pnl"] == pytest.approx(10.0)
+    assert s["trade_fees"] == pytest.approx(0.5)
+    assert s["realized_pnl"] == pytest.approx(9.5)
+    assert s["fees"] == pytest.approx(1.0)
+    assert (s["fees_closed"], s["fees_open"], s["fees_other"]) == (pytest.approx(0.5), pytest.approx(0.4), pytest.approx(0.1))
