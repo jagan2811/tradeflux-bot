@@ -24,6 +24,7 @@ from analytics.dashboard import summarize_holdings, summarize_monthly_pnl, summa
 from analytics.trade_history import fill_realized_pnl, summarize_fills
 from analytics.order_history import STATUS_GROUPS, slippage_pct, summarize_orders
 from analytics.positions_trend import bucket_ends, build_positions_trend, change_pct
+from analytics import signal_analytics
 from monitoring import anomaly_scanner
 from scripts.reset_local_state_after_exchange_reset import (
     check_exchange_clear, exchange_balance_state, get_table_counts, kill_switch_is_active,
@@ -2068,6 +2069,73 @@ async def get_orders(session: AsyncSession = Depends(get_db_session), bot_id: in
     except Exception as e:
         logger.error(f"Failed to fetch orders: {e}")
         return []
+
+def _signal_filters(
+    range_key: str, date_from: Optional[str], date_to: Optional[str], symbol: Optional[str], strategy: Optional[str],
+    side: Optional[str], conf_min: float, conf_max: float, status: Optional[str], search: Optional[str],
+) -> "signal_analytics.SignalFilters":
+    """Window + filters for Signal Analytics. Ranges are UTC days:
+    TODAY, YESTERDAY, 7D, 30D, 90D, or CUSTOM with date_from/date_to
+    (YYYY-MM-DD, inclusive)."""
+    now = utcnow()
+    midnight = datetime(now.year, now.month, now.day)
+    key = (range_key or "7D").upper()
+    if key == "TODAY":
+        since, until = midnight, now + timedelta(seconds=1)
+    elif key == "YESTERDAY":
+        since, until = midnight - timedelta(days=1), midnight
+    elif key == "CUSTOM":
+        try:
+            since = datetime.strptime(date_from, "%Y-%m-%d") if date_from else midnight - timedelta(days=6)
+            until = (datetime.strptime(date_to, "%Y-%m-%d") + timedelta(days=1)) if date_to else now + timedelta(seconds=1)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Custom dates must be YYYY-MM-DD.")
+        if until <= since:
+            raise HTTPException(status_code=400, detail="The end date must be on or after the start date.")
+    else:
+        days = {"7D": 7, "30D": 30, "90D": 90}.get(key, 7)
+        since, until = now - timedelta(days=days), now + timedelta(seconds=1)
+    return signal_analytics.SignalFilters(
+        since=since, until=until, symbol=(symbol or "").upper() or None, strategy=strategy or None,
+        side=(side or "").upper() or None, conf_min=max(0.0, min(conf_min, 100.0)) / 100.0,
+        conf_max=max(0.0, min(conf_max, 100.0)) / 100.0, status=(status or "").lower() or None, search=search or None,
+    )
+
+
+@app.get("/api/signal-analytics")
+async def get_signal_analytics(
+    session: AsyncSession = Depends(get_db_session),
+    range_key: str = Query("7D", alias="range"),
+    date_from: Optional[str] = Query(None, alias="from"),
+    date_to: Optional[str] = Query(None, alias="to"),
+    symbol: Optional[str] = None, strategy: Optional[str] = None, side: Optional[str] = None,
+    conf_min: float = 0.0, conf_max: float = 100.0, status: Optional[str] = None, search: Optional[str] = None,
+):
+    """
+    Signal Analytics overview: KPIs, a per-coin breakdown and the
+    confidence distribution for every stored signal matching the filters.
+    Aggregation and status rules live in analytics/signal_analytics.py.
+    """
+    f = _signal_filters(range_key, date_from, date_to, symbol, strategy, side, conf_min, conf_max, status, search)
+    data = await signal_analytics.overview(session, f)
+    return {"range": range_key.upper(), "since": f.since.isoformat() + "Z", "until": f.until.isoformat() + "Z", **data}
+
+
+@app.get("/api/signal-analytics/{symbol}")
+async def get_signal_analytics_coin(
+    symbol: str,
+    session: AsyncSession = Depends(get_db_session),
+    range_key: str = Query("7D", alias="range"),
+    date_from: Optional[str] = Query(None, alias="from"),
+    date_to: Optional[str] = Query(None, alias="to"),
+    strategy: Optional[str] = None, side: Optional[str] = None,
+    conf_min: float = 0.0, conf_max: float = 100.0, status: Optional[str] = None,
+    limit: int = 50, offset: int = 0,
+):
+    """One coin's KPIs, signal/confidence trend and signal history (newest first, paginated)."""
+    f = _signal_filters(range_key, date_from, date_to, symbol, strategy, side, conf_min, conf_max, status, None)
+    return await signal_analytics.coin_detail(session, f, limit=max(1, min(limit, 500)), offset=max(0, offset))
+
 
 # Positions tab trend window -> bucket size (seconds).
 _POSITIONS_TREND_RANGES = {"24H": (timedelta(hours=24), 900), "7D": (timedelta(days=7), 7200)}

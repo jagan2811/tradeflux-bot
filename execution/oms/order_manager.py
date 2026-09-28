@@ -1,4 +1,5 @@
 import re
+from dataclasses import dataclass
 from datetime import date
 from typing import Dict, List, Optional, Tuple
 
@@ -41,6 +42,18 @@ def _map_status(raw: Optional[str]) -> Optional[OrderStatus]:
         return None
     return _ACK_STATUS_MAP.get(raw.upper())
 
+
+
+@dataclass
+class EntryOutcome:
+    """
+    What submit_entry did with a signal: an order was created
+    (client_order_id -- whatever happens to it next is tracked on that
+    order), or it was refused before any order existed (blocked_reason).
+    Recorded for Signal Analytics; trading never branches on it.
+    """
+    client_order_id: Optional[str] = None
+    blocked_reason: Optional[str] = None
 
 class OrderManager:
     """
@@ -163,7 +176,7 @@ class OrderManager:
     # ------------------------------------------------------------------
     # Entry
     # ------------------------------------------------------------------
-    async def submit_entry(self, signal: SignalEvent) -> None:
+    async def submit_entry(self, signal: SignalEvent) -> "EntryOutcome":
         symbol, bot_id = signal.symbol, signal.bot_id
         price, qty = signal.suggested_price, signal.suggested_quantity
 
@@ -172,10 +185,10 @@ class OrderManager:
                 f"[{signal.strategy_id}] {symbol}: signal has no valid suggested_price "
                 f"({price!r}) — refusing to fabricate one. Signal dropped."
             )
-            return
+            return EntryOutcome(blocked_reason="invalid signal: no price")
         if not qty or qty <= 0:
             logger.error(f"[{signal.strategy_id}] {symbol}: signal has no valid suggested_quantity. Signal dropped.")
-            return
+            return EntryOutcome(blocked_reason="invalid signal: no quantity")
 
         # Everything from here on mutates order/position state for this
         # (bot_id, symbol) -- held for the whole method (through placing
@@ -186,7 +199,7 @@ class OrderManager:
         async with self._locks.get(bot_id, symbol):
             if not self.position_store.is_flat(bot_id, symbol):
                 logger.debug(f"[{signal.strategy_id}] {symbol}: bot {bot_id} already holds a position; entry ignored.")
-                return
+                return EntryOutcome(blocked_reason="bot already has a position or pending entry")
 
             qty = await self._cap_to_max_quantity(symbol, signal.order_type.value, qty, signal.strategy_id)
 
@@ -201,7 +214,7 @@ class OrderManager:
                 )
             except RiskViolationError as e:
                 logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): {e}")
-                return
+                return EntryOutcome(blocked_reason=f"risk: {e}")
 
             client_order_id = IdempotencyKeyGenerator.generate_client_order_id(
                 strategy_id=signal.strategy_id, symbol=symbol, side=signal.side,
@@ -211,7 +224,7 @@ class OrderManager:
                 repo = TradingRepository(session)
                 if await repo.get_order_by_client_id(client_order_id) is not None:
                     logger.info(f"Duplicate signal suppressed (idempotency key {client_order_id} already exists).")
-                    return
+                    return EntryOutcome(blocked_reason="duplicate signal")
 
                 await repo.create_pending_order({
                     "client_order_id": client_order_id,
@@ -240,6 +253,7 @@ class OrderManager:
 
             logger.info(f"[SIGNAL] {symbol} {signal.side.value} qty={qty} strategy={signal.strategy_id} client_order_id={client_order_id}")
             await self._place_and_track(client_order_id, symbol, signal.side.value, signal.order_type.value, qty)
+            return EntryOutcome(client_order_id=client_order_id)
 
     async def _cap_to_max_quantity(self, symbol: str, order_type: str, qty: float, strategy_id: str) -> float:
         """

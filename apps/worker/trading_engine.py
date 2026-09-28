@@ -25,6 +25,7 @@ from market_data.ingestion.quality_guard import DataQualityGuard
 from market_data.ingestion.aggregator import EventAggregator
 
 from database.repository import TradingRepository
+from database.signal_store import SignalRecorder
 
 from features.feature_engine import FeatureEngine
 from strategies.base_strategy import BaseStrategy
@@ -366,6 +367,10 @@ class TradingEngine:
         )
         # Late-bound to break the constructor cycle kill_switch -> order_manager -> risk_manager -> kill_switch.
         self.kill_switch.attach_order_manager(self.order_manager)
+
+        # Every evaluated signal, batched into the `signals` table for the
+        # Signal Analytics tab (database/signal_store.py).
+        self.signal_recorder = SignalRecorder()
 
         self._http_client: Optional[httpx.AsyncClient] = None
         self._last_tick_broadcast: Dict[str, float] = {}
@@ -1198,15 +1203,18 @@ class TradingEngine:
                             traded = False
                             skip_reason = "short positions disabled"
                         if traded:
-                            await self.order_manager.submit_entry(signal)
+                            outcome = await self.order_manager.submit_entry(signal)
+                            if outcome is not None and outcome.client_order_id:
+                                self.signal_recorder.record(signal, "submitted", client_order_id=outcome.client_order_id)
+                            else:
+                                self.signal_recorder.record(signal, "blocked", skip_reason=outcome.blocked_reason if outcome else None)
                         else:
-                            logger.info(
-                                f"[SIGNAL SKIPPED] {signal.symbol} {signal.side.value} "
-                                + (skip_reason or (
-                                    f"confidence {signal.confidence:.0%} < "
-                                    f"{self.min_signal_confidence:.0%} threshold"
-                                ))
+                            skip_reason = skip_reason or (
+                                f"confidence {signal.confidence:.0%} < "
+                                f"{self.min_signal_confidence:.0%} threshold"
                             )
+                            logger.info(f"[SIGNAL SKIPPED] {signal.symbol} {signal.side.value} {skip_reason}")
+                            self.signal_recorder.record(signal, "skipped", skip_reason=skip_reason)
                         await self._notify_signal(signal, traded)
 
         except DataQualityError as e:
@@ -1263,6 +1271,7 @@ class TradingEngine:
         asyncio.create_task(self._poll_funding_fees())        # ← persists real funding-fee settlements for equity
         asyncio.create_task(self._periodic_naked_position_guard())  # ← re-arms a missing SL/TP leg (D11)
         asyncio.create_task(self._poll_custom_watchlist())   # ← bridges dashboard-added watchlist coins
+        asyncio.create_task(self.signal_recorder.run())       # ← stores signals for Signal Analytics
 
         await self.ws_adapter.connect(self.handle_message)
 
@@ -1325,6 +1334,8 @@ class TradingEngine:
         self.ws_adapter.stop()
         self.aggregator.stop()
         await self.aggregator.flush()
+        self.signal_recorder.is_running = False
+        await self.signal_recorder.flush()
         await self.broker.stop()
         if self._http_client is not None:
             await self._http_client.aclose()

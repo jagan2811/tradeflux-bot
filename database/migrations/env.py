@@ -23,6 +23,7 @@ import database.models.bot
 import database.models.anomaly
 import database.models.funding_fee
 import database.models.engine_roster
+import database.models.signal
 
 config = context.config
 

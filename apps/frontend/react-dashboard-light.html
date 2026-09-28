@@ -140,7 +140,8 @@
             Notes: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>,
             'Goal Board': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 11l3 3L22 4M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11"/>,
             'Trading Analytics': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 3v18h18M7 15l4-4 3 3 5-6"/>,
-            'Portfolio Analytics': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 3.055A9.001 9.001 0 1020.945 13H11V3.055zM20.488 9H15V3.512A9.025 9.025 0 0120.488 9z"/>
+            'Portfolio Analytics': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 3.055A9.001 9.001 0 1020.945 13H11V3.055zM20.488 9H15V3.512A9.025 9.025 0 0120.488 9z"/>,
+            'Signal Analytics': <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M4 21h2m4 0h2m4 0h2"/>
         };
 
         // --- SORTABLE TABLES ---
@@ -393,7 +394,7 @@
                 { title: 'MAIN', items: ['Dashboard', 'Live Signals', 'Notes', 'Goal Board'] },
                 { title: 'MARKETS', items: ['Market Overview'] },
                 { title: 'TRADING', items: ['Bot Center', 'Positions', 'Order History', 'Trade History'] },
-                { title: 'ANALYTICS', items: ['Trading Analytics', 'Portfolio Analytics'] },
+                { title: 'ANALYTICS', items: ['Trading Analytics', 'Portfolio Analytics', 'Signal Analytics'] },
                 { title: 'SYSTEM', items: ['Risk', 'Anomaly Scanner', 'Logs'] }
             ];
             // Below md, this is an off-canvas drawer over the content (fixed,
@@ -6775,6 +6776,486 @@
             );
         };
 
+        // --- SIGNAL ANALYTICS ---
+        // Status of a stored signal (see analytics/signal_analytics.py for how
+        // each is derived from the linked order).
+        const _SIGNAL_STATUS_META = {
+            executed: { label: 'Executed', badge: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 ring-emerald-500/20', color: '#10b981' },
+            skipped:  { label: 'Skipped',  badge: 'bg-slate-500/10 text-slate-600 dark:text-zinc-400 ring-slate-500/20',        color: '#71717a' },
+            blocked:  { label: 'Blocked',  badge: 'bg-amber-500/10 text-amber-700 dark:text-amber-400 ring-amber-500/20',       color: '#f59e0b' },
+            failed:   { label: 'Failed',   badge: 'bg-red-500/10 text-red-700 dark:text-red-400 ring-red-500/20',               color: '#ef4444' },
+            pending:  { label: 'Pending',  badge: 'bg-sky-500/10 text-sky-700 dark:text-sky-400 ring-sky-500/20',               color: '#0ea5e9' },
+        };
+        const _SIGNAL_RANGES = [
+            { value: 'TODAY', label: 'Today' }, { value: 'YESTERDAY', label: 'Yesterday' },
+            { value: '7D', label: 'Last 7 days' }, { value: '30D', label: 'Last 30 days' },
+            { value: '90D', label: 'Last 90 days' }, { value: 'CUSTOM', label: 'Custom range' },
+        ];
+        const _SIGNAL_DEFAULTS = { range: '7D', from: '', to: '', symbol: '', strategy: '', side: 'All', confMin: 0, confMax: 100, status: 'all', search: '' };
+        const fmtSignalPrice = (n) => n == null ? '—' : `$${Number(n).toLocaleString(undefined, { maximumFractionDigits: n >= 100 ? 2 : n >= 1 ? 4 : 6 })}`;
+        const fmtConfPct = (n) => n == null ? '—' : `${Math.round(n)}%`;
+        const confBarTone = (n) => n == null ? 'bg-slate-300' : n >= 85 ? 'bg-sky-500' : n >= 70 ? 'bg-emerald-500' : 'bg-amber-500';
+        const signalQuery = (f, extra = {}) => {
+            const q = new URLSearchParams({ range: f.range, conf_min: f.confMin, conf_max: f.confMax, ...extra });
+            if (f.range === 'CUSTOM') { if (f.from) q.set('from', f.from); if (f.to) q.set('to', f.to); }
+            if (f.strategy) q.set('strategy', f.strategy);
+            if (f.side !== 'All') q.set('side', f.side.toUpperCase());
+            if (f.status !== 'all') q.set('status', f.status);
+            return q;
+        };
+
+        const SignalStatusBadge = ({ status, reason }) => {
+            const meta = _SIGNAL_STATUS_META[status] || _SIGNAL_STATUS_META.pending;
+            return <span title={reason || undefined} className={`inline-flex items-center text-[10px] font-bold px-1.5 py-0.5 rounded-md ring-1 whitespace-nowrap ${meta.badge}`}>{meta.label}</span>;
+        };
+
+        const CoinSignalDrawer = ({ symbol, filters, onClose }) => {
+            const { ComposedChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } = window.Recharts;
+            const [detail, setDetail] = useState(null);
+            const [history, setHistory] = useState([]);
+            const [error, setError] = useState(null);
+            const PAGE = 25;
+
+            const load = async (offset = 0) => {
+                try {
+                    const q = signalQuery(filters, { limit: PAGE, offset });
+                    const res = await fetch(`http://localhost:8000/api/signal-analytics/${symbol}?${q}`);
+                    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
+                    const data = await res.json();
+                    setDetail(data);
+                    setHistory(h => offset === 0 ? data.history : [...h, ...data.history]);
+                    setError(null);
+                } catch (err) {
+                    setError(`Couldn't load ${symbol}: ${err.message}`);
+                }
+            };
+            useEffect(() => { setDetail(null); setHistory([]); load(0); }, [symbol, JSON.stringify(filters)]);
+
+            const k = detail ? detail.kpis : null;
+            const fmtTrend = (iso) => {
+                const d = new Date(iso);
+                return detail && detail.bucket === 'hour'
+                    ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' })
+                    : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
+            };
+            const stat = (label, value, cls = 'text-slate-900 dark:text-white') => (
+                <div className="rounded-xl bg-slate-50 dark:bg-zinc-900/60 border border-slate-100 dark:border-zinc-800 p-3 min-w-0">
+                    <div className="text-[10px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider">{label}</div>
+                    <div className={`text-lg font-black number mt-0.5 truncate ${cls}`}>{value}</div>
+                </div>
+            );
+
+            return (
+                <div className="fixed inset-0 z-[105] flex justify-end" role="dialog" aria-modal="true" aria-labelledby="coin-drawer-title">
+                    <div className="absolute inset-0 bg-black/50" onClick={onClose}></div>
+                    <div className="relative w-full max-w-2xl h-full overflow-y-auto bg-white dark:bg-zinc-950 border-l border-slate-200 dark:border-zinc-800 shadow-2xl p-5 space-y-5">
+                        <div className="flex items-start justify-between gap-3">
+                            <div className="flex items-center gap-3">
+                                <CoinAvatar symbol={symbol} size="w-11 h-11 text-[11px]" />
+                                <div>
+                                    <h2 id="coin-drawer-title" className="text-lg font-black text-slate-900 dark:text-white">{symbol}</h2>
+                                    <div className="text-xs text-slate-500 dark:text-zinc-400">Coin signal details · {(_SIGNAL_RANGES.find(r => r.value === filters.range) || {}).label}</div>
+                                </div>
+                            </div>
+                            <button type="button" onClick={onClose} aria-label="Close details" className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-zinc-800">
+                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                            </button>
+                        </div>
+
+                        {error && <div className="text-sm text-red-600 dark:text-red-400">{error}</div>}
+                        {!k && !error && <div className="py-16 text-center text-sm text-slate-500">Loading...</div>}
+                        {k && (
+                            <>
+                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                                    {stat('Signals', k.total.toLocaleString())}
+                                    {stat('Conversion', k.conversion_pct != null ? `${k.conversion_pct.toFixed(1)}%` : '—', 'text-emerald-600 dark:text-emerald-400')}
+                                    {stat('Avg conf.', fmtConfPct(k.avg_confidence))}
+                                    {stat('Range', `${fmtConfPct(k.min_confidence)}–${fmtConfPct(k.max_confidence)}`)}
+                                </div>
+                                <div className="space-y-3">
+                                    <div>
+                                        <div className="flex justify-between text-xs font-bold mb-1"><span className="text-emerald-600 dark:text-emerald-400">Buy {k.buy}</span><span className="text-red-600 dark:text-red-400">Sell {k.sell}</span></div>
+                                        <div className="flex h-2 rounded-full overflow-hidden bg-slate-200 dark:bg-zinc-800">
+                                            <div className="bg-emerald-500" style={{ width: `${k.total ? k.buy / k.total * 100 : 0}%` }}></div>
+                                            <div className="bg-red-500" style={{ width: `${k.total ? k.sell / k.total * 100 : 0}%` }}></div>
+                                        </div>
+                                    </div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                        {Object.entries(_SIGNAL_STATUS_META).map(([key, meta]) => (
+                                            <span key={key} className={`text-[11px] font-bold px-2 py-1 rounded-lg ring-1 ${meta.badge}`}>{meta.label} <span className="number">{k[key]}</span></span>
+                                        ))}
+                                    </div>
+                                </div>
+                                <div>
+                                    <div className="text-xs font-bold text-slate-700 dark:text-zinc-300 mb-2">Signals and average confidence per {detail.bucket}</div>
+                                    <div className="h-[170px]">
+                                        {detail.trend.length ? (
+                                            <ResponsiveContainer width="100%" height="100%">
+                                                <ComposedChart data={detail.trend} margin={{ top: 4, right: 0, left: -12, bottom: 0 }}>
+                                                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(113,113,122,0.2)" />
+                                                    <XAxis dataKey="time" tickFormatter={fmtTrend} tick={{ fontSize: 10, fill: '#71717a' }} tickLine={false} axisLine={false} minTickGap={24} />
+                                                    <YAxis yAxisId="n" allowDecimals={false} tick={{ fontSize: 10, fill: '#71717a' }} tickLine={false} axisLine={false} />
+                                                    <YAxis yAxisId="c" orientation="right" domain={[0, 100]} tick={{ fontSize: 10, fill: '#71717a' }} tickLine={false} axisLine={false} tickFormatter={(v) => `${v}%`} width={34} />
+                                                    <Tooltip content={<AnalyticsChartTooltip render={(p) => `${fmtTrend(p.time)} · ${p.count} signals · ${p.executed} executed · ${fmtConfPct(p.avg_confidence)} avg`} />} />
+                                                    <Bar yAxisId="n" dataKey="count" fill="#6366f1" radius={[3, 3, 0, 0]} isAnimationActive={false} />
+                                                    <Bar yAxisId="n" dataKey="executed" fill="#10b981" radius={[3, 3, 0, 0]} isAnimationActive={false} />
+                                                    <Line yAxisId="c" type="monotone" dataKey="avg_confidence" stroke="#0ea5e9" strokeWidth={2} dot={false} isAnimationActive={false} />
+                                                </ComposedChart>
+                                            </ResponsiveContainer>
+                                        ) : <div className="h-full flex items-center justify-center text-sm text-slate-500">No signals in this range.</div>}
+                                    </div>
+                                    <div className="flex gap-4 mt-1 text-[10px] text-slate-500 dark:text-zinc-500">
+                                        <span><span className="inline-block w-2 h-2 rounded-sm bg-indigo-500 mr-1"></span>Signals</span>
+                                        <span><span className="inline-block w-2 h-2 rounded-sm bg-emerald-500 mr-1"></span>Executed</span>
+                                        <span><span className="inline-block w-2 h-0.5 bg-sky-500 mr-1 align-middle"></span>Avg confidence</span>
+                                    </div>
+                                </div>
+                                <div>
+                                    <div className="text-xs font-bold text-slate-700 dark:text-zinc-300 mb-2">Signal history <span className="text-slate-400 dark:text-zinc-500 font-normal">· newest first · {history.length} of {detail.history_total}</span></div>
+                                    <div className="rounded-xl border border-slate-200 dark:border-zinc-800 overflow-x-auto">
+                                        <table className="w-full min-w-[560px] text-xs">
+                                            <thead className="bg-slate-50 dark:bg-zinc-900/80">
+                                                <tr className="text-[10px] uppercase tracking-wider text-slate-400 dark:text-zinc-500">
+                                                    {['Time (UTC)', 'Side', 'Conf.', 'Entry', 'TP / SL', 'Status', 'Trade'].map((h, i) => <th key={h} className={`py-2 px-2.5 font-bold ${i >= 2 && i <= 4 ? 'text-right' : 'text-left'}`}>{h}</th>)}
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {history.map(h => (
+                                                    <tr key={h.id} className="border-t border-slate-100 dark:border-zinc-800/70">
+                                                        <td className="py-2 px-2.5 number whitespace-nowrap text-slate-600 dark:text-zinc-400" title={h.strategy}>{new Date(h.time).toLocaleString(undefined, { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' })}</td>
+                                                        <td className={`py-2 px-2.5 font-black ${h.side === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>{h.side}</td>
+                                                        <td className="py-2 px-2.5 text-right number font-bold text-slate-900 dark:text-white">{fmtConfPct(h.confidence)}</td>
+                                                        <td className="py-2 px-2.5 text-right number text-slate-700 dark:text-zinc-300">{fmtSignalPrice(h.entry)}</td>
+                                                        <td className="py-2 px-2.5 text-right number whitespace-nowrap"><span className="text-emerald-600 dark:text-emerald-400">{fmtSignalPrice(h.take_profit)}</span> <span className="text-slate-400">/</span> <span className="text-red-600 dark:text-red-400">{fmtSignalPrice(h.stop_loss)}</span></td>
+                                                        <td className="py-2 px-2.5">
+                                                            <SignalStatusBadge status={h.status} reason={h.reason} />
+                                                            {h.reason && <div className="text-[10px] text-slate-500 dark:text-zinc-500 mt-0.5 max-w-[11rem] truncate" title={h.reason}>{h.reason}</div>}
+                                                        </td>
+                                                        <td className="py-2 px-2.5 number text-slate-600 dark:text-zinc-400 whitespace-nowrap">{h.trade_id ? `#${h.trade_id}` : '—'}</td>
+                                                    </tr>
+                                                ))}
+                                                {history.length === 0 && <tr><td colSpan={7} className="py-6 text-center text-slate-500">No signals in this range.</td></tr>}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                    {history.length < detail.history_total && (
+                                        <button type="button" onClick={() => load(history.length)} className="mt-2 w-full py-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800">Load more</button>
+                                    )}
+                                </div>
+                            </>
+                        )}
+                    </div>
+                </div>
+            );
+        };
+
+        const TabSignalAnalytics = () => {
+            const { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } = window.Recharts;
+            const [filters, setFilters] = useState(_SIGNAL_DEFAULTS);
+            const [searchInput, setSearchInput] = useState('');
+            const [data, setData] = useState(null);
+            const [error, setError] = useState(null);
+            const [loading, setLoading] = useState(true);
+            const [drawer, setDrawer] = useState(null);
+            const [page, setPage] = useState(1);
+            const [pageSize, setPageSize] = useState(25);
+            const set = (patch) => setFilters(f => ({ ...f, ...patch }));
+
+            // Search is typed freely but only queried after a short pause.
+            useEffect(() => {
+                const t = setTimeout(() => set({ search: searchInput.trim() }), 300);
+                return () => clearTimeout(t);
+            }, [searchInput]);
+
+            const load = async () => {
+                setLoading(true);
+                try {
+                    const q = signalQuery(filters);
+                    if (filters.symbol) q.set('symbol', filters.symbol);
+                    if (filters.search) q.set('search', filters.search);
+                    const res = await fetch(`http://localhost:8000/api/signal-analytics?${q}`);
+                    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
+                    setData(await res.json());
+                    setError(null);
+                } catch (err) {
+                    setError(`Couldn't load signal analytics: ${err.message}`);
+                } finally {
+                    setLoading(false);
+                }
+            };
+            useEffect(() => {
+                if (filters.range === 'CUSTOM' && (!filters.from || !filters.to)) return;
+                load();
+                setPage(1);
+                const interval = setInterval(load, 60000);
+                return () => clearInterval(interval);
+            }, [JSON.stringify(filters)]);
+            useEffect(() => {
+                const onKey = (e) => { if (e.key === 'Escape') setDrawer(null); };
+                window.addEventListener('keydown', onKey);
+                return () => window.removeEventListener('keydown', onKey);
+            }, []);
+
+            const k = data ? data.kpis : null;
+            const coins = data ? data.coins : _NO_ROWS;
+            const sort = useTableSort(coins, {
+                symbol:   { get: c => c.symbol, type: 'text' },
+                total:    { get: c => c.total },
+                buy:      { get: c => c.buy },
+                sell:     { get: c => c.sell },
+                avg:      { get: c => c.avg_confidence },
+                min:      { get: c => c.min_confidence },
+                max:      { get: c => c.max_confidence },
+                executed: { get: c => c.executed },
+                skipped:  { get: c => c.skipped },
+                blocked:  { get: c => c.blocked },
+                failed:   { get: c => c.failed },
+                conv:     { get: c => c.conversion_pct },
+            });
+            const totalPages = Math.max(1, Math.ceil(sort.sorted.length / pageSize));
+            const current = Math.min(page, totalPages);
+            const rows = sort.sorted.slice((current - 1) * pageSize, current * pageSize);
+
+            const top = coins.filter(c => c.total > 0).slice(0, 10).map(c => ({ ...c, name: baseAsset(c.symbol).replace(/^1000/, ''), notExecuted: c.total - c.executed }));
+            const byConfidence = [...top].sort((a, b) => (b.avg_confidence || 0) - (a.avg_confidence || 0));
+            const pickCoin = (entry) => entry && entry.symbol && set({ symbol: entry.symbol });
+
+            const exportCsv = () => {
+                const header = ['Coin', 'Total Signals', 'Buy', 'Sell', 'Avg Confidence %', 'Min Confidence %', 'Max Confidence %', 'Executed', 'Skipped', 'Blocked', 'Failed', 'Pending', 'Conversion %'];
+                const lines = sort.sorted.map(c => [c.symbol, c.total, c.buy, c.sell, c.avg_confidence, c.min_confidence, c.max_confidence, c.executed, c.skipped, c.blocked, c.failed, c.pending, c.conversion_pct].join(','));
+                const blob = new Blob([[header.join(','), ...lines].join('\n')], { type: 'text/csv' });
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = `signal-analytics-${filters.range.toLowerCase()}.csv`;
+                a.click();
+                URL.revokeObjectURL(a.href);
+            };
+
+            const isDefault = JSON.stringify({ ...filters, search: searchInput }) === JSON.stringify(_SIGNAL_DEFAULTS);
+            const firstSignal = data && data.first_signal_at ? new Date(data.first_signal_at) : null;
+            const startsBeforeHistory = data && firstSignal && new Date(data.since) < firstSignal;
+
+            const kpi = (label, value, sub, iconPath, iconClass, valueClass = 'text-slate-900 dark:text-white') => (
+                <div className="panel rounded-2xl p-4 flex flex-col gap-2 min-w-0">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${iconClass}`}>
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={iconPath}/></svg>
+                        </div>
+                        <div className="text-xs font-bold text-slate-500 dark:text-zinc-400 truncate">{label}</div>
+                    </div>
+                    <div className={`text-xl font-black number whitespace-nowrap ${valueClass}`}>{value}</div>
+                    <div className="text-[11px] font-bold text-slate-500 dark:text-zinc-400 truncate -mt-1">{sub}</div>
+                </div>
+            );
+            const chartCard = (title, subtitle, body) => (
+                <div className="panel rounded-2xl p-4 flex flex-col min-w-0">
+                    <div className="text-sm font-black text-slate-900 dark:text-white">{title}</div>
+                    <div className="text-[11px] text-slate-500 dark:text-zinc-500 mb-2">{subtitle}</div>
+                    <div className="h-[230px]">{body}</div>
+                </div>
+            );
+            const emptyChart = <div className="h-full flex items-center justify-center text-sm text-slate-500 dark:text-zinc-500">{loading ? 'Loading...' : 'No signals match these filters.'}</div>;
+            const axisTick = { fontSize: 10, fill: '#71717a' };
+            const th = 'py-2.5 px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-zinc-500 whitespace-nowrap';
+
+            return (
+                <div className="space-y-5 pb-5">
+                    <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+                        <div>
+                            <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">Signal Analytics</h1>
+                            <p className="text-sm text-slate-500 dark:text-zinc-400 mt-1">Signal volume, confidence and trade conversion for every coin.</p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                            <button type="button" onClick={load} title="Refresh analytics" aria-label="Refresh analytics"
+                                className="w-9 h-9 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#121214] flex items-center justify-center text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white">
+                                <svg className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+                            </button>
+                            <button type="button" onClick={exportCsv} disabled={!coins.length}
+                                className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#121214] text-sm font-bold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-900 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2">
+                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
+                                Export CSV
+                            </button>
+                        </div>
+                    </div>
+
+                    <div className="panel rounded-2xl p-3 flex flex-wrap items-center gap-2">
+                        <ThemedSelect value={filters.range} onChange={(v) => set({ range: v })} className="text-sm" options={_SIGNAL_RANGES} />
+                        {filters.range === 'CUSTOM' && (
+                            <>
+                                <input id="signals-from" type="date" aria-label="From date" value={filters.from} max={filters.to || undefined} onChange={e => set({ from: e.target.value })}
+                                    className="bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 rounded-xl px-3 py-1.5 text-sm text-slate-900 dark:text-white [color-scheme:light] dark:[color-scheme:dark]" />
+                                <span className="text-xs text-slate-400">to</span>
+                                <input id="signals-to" type="date" aria-label="To date" value={filters.to} min={filters.from || undefined} onChange={e => set({ to: e.target.value })}
+                                    className="bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 rounded-xl px-3 py-1.5 text-sm text-slate-900 dark:text-white [color-scheme:light] dark:[color-scheme:dark]" />
+                            </>
+                        )}
+                        <ThemedSelect value={filters.symbol} onChange={(v) => set({ symbol: v })} className="text-sm"
+                            options={[{ value: '', label: 'All coins' }, ...((data && data.options.symbols) || []).map(s => ({ value: s, label: s }))]} />
+                        <ThemedSelect value={filters.strategy} onChange={(v) => set({ strategy: v })} className="text-sm"
+                            options={[{ value: '', label: 'All strategies' }, ...((data && data.options.strategies) || []).map(s => ({ value: s, label: s }))]} />
+                        <SegmentedControl options={['All', 'Buy', 'Sell']} value={filters.side} onChange={(v) => set({ side: v })} size="sm" />
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-slate-500 dark:text-zinc-400">
+                            Confidence
+                            <ThemedSelect value={String(filters.confMin)} onChange={(v) => set({ confMin: Number(v) })} className="text-sm"
+                                options={[0, 50, 60, 70, 80, 90].filter(v => v < filters.confMax).map(v => ({ value: String(v), label: `${v}%` }))} />
+                            –
+                            <ThemedSelect value={String(filters.confMax)} onChange={(v) => set({ confMax: Number(v) })} className="text-sm"
+                                options={[50, 60, 70, 80, 90, 100].filter(v => v > filters.confMin).map(v => ({ value: String(v), label: `${v}%` }))} />
+                        </div>
+                        <ThemedSelect value={filters.status} onChange={(v) => set({ status: v })} className="text-sm"
+                            options={[{ value: 'all', label: 'All statuses' }, ...Object.entries(_SIGNAL_STATUS_META).map(([value, m]) => ({ value, label: m.label }))]} />
+                        <div className="relative flex-1 min-w-[10rem]">
+                            <svg className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
+                            <input id="signal-analytics-search" type="text" placeholder="Search coin..." value={searchInput} onChange={e => setSearchInput(e.target.value)}
+                                className="w-full bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 rounded-xl pl-9 pr-3 py-1.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 outline-none focus:border-emerald-500" />
+                        </div>
+                        <button type="button" onClick={() => { setFilters(_SIGNAL_DEFAULTS); setSearchInput(''); }} disabled={isDefault}
+                            className="px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed">Reset</button>
+                    </div>
+
+                    {error && <div className="rounded-xl border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-4 py-3 text-sm text-red-700 dark:text-red-400">{error}</div>}
+                    {startsBeforeHistory && (
+                        <div className="rounded-xl border border-sky-200 dark:border-sky-500/30 bg-sky-50 dark:bg-sky-500/10 px-4 py-2.5 text-xs text-sky-800 dark:text-sky-300">
+                            Signal history starts {firstSignal.toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' })} UTC, when recording began, so this range only covers part of the selected period.
+                        </div>
+                    )}
+
+                    <div className="grid grid-cols-2 md:grid-cols-3 2xl:grid-cols-6 gap-4">
+                        {kpi('Total signals', k ? k.total.toLocaleString() : '—', k ? `${k.buy} buy · ${k.sell} sell` : ' ',
+                            'M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0',
+                            'bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400')}
+                        {kpi('Unique coins', k ? k.coins : '—', data && data.options ? `${data.options.symbols.length} in this period` : ' ',
+                            'M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4',
+                            'bg-sky-50 dark:bg-sky-500/10 text-sky-600 dark:text-sky-400')}
+                        {kpi('Avg confidence', k ? fmtConfPct(k.avg_confidence) : '—', k && k.total ? `min ${fmtConfPct(k.min_confidence)} · max ${fmtConfPct(k.max_confidence)}` : ' ',
+                            'M13 10V3L4 14h7v7l9-11h-7z', 'bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400')}
+                        {kpi('Trades executed', k ? k.executed.toLocaleString() : '—', k ? `${k.pending} pending` : ' ',
+                            'M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z', 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400', 'text-emerald-600 dark:text-emerald-400')}
+                        {kpi('Conversion rate', k && k.conversion_pct != null ? `${k.conversion_pct.toFixed(1)}%` : '—', 'executed ÷ signals',
+                            'M13 7h8m0 0v8m0-8l-8 8-4-4-6 6', 'bg-violet-50 dark:bg-violet-500/10 text-violet-600 dark:text-violet-400')}
+                        {kpi('Skipped signals', k ? k.skipped.toLocaleString() : '—', k ? `${k.blocked} blocked · ${k.failed} failed` : ' ',
+                            'M18.364 18.364A9 9 0 005.636 5.636m12.728 12.728A9 9 0 015.636 5.636m12.728 12.728L5.636 5.636',
+                            'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400')}
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-4 gap-4">
+                        {chartCard('Signals by coin', 'Top 10 · click a bar to filter', top.length ? (
+                            <ResponsiveContainer width="100%" height="100%">
+                                <BarChart data={top} layout="vertical" margin={{ top: 0, right: 16, left: 0, bottom: 0 }}>
+                                    <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="rgba(113,113,122,0.2)" />
+                                    <XAxis type="number" allowDecimals={false} tick={axisTick} tickLine={false} axisLine={false} />
+                                    <YAxis type="category" dataKey="name" tick={axisTick} tickLine={false} axisLine={false} width={52} interval={0} />
+                                    <Tooltip cursor={{ fill: 'rgba(113,113,122,0.1)' }} content={<AnalyticsChartTooltip render={(c) => `${c.symbol}: ${c.total} signals`} />} />
+                                    <Bar dataKey="total" fill="#6366f1" radius={[0, 3, 3, 0]} onClick={pickCoin} className="cursor-pointer" isAnimationActive={false} />
+                                </BarChart>
+                            </ResponsiveContainer>
+                        ) : emptyChart)}
+                        {chartCard('Average confidence by coin', 'Same 10 coins, highest first', byConfidence.length ? (
+                            <ResponsiveContainer width="100%" height="100%">
+                                <BarChart data={byConfidence} layout="vertical" margin={{ top: 0, right: 16, left: 0, bottom: 0 }}>
+                                    <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="rgba(113,113,122,0.2)" />
+                                    <XAxis type="number" domain={[0, 100]} tick={axisTick} tickLine={false} axisLine={false} tickFormatter={(v) => `${v}%`} />
+                                    <YAxis type="category" dataKey="name" tick={axisTick} tickLine={false} axisLine={false} width={52} interval={0} />
+                                    <Tooltip cursor={{ fill: 'rgba(113,113,122,0.1)' }} content={<AnalyticsChartTooltip render={(c) => `${c.symbol}: ${fmtConfPct(c.avg_confidence)} avg (${fmtConfPct(c.min_confidence)}–${fmtConfPct(c.max_confidence)})`} />} />
+                                    <Bar dataKey="avg_confidence" radius={[0, 3, 3, 0]} onClick={pickCoin} className="cursor-pointer" isAnimationActive={false}>
+                                        {byConfidence.map(c => <Cell key={c.symbol} fill={c.avg_confidence >= 85 ? '#0ea5e9' : c.avg_confidence >= 70 ? '#10b981' : '#f59e0b'} />)}
+                                    </Bar>
+                                </BarChart>
+                            </ResponsiveContainer>
+                        ) : emptyChart)}
+                        {chartCard('Signals vs executed', 'Executed (green) out of all signals', top.length ? (
+                            <ResponsiveContainer width="100%" height="100%">
+                                <BarChart data={top} layout="vertical" margin={{ top: 0, right: 16, left: 0, bottom: 0 }}>
+                                    <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="rgba(113,113,122,0.2)" />
+                                    <XAxis type="number" allowDecimals={false} tick={axisTick} tickLine={false} axisLine={false} />
+                                    <YAxis type="category" dataKey="name" tick={axisTick} tickLine={false} axisLine={false} width={52} interval={0} />
+                                    <Tooltip cursor={{ fill: 'rgba(113,113,122,0.1)' }} content={<AnalyticsChartTooltip render={(c) => `${c.symbol}: ${c.executed} of ${c.total} executed (${c.conversion_pct != null ? c.conversion_pct.toFixed(1) : 0}%)`} />} />
+                                    <Bar dataKey="executed" stackId="s" fill="#10b981" onClick={pickCoin} className="cursor-pointer" isAnimationActive={false} />
+                                    <Bar dataKey="notExecuted" stackId="s" fill="rgba(113,113,122,0.35)" radius={[0, 3, 3, 0]} onClick={pickCoin} className="cursor-pointer" isAnimationActive={false} />
+                                </BarChart>
+                            </ResponsiveContainer>
+                        ) : emptyChart)}
+                        {chartCard('Confidence distribution', 'Signals per confidence range', k && k.total ? (
+                            <ResponsiveContainer width="100%" height="100%">
+                                <BarChart data={data.distribution} margin={{ top: 4, right: 4, left: -16, bottom: 0 }}>
+                                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(113,113,122,0.2)" />
+                                    <XAxis dataKey="label" tick={{ fontSize: 9, fill: '#71717a' }} tickLine={false} axisLine={false} interval={0} />
+                                    <YAxis allowDecimals={false} tick={axisTick} tickLine={false} axisLine={false} />
+                                    <Tooltip cursor={{ fill: 'rgba(113,113,122,0.1)' }} content={<AnalyticsChartTooltip render={(d) => `${d.label}: ${d.count} signals · ${d.executed} executed`} />} />
+                                    <Bar dataKey="count" radius={[3, 3, 0, 0]} isAnimationActive={false}>
+                                        {data.distribution.map((d, i) => <Cell key={d.label} fill={i < 3 ? '#f59e0b' : i < 4 ? '#10b981' : '#0ea5e9'} />)}
+                                    </Bar>
+                                </BarChart>
+                            </ResponsiveContainer>
+                        ) : emptyChart)}
+                    </div>
+
+                    <div className="panel rounded-2xl overflow-hidden">
+                        <div className="overflow-x-auto">
+                            <table className="w-full min-w-[1080px]">
+                                <thead className="bg-slate-50/95 dark:bg-zinc-900/95">
+                                    <tr className="border-b border-slate-200 dark:border-zinc-800">
+                                        <SortHeader as="th" label="Coin" sortKey="symbol" className={th} {...sort} />
+                                        <SortHeader as="th" label="Signals" sortKey="total" align="right" className={th} {...sort} />
+                                        <SortHeader as="th" label="Buy" sortKey="buy" align="right" className={th} {...sort} />
+                                        <SortHeader as="th" label="Sell" sortKey="sell" align="right" className={th} {...sort} />
+                                        <SortHeader as="th" label="Avg conf." sortKey="avg" align="right" className={th} {...sort} />
+                                        <SortHeader as="th" label="Min" sortKey="min" align="right" className={th} {...sort} />
+                                        <SortHeader as="th" label="Max" sortKey="max" align="right" className={th} {...sort} />
+                                        <SortHeader as="th" label="Executed" sortKey="executed" align="right" className={th} {...sort} />
+                                        <SortHeader as="th" label="Skipped" sortKey="skipped" align="right" className={th} {...sort} />
+                                        <SortHeader as="th" label="Blocked" sortKey="blocked" align="right" className={th} {...sort} />
+                                        <SortHeader as="th" label="Failed" sortKey="failed" align="right" className={th} {...sort} />
+                                        <SortHeader as="th" label="Conversion" sortKey="conv" align="right" className={th} {...sort} />
+                                        <th className={`${th} text-right`}><span className="sr-only">Details</span></th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {rows.map(c => (
+                                        <tr key={c.symbol} onClick={() => setDrawer(c.symbol)} className="border-b border-slate-100 dark:border-zinc-800/70 hover:bg-slate-50 dark:hover:bg-zinc-900/60 cursor-pointer transition-colors">
+                                            <td className="py-2.5 px-3"><div className="flex items-center gap-2.5"><CoinAvatar symbol={c.symbol} size="w-7 h-7 text-[9px]" /><span className="text-sm font-black text-slate-900 dark:text-white">{c.symbol}</span></div></td>
+                                            <td className="py-2.5 px-3 text-right number text-sm font-bold text-slate-900 dark:text-white">{c.total.toLocaleString()}</td>
+                                            <td className="py-2.5 px-3 text-right number text-sm text-emerald-600 dark:text-emerald-400">{c.buy}</td>
+                                            <td className="py-2.5 px-3 text-right number text-sm text-red-600 dark:text-red-400">{c.sell}</td>
+                                            <td className="py-2.5 px-3">
+                                                <div className="flex items-center justify-end gap-2">
+                                                    <span className="number text-sm font-bold text-slate-900 dark:text-white">{fmtConfPct(c.avg_confidence)}</span>
+                                                    <div className="w-14 h-1.5 rounded-full bg-slate-200 dark:bg-zinc-800 overflow-hidden"><div className={`h-full rounded-full ${confBarTone(c.avg_confidence)}`} style={{ width: `${c.avg_confidence || 0}%` }}></div></div>
+                                                </div>
+                                            </td>
+                                            <td className="py-2.5 px-3 text-right number text-sm text-slate-500 dark:text-zinc-400">{fmtConfPct(c.min_confidence)}</td>
+                                            <td className="py-2.5 px-3 text-right number text-sm text-slate-500 dark:text-zinc-400">{fmtConfPct(c.max_confidence)}</td>
+                                            <td className="py-2.5 px-3 text-right number text-sm font-bold text-emerald-600 dark:text-emerald-400">{c.executed}</td>
+                                            <td className="py-2.5 px-3 text-right number text-sm text-slate-600 dark:text-zinc-300">{c.skipped}</td>
+                                            <td className="py-2.5 px-3 text-right number text-sm text-amber-600 dark:text-amber-400">{c.blocked}</td>
+                                            <td className="py-2.5 px-3 text-right number text-sm text-red-600 dark:text-red-400">{c.failed}</td>
+                                            <td className="py-2.5 px-3 text-right">
+                                                <span className={`text-[11px] font-bold number px-2 py-0.5 rounded-md ring-1 ${c.conversion_pct == null || c.conversion_pct === 0 ? 'bg-slate-500/10 text-slate-500 dark:text-zinc-400 ring-slate-500/20' : c.conversion_pct >= 10 ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 ring-emerald-500/20' : 'bg-amber-500/10 text-amber-700 dark:text-amber-400 ring-amber-500/20'}`}>
+                                                    {c.conversion_pct != null ? `${c.conversion_pct.toFixed(1)}%` : '—'}
+                                                </span>
+                                            </td>
+                                            <td className="py-2.5 px-3 text-right">
+                                                <button type="button" onClick={(e) => { e.stopPropagation(); setDrawer(c.symbol); }} className="text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap">Details ›</button>
+                                            </td>
+                                        </tr>
+                                    ))}
+                                    {!rows.length && <tr><td colSpan={13} className="py-12 text-center text-sm text-slate-500 dark:text-zinc-500">{loading ? 'Loading...' : 'No signals match these filters yet.'}</td></tr>}
+                                </tbody>
+                            </table>
+                        </div>
+                        {coins.length > 0 && (
+                            <div className="px-4 pb-4">
+                                <TablePagination page={current} pageSize={pageSize} total={coins.length} noun="coins" onPage={setPage}
+                                    onPageSize={(n) => { setPageSize(n); setPage(1); }} sizes={[10, 25, 50, 100]} />
+                            </div>
+                        )}
+                    </div>
+
+                    {drawer && <CoinSignalDrawer symbol={drawer} filters={filters} onClose={() => setDrawer(null)} />}
+                </div>
+            );
+        };
+
         const TabAnalytics = ({ showToast }) => {
             const { BarChart, Bar, Cell, LabelList, ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine } = window.Recharts;
             const [period, setPeriod] = useState('all');
@@ -8088,6 +8569,7 @@
                     case 'Goal Board': return <TabGoalBoard showToast={showToast} />;
                     case 'Trading Analytics': return <TabAnalytics showToast={showToast} />;
                     case 'Portfolio Analytics': return <TabPortfolioAnalytics showToast={showToast} />;
+                    case 'Signal Analytics': return <TabSignalAnalytics />;
                     default:          return <TabDashboard prices={prices} priceChanges={priceChanges} customSymbols={customWatchlistSymbols} onNavigate={setActiveTab} />;
                 }
             };
@@ -8112,7 +8594,7 @@
                         />
                         <main className="flex-1 overflow-y-auto p-4 lg:p-6 no-scrollbar relative">
                             <div className="max-w-[1600px] mx-auto h-full flex flex-col">
-                                {!['Market Overview', 'Live Signals', 'Bot Center', 'Positions', 'Order History', 'Trade History', 'Anomaly Scanner', 'Trading Analytics', 'Portfolio Analytics'].includes(activeTab) && (
+                                {!['Market Overview', 'Live Signals', 'Bot Center', 'Positions', 'Order History', 'Trade History', 'Anomaly Scanner', 'Trading Analytics', 'Portfolio Analytics', 'Signal Analytics'].includes(activeTab) && (
                                     <div className="flex items-center justify-between mb-5">
                                         <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">{activeTab}</h1>
                                     </div>
