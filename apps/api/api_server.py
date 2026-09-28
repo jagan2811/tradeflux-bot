@@ -23,6 +23,7 @@ from analytics.portfolio_analytics import build_daily_series, compute_portfolio_
 from analytics.dashboard import summarize_holdings, summarize_monthly_pnl, summarize_pnl_composition
 from analytics.trade_history import fill_realized_pnl, summarize_fills
 from analytics.order_history import STATUS_GROUPS, slippage_pct, summarize_orders
+from analytics.positions_trend import bucket_ends, build_positions_trend, change_pct
 from monitoring import anomaly_scanner
 from scripts.reset_local_state_after_exchange_reset import (
     check_exchange_clear, exchange_balance_state, get_table_counts, kill_switch_is_active,
@@ -2067,6 +2068,81 @@ async def get_orders(session: AsyncSession = Depends(get_db_session), bot_id: in
     except Exception as e:
         logger.error(f"Failed to fetch orders: {e}")
         return []
+
+# Positions tab trend window -> bucket size (seconds).
+_POSITIONS_TREND_RANGES = {"24H": (timedelta(hours=24), 900), "7D": (timedelta(days=7), 7200)}
+
+
+@app.get("/api/positions/trend")
+async def get_positions_trend(
+    session: AsyncSession = Depends(get_db_session),
+    range_key: str = Query("24H", alias="range"),
+):
+    """
+    Open-position count, notional and combined unrealized P/L over the last
+    24 hours (15-minute buckets) or 7 days (2-hour buckets), rebuilt from
+    position open/close times and 1-minute candle closes -- for the
+    Positions tab's trend chart and KPI sparklines. Also reports how many
+    positions opened in the window. The math is in analytics/positions_trend.py.
+    """
+    range_key = range_key.upper() if range_key.upper() in _POSITIONS_TREND_RANGES else "24H"
+    span, step = _POSITIONS_TREND_RANGES[range_key]
+    now = utcnow()
+    since = now - span
+
+    rows = (await session.execute(text("""
+        SELECT p.symbol, p.side, p.avg_entry_price, p.opened_at, p.closed_at,
+               COALESCE(entry.qty, p.size) AS size
+        FROM positions p
+        LEFT JOIN LATERAL (
+            SELECT SUM(e.filled_quantity) AS qty FROM order_executions e
+            WHERE e.position_id = p.id AND e.leg = 'ENTRY' AND e.status = 'FILLED'
+        ) entry ON TRUE
+        WHERE p.opened_at IS NOT NULL AND p.opened_at <= :now
+          AND (p.closed_at IS NULL OR p.closed_at > :since)
+          AND CAST(p.status AS TEXT) IN ('OPEN', 'CLOSED')
+    """), {"now": now, "since": since})).mappings().fetchall()
+    positions = [{
+        "symbol": r["symbol"], "side": r["side"].value if hasattr(r["side"], "value") else r["side"],
+        "size": float(r["size"] or 0.0), "entry": float(r["avg_entry_price"]),
+        "opened_at": r["opened_at"], "closed_at": r["closed_at"],
+    } for r in rows]
+    symbols = sorted({p["symbol"] for p in positions})
+
+    buckets = bucket_ends(since, now, step)
+    closes: dict = {}
+    initial: dict = {}
+    if symbols:
+        # Last close in each bucket; a candle's timestamp is its close time,
+        # so it belongs to the bucket ending at or after it.
+        for r in (await session.execute(text("""
+            SELECT DISTINCT ON (symbol, b) symbol, b, close FROM (
+                SELECT symbol, close, timestamp,
+                       CEIL(EXTRACT(EPOCH FROM timestamp) / :step) AS b
+                FROM candlesticks
+                WHERE symbol = ANY(:symbols) AND timestamp > :since AND timestamp <= :now
+            ) x
+            ORDER BY symbol, b, timestamp DESC
+        """), {"symbols": symbols, "since": since, "now": now, "step": step})).mappings().fetchall():
+            end = datetime(1970, 1, 1) + timedelta(seconds=int(r["b"]) * step)
+            closes.setdefault(r["symbol"], {})[min(end, now)] = float(r["close"])
+        for r in (await session.execute(text("""
+            SELECT s.symbol, c.close FROM unnest(CAST(:symbols AS text[])) AS s(symbol)
+            JOIN LATERAL (
+                SELECT close FROM candlesticks WHERE symbol = s.symbol AND timestamp <= :since
+                ORDER BY timestamp DESC LIMIT 1
+            ) c ON TRUE
+        """), {"symbols": symbols, "since": since})).fetchall():
+            initial[r[0]] = float(r[1])
+
+    points = build_positions_trend(positions, closes, buckets, initial)
+    return {
+        "range": range_key,
+        "points": points,
+        "opened_in_range": sum(1 for p in positions if p["opened_at"] > since),
+        "notional_change_pct": change_pct(points, "notional"),
+    }
+
 
 @app.get("/api/positions")
 async def get_active_positions(

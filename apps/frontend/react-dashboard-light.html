@@ -3367,18 +3367,77 @@
             );
         };
 
+        // Coin avatar colours for the Positions tab, picked by a stable hash
+        // of the symbol so each coin keeps the same colour between renders.
+        const _COIN_TONES = [
+            'bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 ring-indigo-500/30',
+            'bg-amber-500/15 text-amber-600 dark:text-amber-300 ring-amber-500/30',
+            'bg-sky-500/15 text-sky-600 dark:text-sky-300 ring-sky-500/30',
+            'bg-violet-500/15 text-violet-600 dark:text-violet-300 ring-violet-500/30',
+            'bg-rose-500/15 text-rose-600 dark:text-rose-300 ring-rose-500/30',
+            'bg-teal-500/15 text-teal-600 dark:text-teal-300 ring-teal-500/30',
+            'bg-orange-500/15 text-orange-600 dark:text-orange-300 ring-orange-500/30',
+            'bg-fuchsia-500/15 text-fuchsia-600 dark:text-fuchsia-300 ring-fuchsia-500/30',
+        ];
+        const coinTone = (symbol) => {
+            let h = 0;
+            for (const ch of symbol) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+            return _COIN_TONES[h % _COIN_TONES.length];
+        };
+        const CoinAvatar = ({ symbol, size = 'w-10 h-10 text-[11px]' }) => (
+            <div className={`${size} ${coinTone(symbol)} rounded-full ring-1 flex items-center justify-center font-black shrink-0`}>
+                {baseAsset(symbol).replace(/^1000/, '').slice(0, 3)}
+            </div>
+        );
+
+        // Tiny trend line for a KPI card; colour follows the series direction
+        // unless forced.
+        const Sparkline = ({ data, dataKey, color }) => {
+            const { AreaChart, Area, YAxis, ResponsiveContainer } = window.Recharts;
+            if (!data || data.length < 2) return <div className="w-20 h-9" />;
+            const id = `spark-${dataKey}-${color.replace('#', '')}`;
+            return (
+                <div className="w-20 h-9 shrink-0" aria-hidden="true">
+                    <ResponsiveContainer width="100%" height="100%">
+                        <AreaChart data={data} margin={{ top: 2, right: 0, left: 0, bottom: 2 }}>
+                            <defs>
+                                <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
+                                    <stop offset="0%" stopColor={color} stopOpacity={0.35} />
+                                    <stop offset="100%" stopColor={color} stopOpacity={0} />
+                                </linearGradient>
+                            </defs>
+                            <YAxis hide domain={['dataMin', 'dataMax']} />
+                            <Area type="monotone" dataKey={dataKey} stroke={color} strokeWidth={1.5} fill={`url(#${id})`} isAnimationActive={false} />
+                        </AreaChart>
+                    </ResponsiveContainer>
+                </div>
+            );
+        };
+
+        const _POSITIONS_VIEW_KEY = 'positions.view';
+        const readStoredView = () => {
+            try { return localStorage.getItem(_POSITIONS_VIEW_KEY) === 'list' ? 'list' : 'grid'; } catch (e) { return 'grid'; }
+        };
+
         const TabPositions = ({ showToast, prices }) => {
+            const { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine, PieChart, Pie, Cell } = window.Recharts;
             const [positions, setPositions] = useState([]);
             const [isLoading, setIsLoading] = useState(true);
             const [searchQuery, setSearchQuery] = useState('');
             const [sideFilter, setSideFilter] = useState('All');
             const [statusFilter, setStatusFilter] = useState('All');
             const [sortBy, setSortBy] = useState('default');
-            const [limitCloseFor, setLimitCloseFor] = useState(null); // position id currently showing the limit-price input
+            const [groupBy, setGroupBy] = useState('none');
+            const [view, setView] = useState(readStoredView);
+            const [trendRange, setTrendRange] = useState('24H');
+            const [trend, setTrend] = useState(null);
+            const [menuFor, setMenuFor] = useState(null);          // position id whose ⋮ menu is open
+            const [confirmClose, setConfirmClose] = useState(null); // position awaiting market-close confirmation
+            const [limitCloseFor, setLimitCloseFor] = useState(null); // position in the limit-close dialog
             const [limitPriceInput, setLimitPriceInput] = useState('');
-            const [editingTpFor, setEditingTpFor] = useState(null); // position id currently showing the take-profit edit input
+            const [editingTpFor, setEditingTpFor] = useState(null);
             const [tpPriceInput, setTpPriceInput] = useState('');
-            const [editingSlFor, setEditingSlFor] = useState(null); // position id currently showing the stop-loss edit input
+            const [editingSlFor, setEditingSlFor] = useState(null);
             const [slPriceInput, setSlPriceInput] = useState('');
 
             useEffect(() => {
@@ -3397,6 +3456,36 @@
                 const interval = setInterval(fetchPositions, 3000);
                 return () => clearInterval(interval);
             }, []);
+
+            useEffect(() => {
+                let cancelled = false;
+                const load = async () => {
+                    try {
+                        const res = await fetch(`http://localhost:8000/api/positions/trend?range=${trendRange}`);
+                        if (res.ok && !cancelled) setTrend(await res.json());
+                    } catch (err) {
+                        console.error('Positions trend fetch error:', err);
+                    }
+                };
+                load();
+                const interval = setInterval(load, 60000);
+                return () => { cancelled = true; clearInterval(interval); };
+            }, [trendRange]);
+
+            // Escape closes the ⋮ menu and the close dialogs.
+            useEffect(() => {
+                const onKey = (e) => {
+                    if (e.key !== 'Escape') return;
+                    setMenuFor(null); setConfirmClose(null); setLimitCloseFor(null);
+                };
+                window.addEventListener('keydown', onKey);
+                return () => window.removeEventListener('keydown', onKey);
+            }, []);
+
+            const changeView = (next) => {
+                setView(next);
+                try { localStorage.setItem(_POSITIONS_VIEW_KEY, next); } catch (e) { /* per-viewer convenience only */ }
+            };
 
             const requestClose = async (position, limitPrice) => {
                 try {
@@ -3420,8 +3509,6 @@
                     showToast(`Failed to request close for ${position.symbol}.`);
                 }
             };
-
-            const handleClosePosition = (position) => requestClose(position, null);
 
             const handleLimitCloseSubmit = (position) => {
                 const parsed = parseFloat(limitPriceInput);
@@ -3486,355 +3573,599 @@
                 }
             };
 
-            const openCount = positions.filter(p => p.status !== 'PENDING').length;
-            const pendingCount = positions.filter(p => p.status === 'PENDING').length;
-            const longCount = positions.filter(p => p.net_qty > 0).length;
-            const shortCount = positions.filter(p => p.net_qty <= 0).length;
-
-            const filtered = positions.filter(pos => {
+            // Every figure derived per position once, from the live price when
+            // the WebSocket has one (falling back to the API's last candle).
+            const rows = useMemo(() => positions.map(pos => {
+                const isPending = pos.status === 'PENDING';
                 const isLong = pos.net_qty > 0;
-                const matchSide = sideFilter === 'All' || (sideFilter === 'Long' ? isLong : !isLong);
-                const matchStatus = statusFilter === 'All' || (statusFilter === 'Pending' ? pos.status === 'PENDING' : pos.status !== 'PENDING');
-                const matchSearch = pos.symbol.toLowerCase().includes(searchQuery.toLowerCase());
+                const absQty = Math.abs(pos.net_qty);
+                const mark = prices[pos.symbol] || pos.mark_price || pos.avg_entry;
+                const pnl = isPending ? 0 : (mark - pos.avg_entry) * absQty * (isLong ? 1 : -1);
+                const cost = pos.avg_entry * absQty;
+                const pnlPct = cost ? (pnl / cost) * 100 : 0;
+                const notional = mark * absQty;
+                const leverage = pos.leverage || 5;
+                const tp = pos.take_profit;
+                // Share of the way from entry to the take-profit (negative when
+                // the price moved away from it), and how far the TP still is.
+                const tpSpan = tp != null ? tp - pos.avg_entry : null;
+                const tpProgress = tpSpan ? Math.max(-1, Math.min(1, (mark - pos.avg_entry) / tpSpan)) : null;
+                const tpDistancePct = tp != null && mark ? Math.abs(tp - mark) / mark * 100 : null;
+                const result = isPending ? 'Pending' : Math.abs(pnlPct) < 0.005 ? 'Break even' : pnl > 0 ? 'Profitable' : 'Losing';
+                return { pos, isPending, isClosing: !!pos.close_requested, isLong, absQty, mark, pnl, pnlPct, notional, leverage,
+                         margin: notional / leverage, tpProgress, tpDistancePct, result };
+            }), [positions, prices]);
+
+            const live = rows.filter(r => !r.isPending);
+            const openCount = live.length;
+            const pendingCount = rows.length - openCount;
+            const longCount = rows.filter(r => r.isLong).length;
+            const shortCount = rows.length - longCount;
+            const totalNotional = live.reduce((s, r) => s + r.notional, 0);
+            const totalPnl = live.reduce((s, r) => s + r.pnl, 0);
+            const totalCost = live.reduce((s, r) => s + r.pos.avg_entry * r.absQty, 0);
+            const profitable = live.filter(r => r.result === 'Profitable').length;
+            const losing = live.filter(r => r.result === 'Losing').length;
+            const breakEven = openCount - profitable - losing;
+            const share = (n) => openCount ? (n / openCount) * 100 : 0;
+
+            // Trend points plus a live "now" point from the positions above.
+            const trendPoints = useMemo(() => {
+                const pts = trend ? trend.points.map(p => ({ ...p, t: new Date(p.time).getTime() })) : [];
+                if (pts.length && openCount >= 0) {
+                    pts[pts.length - 1] = { ...pts[pts.length - 1], open_positions: openCount, notional: totalNotional, unrealized_pnl: totalPnl };
+                }
+                return pts;
+            }, [trend, openCount, totalNotional, totalPnl]);
+            const pnlValues = trendPoints.map(p => p.unrealized_pnl);
+            const pnlMax = Math.max(0, ...pnlValues);
+            const pnlMin = Math.min(0, ...pnlValues);
+            const zeroOffset = pnlMax === pnlMin ? 1 : pnlMax / (pnlMax - pnlMin);
+            const fmtTrendTime = (ms) => {
+                const d = new Date(ms);
+                return trendRange === '24H'
+                    ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' })
+                    : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
+            };
+
+            const topMovers = [...live].sort((a, b) => Math.abs(b.pnl) - Math.abs(a.pnl)).slice(0, 5);
+
+            const filtered = rows.filter(r => {
+                const matchSide = sideFilter === 'All' || (sideFilter === 'Long' ? r.isLong : !r.isLong);
+                const matchStatus = statusFilter === 'All' || (statusFilter === 'Pending' ? r.isPending : !r.isPending);
+                const matchSearch = r.pos.symbol.toLowerCase().includes(searchQuery.toLowerCase());
                 return matchSide && matchStatus && matchSearch;
             });
-
-            const sorted = [...filtered].sort((a, b) => {
-                const aPrice = prices[a.symbol] || a.avg_entry;
-                const bPrice = prices[b.symbol] || b.avg_entry;
-                const aPnl = (aPrice - a.avg_entry) * Math.abs(a.net_qty) * (a.net_qty > 0 ? 1 : -1);
-                const bPnl = (bPrice - b.avg_entry) * Math.abs(b.net_qty) * (b.net_qty > 0 ? 1 : -1);
+            const sortedByMenu = [...filtered].sort((a, b) => {
                 switch (sortBy) {
-                    case 'symbol':   return a.symbol.localeCompare(b.symbol);
-                    case 'pnl':      return bPnl - aPnl;                                           // highest P&L first
-                    case 'notional': return (bPrice * Math.abs(b.net_qty)) - (aPrice * Math.abs(a.net_qty)); // largest first
-                    default:         return 0; // API order
+                    case 'symbol':   return a.pos.symbol.localeCompare(b.pos.symbol);
+                    case 'pnl':      return b.pnl - a.pnl;
+                    case 'notional': return b.notional - a.notional;
+                    case 'tp':       return (a.tpDistancePct ?? Infinity) - (b.tpDistancePct ?? Infinity);
+                    default:         return 0; // API order (newest first)
                 }
             });
+            const tableSort = useTableSort(sortedByMenu, {
+                symbol:   { get: r => r.pos.symbol, type: 'text' },
+                size:     { get: r => r.notional },
+                entry:    { get: r => r.pos.avg_entry },
+                pnl:      { get: r => r.pnl },
+                progress: { get: r => r.tpProgress },
+                tp:       { get: r => r.pos.take_profit },
+                margin:   { get: r => r.margin },
+                age:      { get: r => r.pos.opened_at_iso ? -new Date(r.pos.opened_at_iso).getTime() : null },
+            });
+            const visible = view === 'list' ? tableSort.sorted : sortedByMenu;
+
+            const groups = groupBy === 'none'
+                ? [{ key: 'all', label: null, items: visible }]
+                : (groupBy === 'side'
+                    ? [['Long', r => r.isLong], ['Short', r => !r.isLong]]
+                    : [['Profitable', r => r.result === 'Profitable'], ['Losing', r => r.result === 'Losing'], ['Break even', r => r.result === 'Break even'], ['Pending', r => r.isPending]]
+                  ).map(([label, test]) => ({ key: label, label, items: visible.filter(test) })).filter(g => g.items.length);
+
+            const segment = (options, value, onChange) => (
+                <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-zinc-900/60 border border-slate-200 dark:border-zinc-800">
+                    {options.map(({ key, label, count }) => (
+                        <button key={key} type="button" onClick={() => onChange(key)} aria-pressed={value === key}
+                            className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-colors flex items-center gap-2 ${value === key ? 'bg-white dark:bg-zinc-700 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'}`}>
+                            {label}
+                            <span className={`text-[10px] min-w-[1.25rem] px-1.5 py-0.5 rounded-md number ${value === key ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-slate-200 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400'}`}>{count}</span>
+                        </button>
+                    ))}
+                </div>
+            );
+
+            const pencil = <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>;
+
+            const priceEditor = (value, setValue, onSave, onCancel) => (
+                <div className="flex items-center gap-1">
+                    <div className="relative flex-1 min-w-[5.5rem]">
+                        <span className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500 text-[11px]">$</span>
+                        <input type="number" autoFocus value={value} onChange={e => setValue(e.target.value)}
+                            onKeyDown={e => { if (e.key === 'Enter') onSave(); if (e.key === 'Escape') onCancel(); }}
+                            className="w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-700 rounded-lg pl-5 pr-1 py-1 text-xs font-bold text-slate-900 dark:text-white outline-none focus:border-emerald-500 transition-colors" />
+                    </div>
+                    <button type="button" onClick={onSave} title="Save" className="p-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-white transition-colors shrink-0">
+                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M5 13l4 4L19 7"/></svg>
+                    </button>
+                    <button type="button" onClick={onCancel} title="Cancel" className="p-1 rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-500 dark:text-zinc-400 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors shrink-0">
+                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M6 18L18 6M6 6l12 12"/></svg>
+                    </button>
+                </div>
+            );
+
+            const startTpEdit = (pos) => { setMenuFor(null); setEditingSlFor(null); setEditingTpFor(pos.id); setTpPriceInput(pos.take_profit != null ? pos.take_profit.toFixed(4) : ''); };
+            const startSlEdit = (pos) => { setMenuFor(null); setEditingTpFor(null); setEditingSlFor(pos.id); setSlPriceInput(pos.stop_loss != null ? pos.stop_loss.toFixed(4) : ''); };
+            const startLimitClose = (r) => { setMenuFor(null); setLimitCloseFor(r.pos); setLimitPriceInput((r.pos.close_limit_price ?? r.mark).toFixed(4)); };
+
+            const tpValue = (r) => editingTpFor === r.pos.id
+                ? priceEditor(tpPriceInput, setTpPriceInput, () => handleTakeProfitSubmit(r.pos), () => setEditingTpFor(null))
+                : (
+                    <div>
+                        <div className="text-sm font-bold text-emerald-600 dark:text-emerald-400 number">{r.pos.take_profit != null ? `$${r.pos.take_profit.toFixed(4)}` : '—'}</div>
+                        {r.pos.pending_take_profit_price != null && (
+                            <div className="text-[10px] font-bold text-orange-500 dark:text-orange-400 mt-0.5 flex items-center gap-1">
+                                <span className="w-1.5 h-1.5 rounded-full bg-orange-500 animate-pulse"></span>→ ${r.pos.pending_take_profit_price.toFixed(4)}
+                            </div>
+                        )}
+                    </div>
+                );
+            const slValue = (r) => editingSlFor === r.pos.id
+                ? priceEditor(slPriceInput, setSlPriceInput, () => handleStopLossSubmit(r.pos), () => setEditingSlFor(null))
+                : (
+                    <div>
+                        <div className="text-sm font-bold number">
+                            {r.pos.stop_loss != null
+                                ? <span className="text-red-600 dark:text-red-400">${r.pos.stop_loss.toFixed(4)}</span>
+                                : <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400">{r.pos.stop_loss_enabled === false ? 'Off' : '—'}</span>}
+                        </div>
+                        {r.pos.pending_stop_loss_price != null && (
+                            <div className="text-[10px] font-bold text-orange-500 dark:text-orange-400 mt-0.5 flex items-center gap-1">
+                                <span className="w-1.5 h-1.5 rounded-full bg-orange-500 animate-pulse"></span>→ ${r.pos.pending_stop_loss_price.toFixed(4)}
+                            </div>
+                        )}
+                    </div>
+                );
+
+            // Entry-centred bar: fills right (green) toward the TP, left (red)
+            // when the price has moved the other way.
+            const progressBar = (r, width = 'w-full') => (
+                <div className={width}>
+                    <div className="relative h-1.5 rounded-full bg-slate-200 dark:bg-zinc-800" role="img"
+                        aria-label={r.tpProgress == null ? 'No take-profit' : `${Math.round(r.tpProgress * 100)}% of the way to take-profit`}>
+                        <div className="absolute left-1/2 -top-0.5 w-px h-2.5 bg-slate-400 dark:bg-zinc-500"></div>
+                        {r.tpProgress != null && r.tpProgress !== 0 && (
+                            <div className={`absolute top-0 h-1.5 rounded-full ${r.tpProgress > 0 ? 'bg-emerald-500' : 'bg-red-500'}`}
+                                style={r.tpProgress > 0 ? { left: '50%', width: `${r.tpProgress * 50}%` } : { right: '50%', width: `${-r.tpProgress * 50}%` }}></div>
+                        )}
+                    </div>
+                    <div className="mt-1 text-[10px] text-slate-500 dark:text-zinc-500 number whitespace-nowrap">
+                        {r.tpDistancePct == null ? 'No take-profit' : `TP ${r.tpDistancePct.toFixed(2)}% away`}
+                    </div>
+                </div>
+            );
+
+            const menu = (r) => (
+                <div className="relative">
+                    <button type="button" onClick={() => setMenuFor(menuFor === r.pos.id ? null : r.pos.id)} aria-label={`More actions for ${r.pos.symbol}`} aria-expanded={menuFor === r.pos.id}
+                        disabled={r.isPending}
+                        className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 dark:text-zinc-500 hover:bg-slate-100 dark:hover:bg-zinc-800 hover:text-slate-700 dark:hover:text-zinc-200 disabled:opacity-30 disabled:cursor-not-allowed transition-colors">
+                        <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
+                    </button>
+                    {menuFor === r.pos.id && (
+                        <>
+                            <div className="fixed inset-0 z-20" onClick={() => setMenuFor(null)}></div>
+                            <div className="absolute right-0 top-8 z-30 w-44 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl py-1 text-xs font-bold">
+                                {[
+                                    ['Edit take profit', () => startTpEdit(r.pos), r.isClosing],
+                                    ['Edit stop loss', () => startSlEdit(r.pos), r.isClosing],
+                                    [r.isClosing && r.pos.close_limit_price != null ? 'Edit limit price' : 'Limit close', () => startLimitClose(r), r.isClosing && r.pos.close_limit_price == null],
+                                ].map(([label, onClick, disabled]) => (
+                                    <button key={label} type="button" onClick={onClick} disabled={disabled}
+                                        className="w-full text-left px-3 py-2 text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed">{label}</button>
+                                ))}
+                            </div>
+                        </>
+                    )}
+                </div>
+            );
+
+            const sideBadge = (r) => r.isPending
+                ? <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-amber-500/10 text-amber-700 dark:text-amber-400 ring-1 ring-amber-500/20">PENDING · {r.isLong ? 'BUY' : 'SELL'} · {r.leverage}x</span>
+                : <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md ring-1 ${r.isLong ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 ring-emerald-500/20' : 'bg-red-500/10 text-red-700 dark:text-red-400 ring-red-500/20'}`}>{r.isLong ? 'LONG' : 'SHORT'} · {r.leverage}x</span>;
+
+            const closingNote = (r) => (
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-orange-500/10 text-orange-700 dark:text-orange-400 ring-1 ring-orange-500/20 inline-flex items-center gap-1">
+                    <span className="w-1.5 h-1.5 rounded-full bg-orange-500 animate-pulse"></span>
+                    {r.pos.close_limit_price != null ? `LIMIT @ $${r.pos.close_limit_price.toFixed(4)}` : 'CLOSING'}
+                </span>
+            );
+
+            const kv = (label, value, extra = null) => (
+                <div className="min-w-0">
+                    <div className="text-[10px] text-slate-500 dark:text-zinc-500 mb-0.5 flex items-center gap-1">{label}{extra}</div>
+                    {typeof value === 'string' ? <div className="text-sm font-bold text-slate-900 dark:text-white number truncate">{value}</div> : value}
+                </div>
+            );
+            const editBtn = (r, onClick, label) => !r.isPending && !r.isClosing && (
+                <button type="button" onClick={onClick} title={label} aria-label={label} className="text-slate-400 dark:text-zinc-500 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors">{pencil}</button>
+            );
+
+            const card = (r) => {
+                const tone = r.isPending ? 'text-amber-600 dark:text-amber-400' : pnlTone(r.pnl);
+                return (
+                    <div key={r.pos.id} className="panel rounded-2xl p-4 flex flex-col gap-3 hover:border-slate-300 dark:hover:border-zinc-600 transition-colors">
+                        <div className="flex items-start gap-3">
+                            <CoinAvatar symbol={r.pos.symbol} />
+                            <div className="min-w-0 flex-1">
+                                <div className="text-sm font-black text-slate-900 dark:text-white truncate">{r.pos.symbol}</div>
+                                <div className="flex flex-wrap items-center gap-1 mt-1">{sideBadge(r)}{r.isClosing && closingNote(r)}</div>
+                            </div>
+                            <div className="text-right shrink-0">
+                                <div className="text-[10px] text-slate-500 dark:text-zinc-500">{r.isPending ? 'Order status' : 'Unrealized P&L'}</div>
+                                <div className={`text-lg font-black number leading-tight ${tone}`}>{r.isPending ? (r.pos.order_status || 'NEW') : fmtSignedUsd(r.pnl)}</div>
+                                {!r.isPending && <div className={`text-[10px] font-bold number inline-block px-1.5 py-0.5 rounded-md mt-0.5 ${r.pnl >= 0 ? 'bg-emerald-500/10' : 'bg-red-500/10'} ${tone}`}>{fmtSignedPct(r.pnlPct, 2)}</div>}
+                            </div>
+                            {menu(r)}
+                        </div>
+                        <div className="grid grid-cols-2 gap-x-4 gap-y-2.5 pt-3 border-t border-slate-100 dark:border-zinc-800/80">
+                            {kv(r.isPending ? 'Requested price' : 'Entry price', `$${r.pos.avg_entry.toFixed(4)}`)}
+                            {kv('Mark price', <div className={`text-sm font-bold number ${r.mark > r.pos.avg_entry ? 'text-emerald-600 dark:text-emerald-400' : r.mark < r.pos.avg_entry ? 'text-red-600 dark:text-red-400' : 'text-slate-900 dark:text-white'}`}>${r.mark.toFixed(4)}</div>)}
+                            {kv('Notional', `$${r.notional.toFixed(2)}`)}
+                            {kv('Margin', `$${r.margin.toFixed(2)}`)}
+                            {kv('Take profit', tpValue(r), editBtn(r, () => startTpEdit(r.pos), 'Edit take profit'))}
+                            {kv('Stop loss', slValue(r), editBtn(r, () => startSlEdit(r.pos), 'Edit stop loss'))}
+                        </div>
+                        {!r.isPending && (
+                            <div className="flex items-end gap-3">
+                                {progressBar(r, 'flex-1 min-w-0')}
+                                <div className="text-right shrink-0">
+                                    <div className="text-[10px] text-slate-500 dark:text-zinc-500">Running</div>
+                                    <div className="text-xs font-bold text-slate-900 dark:text-white number">{formatElapsed(r.pos.opened_at_iso) || '—'}</div>
+                                </div>
+                            </div>
+                        )}
+                        {r.isPending ? (
+                            <div className="mt-auto py-2 rounded-xl bg-amber-500/10 ring-1 ring-amber-500/20 text-center text-[11px] font-bold text-amber-700 dark:text-amber-400">
+                                Waiting for fill confirmation — no position to close yet.
+                            </div>
+                        ) : (
+                            <div className="grid grid-cols-2 gap-2 mt-auto">
+                                <button type="button" onClick={() => setConfirmClose(r)} disabled={r.isClosing}
+                                    className="py-2 rounded-xl border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 font-bold text-xs hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">
+                                    Market Close
+                                </button>
+                                <button type="button" onClick={() => startLimitClose(r)} disabled={r.isClosing && r.pos.close_limit_price == null}
+                                    className="py-2 rounded-xl border border-red-300 dark:border-red-500/40 text-red-600 dark:text-red-400 font-bold text-xs hover:bg-red-50 dark:hover:bg-red-500/10 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">
+                                    {r.isClosing && r.pos.close_limit_price != null ? 'Edit Limit' : 'Limit Close'}
+                                </button>
+                            </div>
+                        )}
+                    </div>
+                );
+            };
+
+            const th = 'py-2.5 px-3 text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-zinc-500 whitespace-nowrap';
+            const tableRow = (r) => (
+                <tr key={r.pos.id} className="border-b border-slate-100 dark:border-zinc-800/70 hover:bg-slate-50 dark:hover:bg-zinc-900/60 transition-colors">
+                    <td className="py-2.5 px-3">
+                        <div className="flex items-center gap-2.5">
+                            <CoinAvatar symbol={r.pos.symbol} size="w-8 h-8 text-[10px]" />
+                            <div className="min-w-0">
+                                <div className="text-sm font-black text-slate-900 dark:text-white">{r.pos.symbol}</div>
+                                <div className="flex items-center gap-1 mt-0.5">{sideBadge(r)}{r.isClosing && closingNote(r)}</div>
+                            </div>
+                        </div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right number text-sm font-bold text-slate-900 dark:text-white">${r.notional.toFixed(2)}</td>
+                    <td className="py-2.5 px-3 text-right number text-sm whitespace-nowrap">
+                        <span className="text-slate-500 dark:text-zinc-400">{r.pos.avg_entry.toFixed(4)}</span>
+                        <span className="text-slate-400 dark:text-zinc-600 mx-1">→</span>
+                        <span className={`font-bold ${r.mark > r.pos.avg_entry ? 'text-emerald-600 dark:text-emerald-400' : r.mark < r.pos.avg_entry ? 'text-red-600 dark:text-red-400' : 'text-slate-900 dark:text-white'}`}>{r.mark.toFixed(4)}</span>
+                    </td>
+                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        {r.isPending ? <span className="text-xs font-bold text-amber-600 dark:text-amber-400">{r.pos.order_status || 'NEW'}</span> : (
+                            <>
+                                <div className={`text-sm font-black number ${pnlTone(r.pnl)}`}>{fmtSignedUsd(r.pnl)}</div>
+                                <div className={`text-[10px] font-bold number ${pnlTone(r.pnl)}`}>{fmtSignedPct(r.pnlPct, 2)}</div>
+                            </>
+                        )}
+                    </td>
+                    <td className="py-2.5 px-3 min-w-[9rem]">{!r.isPending && progressBar(r)}</td>
+                    <td className="py-2.5 px-3 text-right"><div className="inline-flex items-center gap-1.5 justify-end">{tpValue(r)}{editingTpFor !== r.pos.id && editBtn(r, () => startTpEdit(r.pos), 'Edit take profit')}</div></td>
+                    <td className="py-2.5 px-3"><div className="inline-flex items-center gap-1.5">{slValue(r)}{editingSlFor !== r.pos.id && editBtn(r, () => startSlEdit(r.pos), 'Edit stop loss')}</div></td>
+                    <td className="py-2.5 px-3 text-right number text-sm text-slate-700 dark:text-zinc-300 whitespace-nowrap">${r.margin.toFixed(2)}</td>
+                    <td className="py-2.5 px-3 text-right number text-xs text-slate-600 dark:text-zinc-400 whitespace-nowrap">{formatElapsed(r.pos.opened_at_iso) || '—'}</td>
+                    <td className="py-2.5 px-3">
+                        <div className="flex items-center justify-end gap-1">
+                            {!r.isPending && (
+                                <button type="button" onClick={() => setConfirmClose(r)} disabled={r.isClosing}
+                                    className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 text-[11px] font-bold text-slate-700 dark:text-zinc-200 hover:bg-red-50 dark:hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 hover:border-red-200 dark:hover:border-red-500/30 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap">
+                                    Close
+                                </button>
+                            )}
+                            {menu(r)}
+                        </div>
+                    </td>
+                </tr>
+            );
+
+            // KPI card: icon + label on top, value and a one-line note below,
+            // with the sparkline / share bar at the bottom right so long
+            // values never get squeezed.
+            const kpi = (label, value, sub, iconPath, iconClass, aside) => (
+                <div className="panel rounded-2xl p-4 flex flex-col gap-2 min-w-0">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${iconClass}`}>
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={iconPath}/></svg>
+                        </div>
+                        <div className="text-xs font-bold text-slate-500 dark:text-zinc-400 truncate">{label}</div>
+                    </div>
+                    <div className="flex items-end justify-between gap-3 min-w-0">
+                        <div className="min-w-0">
+                            <div className="text-xl font-black text-slate-900 dark:text-white number whitespace-nowrap">{value}</div>
+                            <div className="text-[11px] font-bold mt-0.5 truncate">{sub}</div>
+                        </div>
+                        {aside}
+                    </div>
+                </div>
+            );
+            const shareBar = (pct, color) => (
+                <div className="w-16 shrink-0 mb-1.5">
+                    <div className="h-1.5 rounded-full bg-slate-200 dark:bg-zinc-800 overflow-hidden"><div className={`h-full rounded-full ${color}`} style={{ width: `${pct}%` }}></div></div>
+                </div>
+            );
+
+            const statusSlices = [
+                { key: 'Profitable', value: profitable, color: '#10b981' },
+                { key: 'Losing', value: losing, color: '#ef4444' },
+                { key: 'Break even', value: breakEven, color: '#71717a' },
+            ];
 
             return (
-                <div className="pb-5 relative min-h-[400px]">
-                    {isLoading && <div className="absolute inset-0 flex items-center justify-center text-slate-500 font-bold z-10">Calculating Live Positions...</div>}
-                    {!isLoading && positions.length === 0 && (
-                        <div className="p-12 text-center text-slate-500 border-2 border-dashed border-slate-200 dark:border-zinc-800 rounded-2xl mt-4">
-                            No active positions found. Bot is currently flat.
+                <div className="space-y-5 pb-5 relative">
+                    <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+                        <div>
+                            <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">Positions</h1>
+                            <p className="text-sm text-slate-500 dark:text-zinc-400 mt-1">Monitor and manage your open positions in real time.</p>
                         </div>
-                    )}
-
-                    {positions.length > 0 && (
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5">
-                            <div className="flex flex-wrap items-center gap-2">
-                                <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-zinc-900/50 p-1 rounded-lg border border-slate-200 dark:border-zinc-800 w-fit">
-                                    {[
-                                        { key: 'All',   label: 'All',   count: positions.length },
-                                        { key: 'Long',  label: 'Long',  count: longCount },
-                                        { key: 'Short', label: 'Short', count: shortCount },
-                                    ].map(({ key, label, count }) => (
-                                        <button key={key} onClick={() => setSideFilter(key)}
-                                            className={`px-3 py-1 text-xs font-bold rounded-md transition-colors flex items-center gap-1.5 ${sideFilter === key ? 'bg-white dark:bg-zinc-700 text-slate-800 dark:text-white shadow-sm border border-slate-200 dark:border-transparent' : 'text-slate-400 dark:text-zinc-500 hover:text-slate-700 dark:hover:text-white'}`}>
-                                            {label}
-                                            <span className={`text-[10px] px-1.5 py-0.5 rounded ${sideFilter === key ? 'bg-slate-100 dark:bg-zinc-600 text-slate-700 dark:text-white' : 'bg-slate-200 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400'}`}>{count}</span>
-                                        </button>
-                                    ))}
-                                </div>
-                                <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-zinc-900/50 p-1 rounded-lg border border-slate-200 dark:border-zinc-800 w-fit">
-                                    {[
-                                        { key: 'All',     label: 'All',     count: positions.length },
-                                        { key: 'Open',    label: 'Open',    count: openCount },
-                                        { key: 'Pending', label: 'Pending', count: pendingCount },
-                                    ].map(({ key, label, count }) => (
-                                        <button key={key} onClick={() => setStatusFilter(key)}
-                                            className={`px-3 py-1 text-xs font-bold rounded-md transition-colors flex items-center gap-1.5 ${statusFilter === key ? 'bg-white dark:bg-zinc-700 text-slate-800 dark:text-white shadow-sm border border-slate-200 dark:border-transparent' : 'text-slate-400 dark:text-zinc-500 hover:text-slate-700 dark:hover:text-white'}`}>
-                                            {label}
-                                            <span className={`text-[10px] px-1.5 py-0.5 rounded ${statusFilter === key ? 'bg-slate-100 dark:bg-zinc-600 text-slate-700 dark:text-white' : 'bg-slate-200 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400'}`}>{count}</span>
-                                        </button>
-                                    ))}
-                                </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <div className="relative">
+                                <svg className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
+                                <input id="positions-search" type="text" placeholder="Search symbol..." value={searchQuery} onChange={e => setSearchQuery(e.target.value)}
+                                    className="bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 rounded-xl pl-9 pr-4 py-2 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 outline-none focus:border-emerald-500 transition-colors w-52" />
                             </div>
-                            <div className="flex items-center gap-3">
-                                <div className="relative">
-                                    <svg className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
-                                    <input type="text" placeholder="Search symbol..." value={searchQuery} onChange={e => setSearchQuery(e.target.value)}
-                                        className="bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 rounded-xl pl-9 pr-4 py-1.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 outline-none focus:border-emerald-500 transition-colors w-44" />
-                                </div>
-                                <ThemedSelect
-                                    value={sortBy}
-                                    onChange={setSortBy}
-                                    options={[
-                                        { value: 'default',  label: 'Sort: Default' },
-                                        { value: 'symbol',   label: 'Sort: Symbol (A-Z)' },
-                                        { value: 'pnl',      label: 'Sort: Unrealized P&L' },
-                                        { value: 'notional', label: 'Sort: Notional Value' },
-                                    ]}
-                                    className="text-sm"
-                                />
-                            </div>
+                            <ThemedSelect value={sortBy} onChange={setSortBy} className="text-sm" options={[
+                                { value: 'default',  label: 'Sort: Newest' },
+                                { value: 'pnl',      label: 'Sort: Unrealized P&L' },
+                                { value: 'tp',       label: 'Sort: Closest to TP' },
+                                { value: 'notional', label: 'Sort: Notional' },
+                                { value: 'symbol',   label: 'Sort: Symbol (A-Z)' },
+                            ]} />
                         </div>
-                    )}
-                    {!isLoading && positions.length > 0 && sorted.length === 0 && (
-                        <div className="p-12 text-center text-slate-500 border-2 border-dashed border-slate-200 dark:border-zinc-800 rounded-2xl">
-                            No positions match your filters.
-                        </div>
-                    )}
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-                        {sorted.map(pos => {
-                            const isPending = pos.status === 'PENDING';
-                            // True from the moment Market/Limit Close is clicked
-                            // until the position actually closes -- see the
-                            // close_requested comment on GET /api/positions.
-                            const isClosing = !!pos.close_requested;
-                            // Link DB entry with live WebSocket price stream
-                            const currentPrice = prices[pos.symbol] || pos.avg_entry;
-                            const isLong = pos.net_qty > 0;
-                            const absQty = Math.abs(pos.net_qty);
-
-                            // Core P&L Math -- not meaningful yet for a pending
-                            // (unfilled) entry, so it's never computed/shown for one.
-                            const pnl = (currentPrice - pos.avg_entry) * absQty * (isLong ? 1 : -1);
-                            const pnlPct = (pnl / (pos.avg_entry * absQty)) * 100;
-                            const notionalValue = currentPrice * absQty;
-
-                            // Dynamic Styling
-                            const isProfit = pnl >= 0;
-                            const pnlColor = isProfit ? 'text-emerald-500' : 'text-red-500';
-                            const pnlBg = isProfit ? 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/20' : 'bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20';
-                            const borderTopColor = isPending ? 'border-t-amber-500' : isClosing ? 'border-t-orange-500' : isProfit ? 'border-t-emerald-500' : 'border-t-red-500';
-
-                            return (
-                                <div key={pos.id} className={`panel p-5 rounded-2xl flex flex-col relative overflow-hidden border-t-[3px] ${borderTopColor} hover:-translate-y-1 transition-transform duration-200`}>
-                                    <div className="flex justify-between items-start mb-4">
-                                        <div className="flex items-center gap-3">
-                                            <div className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-zinc-800 flex items-center justify-center text-slate-800 dark:text-white font-bold text-xs shadow-md border border-slate-200 dark:border-zinc-700">
-                                                {pos.symbol.substring(0, 3)}
-                                            </div>
-                                            <div>
-                                                <h3 className="text-base font-bold text-slate-900 dark:text-white leading-tight">{pos.symbol}</h3>
-                                                <div className="flex items-center gap-1.5 flex-wrap mt-1">
-                                                    {isPending ? (
-                                                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border inline-block bg-amber-50 border-amber-200 text-amber-700 dark:bg-amber-500/10 dark:border-amber-500/20 dark:text-amber-400">
-                                                            PENDING • {isLong ? 'BUY' : 'SELL'} {absQty.toFixed(4)}
-                                                        </span>
-                                                    ) : (
-                                                        <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border inline-block ${isLong ? 'bg-green-50 border-green-200 text-green-700 dark:bg-green-500/10 dark:border-green-500/20 dark:text-green-400' : 'bg-red-50 border-red-200 text-red-700 dark:bg-red-500/10 dark:border-red-500/20 dark:text-red-400'}`}>
-                                                            {isLong ? 'LONG' : 'SHORT'} • {absQty.toFixed(4)}
-                                                        </span>
-                                                    )}
-                                                    {isClosing && (
-                                                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-1.5 bg-orange-50 border-orange-200 text-orange-700 dark:bg-orange-500/10 dark:border-orange-500/20 dark:text-orange-400">
-                                                            <span className="w-1.5 h-1.5 rounded-full bg-orange-500 animate-pulse"></span> CLOSING
-                                                        </span>
-                                                    )}
-                                                </div>
-                                            </div>
-                                        </div>
-                                        <div className="text-right">
-                                            {isPending ? (
-                                                <>
-                                                    <div className="text-[10px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider mb-0.5">Order Status</div>
-                                                    <div className="text-sm font-black text-amber-500">{pos.order_status || 'NEW'}</div>
-                                                </>
-                                            ) : (
-                                                <>
-                                                    <div className="text-[10px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider mb-0.5">Unrealized P&L</div>
-                                                    <div className={`text-lg font-black number ${pnlColor}`}>
-                                                        {isProfit ? '+' : ''}${pnl.toFixed(4)}
-                                                    </div>
-                                                    <div className={`text-[11px] font-bold px-1.5 py-0.5 rounded border inline-block mt-1 ${pnlBg} ${pnlColor}`}>
-                                                        {isProfit ? '+' : ''}{pnlPct.toFixed(2)}%
-                                                    </div>
-                                                </>
-                                            )}
-                                        </div>
-                                    </div>
-
-                                    <div className="grid grid-cols-2 gap-4 pt-4 border-t border-slate-100 dark:border-zinc-800/80 mb-5">
-                                        <div>
-                                            <div className="text-[10px] text-slate-500 dark:text-zinc-500 mb-1">{isPending ? 'Requested Price' : 'Avg Entry Price'}</div>
-                                            <div className="text-sm font-bold text-slate-900 dark:text-white number">${pos.avg_entry.toFixed(4)}</div>
-                                        </div>
-                                        <div>
-                                            <div className="text-[10px] text-slate-500 dark:text-zinc-500 mb-1">Mark Price (Live)</div>
-                                            <div className={`text-sm font-bold number flex items-center gap-1 ${currentPrice > pos.avg_entry ? 'text-emerald-500' : currentPrice < pos.avg_entry ? 'text-red-500' : 'text-slate-900 dark:text-white'}`}>
-                                                ${currentPrice.toFixed(4)}
-                                                {currentPrice > pos.avg_entry ? '↑' : currentPrice < pos.avg_entry ? '↓' : ''}
-                                            </div>
-                                        </div>
-                                        <div>
-                                            <div className="text-[10px] text-slate-500 dark:text-zinc-500 mb-1">{isPending ? 'Requested Notional' : 'Notional Value'}</div>
-                                            <div className="text-sm font-bold text-slate-900 dark:text-white number">${notionalValue.toFixed(4)}</div>
-                                        </div>
-                                        <div>
-                                            {/* `|| 5` (not `?? 5`) deliberately: leverage can never
-                                                legitimately be 0 or negative, so any falsy/invalid
-                                                value falls back to 5x here too, not just null/undefined
-                                                -- defense in depth against a bad value slipping through
-                                                (confirmed live: Binance's testnet briefly reported "0"
-                                                leverage for real open positions, which divided-by-zero
-                                                into "$Infinity" margin before the API-side fix). */}
-                                            <div className="text-[10px] text-slate-500 dark:text-zinc-500 mb-1">Margin ({pos.leverage || 5}x)</div>
-                                            <div className="text-sm font-bold text-slate-900 dark:text-white number">${(notionalValue / (pos.leverage || 5)).toFixed(4)}</div>
-                                        </div>
-                                        <div>
-                                            <div className="text-[10px] text-slate-500 dark:text-zinc-500 mb-1 flex items-center gap-1">
-                                                Take Profit
-                                                {!isPending && !isClosing && editingTpFor !== pos.id && (
-                                                    <button
-                                                        onClick={() => { setEditingTpFor(pos.id); setTpPriceInput(pos.take_profit != null ? pos.take_profit.toFixed(4) : ''); }}
-                                                        className="text-slate-400 dark:text-zinc-500 hover:text-indigo-500 dark:hover:text-indigo-400 transition-colors"
-                                                        title="Edit take profit"
-                                                    >
-                                                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
-                                                    </button>
-                                                )}
-                                            </div>
-                                            {editingTpFor === pos.id ? (
-                                                <div className="flex items-center gap-1">
-                                                    <div className="relative flex-1 min-w-0">
-                                                        <span className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500 text-[11px]">$</span>
-                                                        <input
-                                                            type="number" autoFocus value={tpPriceInput}
-                                                            onChange={e => setTpPriceInput(e.target.value)}
-                                                            onKeyDown={e => { if (e.key === 'Enter') handleTakeProfitSubmit(pos); if (e.key === 'Escape') setEditingTpFor(null); }}
-                                                            className="w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-700 rounded-lg pl-5 pr-1 py-1 text-xs font-bold text-slate-900 dark:text-white outline-none focus:border-indigo-500 transition-colors"
-                                                        />
-                                                    </div>
-                                                    <button onClick={() => handleTakeProfitSubmit(pos)} title="Save"
-                                                        className="p-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-white transition-colors shrink-0">
-                                                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M5 13l4 4L19 7"/></svg>
-                                                    </button>
-                                                    <button onClick={() => setEditingTpFor(null)} title="Cancel"
-                                                        className="p-1 rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-500 dark:text-zinc-400 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors shrink-0">
-                                                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M6 18L18 6M6 6l12 12"/></svg>
-                                                    </button>
-                                                </div>
-                                            ) : (
-                                                <>
-                                                    <div className="text-sm font-bold text-emerald-600 dark:text-emerald-400 number">{pos.take_profit != null ? `$${pos.take_profit.toFixed(4)}` : '—'}</div>
-                                                    {pos.pending_take_profit_price != null && (
-                                                        <div className="text-[10px] font-bold text-orange-500 dark:text-orange-400 mt-0.5 flex items-center gap-1">
-                                                            <span className="w-1.5 h-1.5 rounded-full bg-orange-500 animate-pulse"></span>
-                                                            → ${pos.pending_take_profit_price.toFixed(4)}
-                                                        </div>
-                                                    )}
-                                                </>
-                                            )}
-                                        </div>
-                                        <div>
-                                            <div className="text-[10px] text-slate-500 dark:text-zinc-500 mb-1 flex items-center gap-1">
-                                                Stop Loss
-                                                {!isPending && !isClosing && editingSlFor !== pos.id && (
-                                                    <button
-                                                        onClick={() => { setEditingSlFor(pos.id); setSlPriceInput(pos.stop_loss != null ? pos.stop_loss.toFixed(4) : ''); }}
-                                                        className="text-slate-400 dark:text-zinc-500 hover:text-indigo-500 dark:hover:text-indigo-400 transition-colors"
-                                                        title="Edit stop loss"
-                                                    >
-                                                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
-                                                    </button>
-                                                )}
-                                            </div>
-                                            {editingSlFor === pos.id ? (
-                                                <div className="flex items-center gap-1">
-                                                    <div className="relative flex-1 min-w-0">
-                                                        <span className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500 text-[11px]">$</span>
-                                                        <input
-                                                            type="number" autoFocus value={slPriceInput}
-                                                            onChange={e => setSlPriceInput(e.target.value)}
-                                                            onKeyDown={e => { if (e.key === 'Enter') handleStopLossSubmit(pos); if (e.key === 'Escape') setEditingSlFor(null); }}
-                                                            className="w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-700 rounded-lg pl-5 pr-1 py-1 text-xs font-bold text-slate-900 dark:text-white outline-none focus:border-indigo-500 transition-colors"
-                                                        />
-                                                    </div>
-                                                    <button onClick={() => handleStopLossSubmit(pos)} title="Save"
-                                                        className="p-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-white transition-colors shrink-0">
-                                                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M5 13l4 4L19 7"/></svg>
-                                                    </button>
-                                                    <button onClick={() => setEditingSlFor(null)} title="Cancel"
-                                                        className="p-1 rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-500 dark:text-zinc-400 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors shrink-0">
-                                                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M6 18L18 6M6 6l12 12"/></svg>
-                                                    </button>
-                                                </div>
-                                            ) : (
-                                                <>
-                                                    <div className="text-sm font-bold text-red-500 dark:text-red-400 number">{pos.stop_loss != null ? `$${pos.stop_loss.toFixed(4)}` : pos.stop_loss_enabled === false ? <span className="text-slate-400 dark:text-zinc-500">Disabled</span> : '—'}</div>
-                                                    {pos.pending_stop_loss_price != null && (
-                                                        <div className="text-[10px] font-bold text-orange-500 dark:text-orange-400 mt-0.5 flex items-center gap-1">
-                                                            <span className="w-1.5 h-1.5 rounded-full bg-orange-500 animate-pulse"></span>
-                                                            → ${pos.pending_stop_loss_price.toFixed(4)}
-                                                        </div>
-                                                    )}
-                                                </>
-                                            )}
-                                        </div>
-                                        <div>
-                                            <div className="text-[10px] text-slate-500 dark:text-zinc-500 mb-1">{isPending ? 'Pending For' : 'Running Time'}</div>
-                                            <div className="text-sm font-bold text-slate-900 dark:text-white">{formatElapsed(pos.opened_at_iso) || '—'}</div>
-                                        </div>
-                                    </div>
-
-                                    {isPending ? (
-                                        <div className="mt-auto py-2.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/20 text-center text-[11px] font-bold text-amber-700 dark:text-amber-400">
-                                            Waiting for fill confirmation — no position exists yet to close.
-                                        </div>
-                                    ) : isClosing && limitCloseFor !== pos.id ? (
-                                        <div className="mt-auto py-2.5 px-3 rounded-xl bg-orange-50 dark:bg-orange-500/10 border border-orange-200 dark:border-orange-500/20 text-center text-[11px] font-bold text-orange-700 dark:text-orange-400 flex items-center justify-center gap-2 flex-wrap">
-                                            <span>
-                                                {pos.close_limit_price != null
-                                                    ? `Limit close resting @ $${pos.close_limit_price.toFixed(4)} — closing when filled.`
-                                                    : 'Closing at market — should reflect within a few seconds.'}
-                                            </span>
-                                            {pos.close_limit_price != null && (
-                                                <button
-                                                    onClick={() => { setLimitCloseFor(pos.id); setLimitPriceInput(pos.close_limit_price.toFixed(4)); }}
-                                                    className="underline decoration-dotted hover:text-orange-900 dark:hover:text-orange-200 transition-colors shrink-0"
-                                                    title="Edit the resting limit close price"
-                                                >
-                                                    Edit price
-                                                </button>
-                                            )}
-                                        </div>
-                                    ) : limitCloseFor === pos.id ? (
-                                        <div className="mt-auto space-y-2">
-                                            <div className="relative">
-                                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500 text-xs">$</span>
-                                                <input
-                                                    type="number" autoFocus value={limitPriceInput}
-                                                    onChange={e => setLimitPriceInput(e.target.value)}
-                                                    onKeyDown={e => { if (e.key === 'Enter') handleLimitCloseSubmit(pos); if (e.key === 'Escape') setLimitCloseFor(null); }}
-                                                    placeholder="Limit price"
-                                                    className="w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-700 rounded-xl pl-6 pr-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-indigo-500 transition-colors"
-                                                />
-                                            </div>
-                                            <div className="flex gap-2">
-                                                <button onClick={() => { setLimitCloseFor(null); setLimitPriceInput(''); }}
-                                                    className="flex-1 py-2 rounded-xl border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-400 font-bold text-xs hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">
-                                                    Cancel
-                                                </button>
-                                                <button onClick={() => handleLimitCloseSubmit(pos)}
-                                                    className="flex-1 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-bold text-xs transition-colors">
-                                                    {isClosing ? 'Update Limit Price' : 'Confirm Limit Close'}
-                                                </button>
-                                            </div>
-                                        </div>
-                                    ) : (
-                                        <div className="flex gap-2 mt-auto">
-                                            <button
-                                                onClick={() => handleClosePosition(pos)}
-                                                className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 font-bold text-xs hover:bg-red-50 dark:hover:bg-red-900/20 hover:text-red-600 dark:hover:text-red-400 hover:border-red-200 dark:hover:border-red-800 transition-colors"
-                                            >
-                                                Market Close
-                                            </button>
-                                            <button
-                                                onClick={() => { setLimitCloseFor(pos.id); setLimitPriceInput(currentPrice.toFixed(4)); }}
-                                                className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 font-bold text-xs hover:bg-indigo-50 dark:hover:bg-indigo-900/20 hover:text-indigo-600 dark:hover:text-indigo-400 hover:border-indigo-200 dark:hover:border-indigo-800 transition-colors"
-                                            >
-                                                Limit Close
-                                            </button>
-                                        </div>
-                                    )}
-                                </div>
-                            );
-                        })}
                     </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
+                        {kpi('Total positions', openCount,
+                            <span className="text-emerald-600 dark:text-emerald-400">{trend ? `▲ ${trend.opened_in_range} opened in ${trendRange === '24H' ? '24h' : '7d'}` : ' '}</span>,
+                            'M4 6h16M4 10h16M4 14h16M4 18h16', 'bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400',
+                            <Sparkline data={trendPoints} dataKey="open_positions" color="#6366f1" />)}
+                        {kpi('Total notional', fmtUsd2(totalNotional),
+                            trend && trend.notional_change_pct != null
+                                ? <span className={pnlTone(trend.notional_change_pct)}>{trend.notional_change_pct >= 0 ? '▲' : '▼'} {Math.abs(trend.notional_change_pct).toFixed(1)}% vs {trendRange === '24H' ? '24h' : '7d'} ago</span>
+                                : <span className="text-slate-500 dark:text-zinc-400">Margin {fmtUsd2(live.reduce((s, r) => s + r.margin, 0))}</span>,
+                            'M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z',
+                            'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+                            <Sparkline data={trendPoints} dataKey="notional" color="#10b981" />)}
+                        {kpi('Total unrealized P&L', <span className={pnlTone(totalPnl)}>{fmtSignedUsd(totalPnl)}</span>,
+                            <span className={pnlTone(totalPnl)}>{totalPnl >= 0 ? '▲' : '▼'} {Math.abs(totalCost ? totalPnl / totalCost * 100 : 0).toFixed(2)}% of cost</span>,
+                            'M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z',
+                            totalPnl >= 0 ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400',
+                            <Sparkline data={trendPoints} dataKey="unrealized_pnl" color={totalPnl >= 0 ? '#10b981' : '#ef4444'} />)}
+                        {kpi('Profitable positions', <>{profitable} <span className="text-sm text-slate-500 dark:text-zinc-400">({share(profitable).toFixed(0)}%)</span></>,
+                            <span className="text-slate-500 dark:text-zinc-400">{profitable ? `Best ${fmtSignedUsd(Math.max(...live.map(r => r.pnl)))}` : 'None in profit'}</span>,
+                            'M5 13l4 4L19 7', 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+                            shareBar(share(profitable), 'bg-emerald-500'))}
+                        {kpi('Losing positions', <>{losing} <span className="text-sm text-slate-500 dark:text-zinc-400">({share(losing).toFixed(0)}%)</span></>,
+                            <span className="text-slate-500 dark:text-zinc-400">{losing ? `Worst ${fmtSignedUsd(Math.min(...live.map(r => r.pnl)))}` : 'None at a loss'}</span>,
+                            'M6 18L18 6M6 6l12 12', 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400',
+                            shareBar(share(losing), 'bg-red-500'))}
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-[1.7fr_1.15fr_1.15fr] gap-4">
+                        <div className="panel rounded-2xl p-5 flex flex-col min-w-0 lg:col-span-2 2xl:col-span-1">
+                            <div className="flex items-center justify-between gap-3 mb-3">
+                                <div>
+                                    <div className="text-sm font-black text-slate-900 dark:text-white">Unrealized P&L trend</div>
+                                    <div className="text-[11px] text-slate-500 dark:text-zinc-500">All positions open at each point, marked to that time's price</div>
+                                </div>
+                                <ThemedSelect value={trendRange} onChange={setTrendRange} className="text-xs"
+                                    options={[{ value: '24H', label: 'Last 24h' }, { value: '7D', label: 'Last 7 days' }]} />
+                            </div>
+                            <div className="h-[210px]">
+                                {trendPoints.length > 1 ? (
+                                    <ResponsiveContainer width="100%" height="100%">
+                                        <AreaChart data={trendPoints} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                                            <defs>
+                                                <linearGradient id="upnlFill" x1="0" y1="0" x2="0" y2="1">
+                                                    <stop offset={zeroOffset} stopColor="#10b981" stopOpacity={0.3} />
+                                                    <stop offset={zeroOffset} stopColor="#ef4444" stopOpacity={0.3} />
+                                                </linearGradient>
+                                                <linearGradient id="upnlStroke" x1="0" y1="0" x2="0" y2="1">
+                                                    <stop offset={zeroOffset} stopColor="#10b981" />
+                                                    <stop offset={zeroOffset} stopColor="#ef4444" />
+                                                </linearGradient>
+                                            </defs>
+                                            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(113,113,122,0.2)" />
+                                            <XAxis dataKey="t" type="number" scale="time" domain={['dataMin', 'dataMax']} tickFormatter={fmtTrendTime}
+                                                tick={{ fontSize: 10, fill: '#71717a' }} tickLine={false} axisLine={false} minTickGap={40} />
+                                            <YAxis tick={{ fontSize: 10, fill: '#71717a' }} tickLine={false} axisLine={false} width={52}
+                                                tickFormatter={(v) => `${v < 0 ? '−' : ''}$${Math.abs(v).toFixed(Math.abs(v) >= 100 ? 0 : 2)}`} />
+                                            <ReferenceLine y={0} stroke="#71717a" strokeDasharray="4 4" />
+                                            <Tooltip content={<AnalyticsChartTooltip render={(p) => `${fmtTrendTime(p.t)} · ${fmtSignedUsd(p.unrealized_pnl)} · ${p.open_positions} open`} />} />
+                                            <Area type="monotone" dataKey="unrealized_pnl" baseValue={0} stroke="url(#upnlStroke)" strokeWidth={2} fill="url(#upnlFill)" isAnimationActive={false} />
+                                        </AreaChart>
+                                    </ResponsiveContainer>
+                                ) : <div className="h-full flex items-center justify-center text-sm text-slate-500 dark:text-zinc-500">{trend ? 'No position history in this range yet.' : 'Loading...'}</div>}
+                            </div>
+                        </div>
+
+                        <div className="panel rounded-2xl p-5 flex flex-col min-w-0">
+                            <div className="text-sm font-black text-slate-900 dark:text-white mb-3">Positions by status</div>
+                            <div className="flex-1 flex items-center gap-4">
+                                <div className="relative w-[128px] h-[128px] shrink-0">
+                                    <ResponsiveContainer width="100%" height="100%">
+                                        <PieChart>
+                                            <Pie data={openCount ? statusSlices.filter(s => s.value) : [{ key: 'none', value: 1, color: 'rgba(113,113,122,0.25)' }]} dataKey="value" nameKey="key"
+                                                innerRadius="72%" outerRadius="96%" startAngle={90} endAngle={-270} paddingAngle={openCount ? 2 : 0} stroke="none" isAnimationActive={false}>
+                                                {(openCount ? statusSlices.filter(s => s.value) : [{ key: 'none', color: 'rgba(113,113,122,0.25)' }]).map(s => <Cell key={s.key} fill={s.color} />)}
+                                            </Pie>
+                                        </PieChart>
+                                    </ResponsiveContainer>
+                                    <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+                                        <div className="text-2xl font-black text-slate-900 dark:text-white number">{openCount}</div>
+                                        <div className="text-[10px] text-slate-500 dark:text-zinc-500">Total</div>
+                                    </div>
+                                </div>
+                                <div className="flex-1 space-y-2.5 min-w-0">
+                                    {statusSlices.map(s => (
+                                        <div key={s.key} className="flex items-center gap-2 text-xs">
+                                            <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: s.color }}></span>
+                                            <span className="flex-1 text-slate-600 dark:text-zinc-300 truncate">{s.key}</span>
+                                            <span className="font-black text-slate-900 dark:text-white number w-6 text-right">{s.value}</span>
+                                            <span className="text-slate-500 dark:text-zinc-500 number w-9 text-right">{share(s.value).toFixed(0)}%</span>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="panel rounded-2xl p-5 flex flex-col min-w-0">
+                            <div className="flex items-center justify-between mb-3">
+                                <div className="text-sm font-black text-slate-900 dark:text-white">Top movers</div>
+                                <DashLink label="View all →" onClick={() => { setSortBy('pnl'); changeView('list'); }} />
+                            </div>
+                            <div className="space-y-1">
+                                {topMovers.length === 0 && <div className="py-8 text-center text-sm text-slate-500 dark:text-zinc-500">No open positions.</div>}
+                                {topMovers.map(r => (
+                                    <div key={r.pos.id} className="flex items-center gap-2.5 py-1.5">
+                                        <CoinAvatar symbol={r.pos.symbol} size="w-7 h-7 text-[9px]" />
+                                        <span className="flex-1 text-xs font-bold text-slate-700 dark:text-zinc-200 truncate">{r.pos.symbol}</span>
+                                        <span className={`text-xs font-black number ${pnlTone(r.pnl)}`}>{fmtSignedUsd(r.pnl)}</span>
+                                        <span className={`text-[10px] font-bold number w-14 text-center py-0.5 rounded-md ${r.pnl >= 0 ? 'bg-emerald-500/10' : 'bg-red-500/10'} ${pnlTone(r.pnl)}`}>{fmtSignedPct(r.pnlPct, 2)}</span>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                            {segment([{ key: 'All', label: 'All', count: rows.length }, { key: 'Long', label: 'Long', count: longCount }, { key: 'Short', label: 'Short', count: shortCount }], sideFilter, setSideFilter)}
+                            {segment([{ key: 'All', label: 'All', count: rows.length }, { key: 'Open', label: 'Open', count: openCount }, { key: 'Pending', label: 'Pending', count: pendingCount }], statusFilter, setStatusFilter)}
+                        </div>
+                        <div className="flex items-center gap-2">
+                            <ThemedSelect value={groupBy} onChange={setGroupBy} className="text-sm" options={[
+                                { value: 'none',   label: 'Group: None' },
+                                { value: 'side',   label: 'Group: Side' },
+                                { value: 'result', label: 'Group: Profit / loss' },
+                            ]} />
+                            <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-zinc-900/60 border border-slate-200 dark:border-zinc-800" role="group" aria-label="Layout">
+                                {[['grid', 'Cards', 'M4 5a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1V5zm10 0a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1V5zM4 15a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1v-4zm10 0a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1v-4z'],
+                                  ['list', 'Table', 'M4 6h16M4 12h16M4 18h16']].map(([key, label, d]) => (
+                                    <button key={key} type="button" onClick={() => changeView(key)} aria-pressed={view === key} title={label} aria-label={label}
+                                        className={`w-8 h-7 rounded-lg flex items-center justify-center transition-colors ${view === key ? 'bg-white dark:bg-zinc-700 text-emerald-600 dark:text-emerald-400 shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'}`}>
+                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={d}/></svg>
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+                    </div>
+
+                    {isLoading && <div className="py-16 text-center text-slate-500 font-bold">Calculating live positions...</div>}
+                    {!isLoading && rows.length === 0 && (
+                        <div className="p-12 text-center text-slate-500 border-2 border-dashed border-slate-200 dark:border-zinc-800 rounded-2xl">No active positions. The bots are currently flat.</div>
+                    )}
+                    {!isLoading && rows.length > 0 && visible.length === 0 && (
+                        <div className="p-12 text-center text-slate-500 border-2 border-dashed border-slate-200 dark:border-zinc-800 rounded-2xl">No positions match your filters.</div>
+                    )}
+
+                    {visible.length > 0 && groups.map(g => (
+                        <div key={g.key} className="space-y-3">
+                            {g.label && <div className="flex items-center gap-2 text-xs font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider">{g.label}<span className="text-[10px] px-1.5 py-0.5 rounded-md bg-slate-200 dark:bg-zinc-800 number">{g.items.length}</span></div>}
+                            {view === 'grid' ? (
+                                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">{g.items.map(card)}</div>
+                            ) : (
+                                <div className="panel rounded-2xl overflow-x-auto">
+                                    <table className="w-full min-w-[1000px]">
+                                        <thead className="sticky top-0 bg-slate-50/95 dark:bg-zinc-900/95 backdrop-blur z-10">
+                                            <tr className="border-b border-slate-200 dark:border-zinc-800">
+                                                <SortHeader as="th" label="Symbol" sortKey="symbol" className={th} {...tableSort} />
+                                                <SortHeader as="th" label="Notional" sortKey="size" align="right" className={th} {...tableSort} />
+                                                <SortHeader as="th" label="Entry → Mark" sortKey="entry" align="right" className={th} {...tableSort} />
+                                                <SortHeader as="th" label="Unrealized" sortKey="pnl" align="right" className={th} {...tableSort} />
+                                                <SortHeader as="th" label="Progress to TP" sortKey="progress" className={th} {...tableSort} />
+                                                <SortHeader as="th" label="Take profit" sortKey="tp" align="right" className={th} {...tableSort} />
+                                                <th className={`${th} text-left`}>Stop loss</th>
+                                                <SortHeader as="th" label="Margin" sortKey="margin" align="right" className={th} {...tableSort} />
+                                                <SortHeader as="th" label="Age" sortKey="age" align="right" className={th} {...tableSort} />
+                                                <th className={`${th} text-right`}>Actions</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>{g.items.map(tableRow)}</tbody>
+                                    </table>
+                                </div>
+                            )}
+                        </div>
+                    ))}
+
+                    {confirmClose && (
+                        <div className="fixed inset-0 z-[110] bg-black/50 flex items-center justify-center p-4" onClick={() => setConfirmClose(null)}>
+                            <div role="dialog" aria-modal="true" aria-labelledby="confirm-close-title" onClick={e => e.stopPropagation()}
+                                className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-2xl p-6">
+                                <div className="flex items-center gap-3 mb-3">
+                                    <CoinAvatar symbol={confirmClose.pos.symbol} />
+                                    <div>
+                                        <h2 id="confirm-close-title" className="text-base font-black text-slate-900 dark:text-white">Close {confirmClose.pos.symbol} at market?</h2>
+                                        <div className="text-xs text-slate-500 dark:text-zinc-400">{confirmClose.isLong ? 'Long' : 'Short'} {confirmClose.absQty.toLocaleString(undefined, { maximumFractionDigits: 4 })} · entry ${confirmClose.pos.avg_entry.toFixed(4)}</div>
+                                    </div>
+                                </div>
+                                <p className="text-sm text-slate-600 dark:text-zinc-300 mb-5">
+                                    Closes the whole position now at the market price, locking in about <span className={`font-bold ${pnlTone(confirmClose.pnl)}`}>{fmtSignedUsd(confirmClose.pnl)}</span> before fees. Its take-profit order is cancelled.
+                                </p>
+                                <div className="flex justify-end gap-2">
+                                    <button type="button" onClick={() => setConfirmClose(null)} className="px-4 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-sm font-bold text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800">Cancel</button>
+                                    <button type="button" autoFocus onClick={() => { requestClose(confirmClose.pos, null); setConfirmClose(null); }}
+                                        className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-sm font-bold text-white">Close position</button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {limitCloseFor && (
+                        <div className="fixed inset-0 z-[110] bg-black/50 flex items-center justify-center p-4" onClick={() => setLimitCloseFor(null)}>
+                            <div role="dialog" aria-modal="true" aria-labelledby="limit-close-title" onClick={e => e.stopPropagation()}
+                                className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-2xl p-6">
+                                <h2 id="limit-close-title" className="text-base font-black text-slate-900 dark:text-white mb-1">
+                                    {limitCloseFor.close_requested ? 'Edit limit close' : 'Limit close'} · {limitCloseFor.symbol}
+                                </h2>
+                                <p className="text-xs text-slate-500 dark:text-zinc-400 mb-4">A resting order closes the whole position when the price reaches your limit.</p>
+                                <label htmlFor="limit-close-price" className="text-[11px] font-bold text-slate-500 dark:text-zinc-400">Limit price</label>
+                                <div className="relative mt-1 mb-5">
+                                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500 text-sm">$</span>
+                                    <input id="limit-close-price" type="number" autoFocus value={limitPriceInput} onChange={e => setLimitPriceInput(e.target.value)}
+                                        onKeyDown={e => { if (e.key === 'Enter') handleLimitCloseSubmit(limitCloseFor); if (e.key === 'Escape') setLimitCloseFor(null); }}
+                                        className="w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-700 rounded-xl pl-7 pr-3 py-2 text-sm font-bold text-slate-900 dark:text-white outline-none focus:border-emerald-500 transition-colors" />
+                                </div>
+                                <div className="flex justify-end gap-2">
+                                    <button type="button" onClick={() => setLimitCloseFor(null)} className="px-4 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-sm font-bold text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800">Cancel</button>
+                                    <button type="button" onClick={() => handleLimitCloseSubmit(limitCloseFor)}
+                                        className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-sm font-bold text-white">{limitCloseFor.close_requested ? 'Update limit price' : 'Place limit close'}</button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
                 </div>
             );
         };
@@ -7656,7 +7987,7 @@
                         />
                         <main className="flex-1 overflow-y-auto p-4 lg:p-6 no-scrollbar relative">
                             <div className="max-w-[1600px] mx-auto h-full flex flex-col">
-                                {!['Market Overview', 'Bot Center', 'Order History', 'Trade History', 'Anomaly Scanner', 'Trading Analytics', 'Portfolio Analytics'].includes(activeTab) && (
+                                {!['Market Overview', 'Bot Center', 'Positions', 'Order History', 'Trade History', 'Anomaly Scanner', 'Trading Analytics', 'Portfolio Analytics'].includes(activeTab) && (
                                     <div className="flex items-center justify-between mb-5">
                                         <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">{activeTab}</h1>
                                     </div>
