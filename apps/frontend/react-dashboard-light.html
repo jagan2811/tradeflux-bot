@@ -1903,33 +1903,74 @@
         };
 
         // --- DASHBOARD COMPONENTS WIDGETS ---
+        // Signals per bucket across the feed's time span, for the KPI
+        // sparklines (the API keeps the latest 100 signals; each id is its
+        // epoch-ms timestamp).
+        const _signalBuckets = (signals, buckets = 14) => {
+            if (!signals.length) return [];
+            const times = signals.map(s => s.id);
+            const start = Math.min(...times), end = Math.max(Date.now(), Math.max(...times));
+            const width = Math.max(1, (end - start) / buckets);
+            const out = Array.from({ length: buckets }, (_, i) => ({ i, all: 0, buy: 0, sell: 0, traded: 0 }));
+            signals.forEach(s => {
+                const b = out[Math.min(buckets - 1, Math.floor((s.id - start) / width))];
+                b.all += 1;
+                if (s.side === 'BUY') b.buy += 1; else b.sell += 1;
+                if (s.traded !== false) b.traded += 1;
+            });
+            return out;
+        };
+
+        // Bar-style sparkline: signals are counts per interval, so bars read
+        // better than a line.
+        const MiniBars = ({ data, dataKey, color }) => {
+            const { BarChart, Bar, ResponsiveContainer } = window.Recharts;
+            if (!data || data.length < 2) return <div className="w-20 h-9" />;
+            return (
+                <div className="w-20 h-9 shrink-0" aria-hidden="true">
+                    <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={data} margin={{ top: 2, right: 0, left: 0, bottom: 0 }} barCategoryGap={1}>
+                            <Bar dataKey={dataKey} fill={color} radius={[2, 2, 0, 0]} isAnimationActive={false} />
+                        </BarChart>
+                    </ResponsiveContainer>
+                </div>
+            );
+        };
+
         const LiveSignalsFeed = () => {
             const [filterCategory, setFilterCategory] = useState('Live Signals');
             const [filterSide, setFilterSide] = useState('All');
+            const [filterTraded, setFilterTraded] = useState('all');
+            const [sortBy, setSortBy] = useState('confidence');
+            const [search, setSearch] = useState('');
             const [signals, setSignals] = useState([]);
             const [isLoading, setIsLoading] = useState(true);
+            const [refreshing, setRefreshing] = useState(false);
             const [page, setPage] = useState(1);
-            const itemsPerPage = 6;
+            const [pageSize, setPageSize] = useState(10);
 
+            const fetchSignals = async () => {
+                try {
+                    const res = await fetch('http://localhost:8000/api/signals');
+                    if (res.ok) setSignals(await res.json());
+                } catch (err) {
+                    console.error("Signals API Error:", err);
+                } finally {
+                    setIsLoading(false);
+                }
+            };
             useEffect(() => {
-                const fetchSignals = async () => {
-                    try {
-                        const res = await fetch('http://localhost:8000/api/signals');
-                        if (res.ok) setSignals(await res.json());
-                    } catch (err) {
-                        console.error("Signals API Error:", err);
-                    } finally {
-                        setIsLoading(false);
-                    }
-                };
                 fetchSignals();
                 const interval = setInterval(fetchSignals, 5000); // Poll every 5 seconds
                 return () => clearInterval(interval);
             }, []);
+            useEffect(() => { setPage(1); }, [filterSide, filterTraded, search, sortBy, pageSize]);
 
-            let filtered = signals
-                .filter(sig => filterSide === 'All' || sig.side === filterSide.toUpperCase())
-                .sort((a, b) => b.conf - a.conf); // Confidence, high to low
+            const refresh = async () => {
+                setRefreshing(true);
+                await fetchSignals();
+                setRefreshing(false);
+            };
 
             // Counts always reflect the FULL signals feed, not the current
             // side filter -- otherwise selecting "Buy" would make its own
@@ -1939,95 +1980,181 @@
                 Buy:  signals.filter(sig => sig.side === 'BUY').length,
                 Sell: signals.filter(sig => sig.side === 'SELL').length,
             };
+            const traded = signals.filter(s => s.traded !== false).length;
+            const pairCounts = signals.reduce((m, s) => ({ ...m, [s.symbol]: (m[s.symbol] || 0) + 1 }), {});
+            const busiestPair = Object.entries(pairCounts).sort((a, b) => b[1] - a[1])[0];
+            const avgConf = signals.length ? signals.reduce((s, x) => s + x.conf, 0) / signals.length : null;
+            const oldest = signals.length ? new Date(Math.min(...signals.map(s => s.id))) : null;
+            const buckets = useMemo(() => _signalBuckets(signals), [signals]);
+            const pct = (n) => signals.length ? Math.round(n / signals.length * 100) : 0;
 
-            const totalPages = Math.ceil(filtered.length / itemsPerPage) || 1;
-            const paginated = filtered.slice((page - 1) * itemsPerPage, page * itemsPerPage);
+            const filtered = signals
+                .filter(sig => filterSide === 'All' || sig.side === filterSide.toUpperCase())
+                .filter(sig => filterTraded === 'all' || (filterTraded === 'traded' ? sig.traded !== false : sig.traded === false))
+                .filter(sig => sig.symbol.toLowerCase().includes(search.trim().toLowerCase()) || sig.strategy.toLowerCase().includes(search.trim().toLowerCase()))
+                .sort((a, b) => sortBy === 'newest' ? b.id - a.id : b.conf - a.conf || b.id - a.id);
+
+            const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+            const current = Math.min(page, totalPages);
+            const paginated = filtered.slice((current - 1) * pageSize, current * pageSize);
+
+            // Five KPI cards: 3 + 2 filling a 6-column row at lg (the first
+            // three span 2 columns, the last two span 3), all on one row at 2xl.
+            // kpiIndex counts calls in render order.
+            let kpiIndex = 0;
+            const kpi = (label, value, sub, iconPath, iconClass, aside) => (
+                <div className={`panel rounded-2xl p-4 flex flex-col gap-2 min-w-0 ${kpiIndex++ < 3 ? 'lg:col-span-2' : 'lg:col-span-3'} 2xl:col-span-1`}>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${iconClass}`}>
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={iconPath}/></svg>
+                        </div>
+                        <div className="text-xs font-bold text-slate-500 dark:text-zinc-400 truncate">{label}</div>
+                    </div>
+                    <div className="flex items-end justify-between gap-3 min-w-0">
+                        <div className="min-w-0">
+                            <div className="text-xl font-black text-slate-900 dark:text-white number whitespace-nowrap">{value}</div>
+                            <div className="text-[11px] font-bold mt-0.5 truncate text-slate-500 dark:text-zinc-400">{sub}</div>
+                        </div>
+                        {aside}
+                    </div>
+                </div>
+            );
+
+            const confTone = (c) => c >= 85 ? 'bg-sky-500' : c >= 70 ? 'bg-emerald-500' : 'bg-amber-500';
 
             return (
-                <div className="panel p-5 rounded-2xl flex flex-col min-h-[500px] relative">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6 pb-4 border-b border-slate-200 dark:border-zinc-800">
-                        <div className="flex items-center p-1 bg-slate-50 dark:bg-zinc-900/50 rounded-xl border border-slate-200 dark:border-zinc-800">
+                <div className="space-y-5 pb-5">
+                    <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+                        <div className="flex items-start gap-3">
+                            <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 mt-0.5">
+                                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0"/></svg>
+                            </div>
+                            <div>
+                                <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">Live Signals</h1>
+                                <p className="text-sm text-slate-500 dark:text-zinc-400 mt-1">Real-time trading signals from your active strategies.</p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="flex flex-col 2xl:flex-row 2xl:items-center justify-between gap-3">
+                        <div className="flex items-center p-1 bg-slate-100 dark:bg-zinc-900/60 rounded-xl border border-slate-200 dark:border-zinc-800 w-fit">
                             {['Live Signals', 'Crypto'].map(tab => (
-                                <button key={tab} onClick={() => setFilterCategory(tab)} className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all ${filterCategory === tab ? 'bg-emerald-500 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'}`}>
+                                <button key={tab} type="button" onClick={() => setFilterCategory(tab)} aria-pressed={filterCategory === tab}
+                                    className={`px-4 py-1.5 text-xs font-bold rounded-lg whitespace-nowrap transition-all ${filterCategory === tab ? 'bg-emerald-500 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'}`}>
                                     {tab}
                                 </button>
                             ))}
                         </div>
-                        <div className="flex items-center gap-3">
-                            <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-zinc-900/50 p-1 rounded-lg border border-slate-200 dark:border-zinc-800">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-zinc-900/60 border border-slate-200 dark:border-zinc-800">
                                 {['All', 'Buy', 'Sell'].map(s => (
-                                    <button key={s} onClick={() => { setFilterSide(s); setPage(1); }} className={`px-3 py-1 text-xs font-bold rounded-md transition-colors ${filterSide === s ? 'bg-white dark:bg-zinc-700 text-slate-800 dark:text-white shadow-sm border border-slate-200 dark:border-transparent' : 'text-slate-400 dark:text-zinc-500 hover:text-slate-700 dark:hover:text-white'}`}>{s} ({sideCounts[s]})</button>
+                                    <button key={s} type="button" onClick={() => setFilterSide(s)} aria-pressed={filterSide === s}
+                                        className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-colors flex items-center gap-2 ${filterSide === s ? 'bg-white dark:bg-zinc-700 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'}`}>
+                                        {s}
+                                        <span className={`text-[10px] min-w-[1.25rem] px-1.5 py-0.5 rounded-md number ${filterSide === s ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-slate-200 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400'}`}>{sideCounts[s]}</span>
+                                    </button>
                                 ))}
                             </div>
-                        </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 overflow-y-auto no-scrollbar content-start">
-                        {isLoading && <div className="absolute inset-0 flex items-center justify-center text-slate-500 font-bold z-10">Listening for signals...</div>}
-                        {!isLoading && filtered.length === 0 && <div className="col-span-full text-center text-slate-500 dark:text-zinc-500 mt-10">No active signals generated yet.</div>}
-
-                        {paginated.map(sig => {
-                            const isBuy = sig.side === 'BUY';
-                            const sideColor = isBuy ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20' : 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/20';
-                            const confBar = sig.conf > 85 ? 'bg-brand-blue' : (sig.conf > 70 ? 'bg-emerald-500' : 'bg-amber-500');
-
-                            return (
-                                <div key={sig.id} className="h-[168px] p-4 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/40 hover:border-indigo-500/40 transition-colors flex flex-col">
-                                    <div className="flex justify-between items-start mb-3 min-w-0">
-                                        <div className="flex items-center gap-3 min-w-0">
-                                            <div className="w-10 h-10 shrink-0 rounded-xl bg-slate-800 dark:bg-zinc-800 flex items-center justify-center text-white font-bold text-xs shadow-md">
-                                                {sig.symbol.substring(0, 3)}
-                                            </div>
-                                            <div className="min-w-0">
-                                                <div className="flex items-center gap-2 flex-wrap">
-                                                    <span className="font-bold text-slate-900 dark:text-white text-base truncate">{sig.symbol}</span>
-                                                    <span className={`shrink-0 px-2 py-0.5 rounded text-[10px] font-bold border ${sideColor}`}>{sig.side}</span>
-                                                    <span className="shrink-0 px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-500/10 text-purple-600 dark:text-purple-400 text-[10px] font-bold border border-purple-200 dark:border-purple-500/20">{sig.strategy}</span>
-                                                    {sig.traded === false && (
-                                                        <span className="shrink-0 px-1.5 py-0.5 rounded bg-slate-200 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400 text-[10px] font-bold border border-slate-300 dark:border-zinc-700">SKIPPED</span>
-                                                    )}
-                                                </div>
-                                                <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5 truncate">{sig.assetType} • {sig.time} (UTC)</div>
-                                            </div>
-                                        </div>
-                                        <div className="text-right shrink-0 pl-2">
-                                            <div className="text-[10px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider">Entry</div>
-                                            <div className="text-sm font-bold text-slate-900 dark:text-white number mt-0.5">{sig.entry}</div>
-                                        </div>
-                                    </div>
-
-                                    <div className="grid grid-cols-3 gap-4 pt-3 mt-auto border-t border-slate-200 dark:border-zinc-800/80 text-xs">
-                                        <div>
-                                            <div className="text-slate-500 dark:text-zinc-500 mb-0.5">Take Profit</div>
-                                            <div className="font-bold number text-emerald-600 dark:text-emerald-400 truncate">{sig.tp}</div>
-                                        </div>
-                                        <div>
-                                            <div className="text-slate-500 dark:text-zinc-500 mb-0.5">Stop Loss</div>
-                                            <div className="font-bold number text-red-500 dark:text-red-400 truncate">{sig.sl}</div>
-                                        </div>
-                                        <div>
-                                            <div className="flex justify-between text-slate-500 dark:text-zinc-500 mb-1">
-                                                <span>Confidence</span>
-                                                <span className="font-bold text-slate-900 dark:text-white number">{sig.conf}%</span>
-                                            </div>
-                                            <div className="h-1.5 bg-slate-200 dark:bg-zinc-800 rounded-full overflow-hidden">
-                                                <div className={`h-full ${confBar} rounded-full`} style={{ width: `${sig.conf}%` }}></div>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-                            );
-                        })}
-                    </div>
-
-                    {totalPages > 1 && (
-                        <div className="mt-4 flex items-center justify-end gap-4 pt-4 border-t border-slate-200 dark:border-zinc-800 shrink-0">
-                            <span className="text-xs text-slate-500 dark:text-zinc-400 font-medium">Page {page} of {totalPages}</span>
-                            <div className="flex gap-2">
-                                <button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page === 1} className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 disabled:opacity-50 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">Previous</button>
-                                <button onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={page === totalPages} className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 disabled:opacity-50 hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">Next</button>
+                            <ThemedSelect value={filterTraded} onChange={setFilterTraded} className="text-sm" options={[
+                                { value: 'all',     label: 'All signals' },
+                                { value: 'traded',  label: 'Traded only' },
+                                { value: 'skipped', label: 'Skipped only' },
+                            ]} />
+                            <ThemedSelect value={sortBy} onChange={setSortBy} className="text-sm" options={[
+                                { value: 'confidence', label: 'Sort: Confidence' },
+                                { value: 'newest',     label: 'Sort: Newest' },
+                            ]} />
+                            <div className="relative">
+                                <svg className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
+                                <input id="signals-search" type="text" placeholder="Search signals..." value={search} onChange={e => setSearch(e.target.value)}
+                                    className="bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 rounded-xl pl-9 pr-4 py-2 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 outline-none focus:border-emerald-500 transition-colors w-48" />
                             </div>
+                            <button type="button" onClick={refresh} title="Refresh now" aria-label="Refresh signals"
+                                className="w-9 h-9 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#121214] flex items-center justify-center text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white transition-colors">
+                                <svg className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+                            </button>
                         </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 2xl:grid-cols-5 gap-4">
+                        {kpi('Total signals', signals.length,
+                            oldest ? `Since ${oldest.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' })} UTC` : 'Waiting for signals',
+                            'M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0',
+                            'bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400',
+                            <MiniBars data={buckets} dataKey="all" color="#6366f1" />)}
+                        {kpi('Buy signals', sideCounts.Buy, `${pct(sideCounts.Buy)}% of the feed`,
+                            'M5 10l7-7m0 0l7 7m-7-7v18', 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+                            <MiniBars data={buckets} dataKey="buy" color="#10b981" />)}
+                        {kpi('Sell signals', sideCounts.Sell, `${pct(sideCounts.Sell)}% of the feed`,
+                            'M19 14l-7 7m0 0l-7-7m7 7V3', 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400',
+                            <MiniBars data={buckets} dataKey="sell" color="#ef4444" />)}
+                        {kpi('Active pairs', Object.keys(pairCounts).length,
+                            busiestPair ? `Most active ${baseAsset(busiestPair[0])} ×${busiestPair[1]}` : '—',
+                            'M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4',
+                            'bg-sky-50 dark:bg-sky-500/10 text-sky-600 dark:text-sky-400', null)}
+                        {kpi('Traded', <>{traded} <span className="text-sm text-slate-500 dark:text-zinc-400">({pct(traded)}%)</span></>,
+                            avgConf != null ? `Avg confidence ${avgConf.toFixed(0)}%` : '—',
+                            'M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z', 'bg-violet-50 dark:bg-violet-500/10 text-violet-600 dark:text-violet-400',
+                            <MiniBars data={buckets} dataKey="traded" color="#8b5cf6" />)}
+                    </div>
+
+                    <div className={`relative ${isLoading ? 'min-h-[320px]' : ''}`}>
+                        {isLoading && <div className="absolute inset-0 flex items-center justify-center text-slate-500 font-bold z-10">Listening for signals...</div>}
+                        {!isLoading && filtered.length === 0 && (
+                            <div className="p-12 text-center text-slate-500 dark:text-zinc-500 border-2 border-dashed border-slate-200 dark:border-zinc-800 rounded-2xl">
+                                {signals.length ? 'No signals match your filters.' : 'No signals generated yet.'}
+                            </div>
+                        )}
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                            {paginated.map(sig => {
+                                const isBuy = sig.side === 'BUY';
+                                const skipped = sig.traded === false;
+                                return (
+                                    <div key={sig.id} className={`panel rounded-2xl p-4 flex flex-col gap-3 transition-colors hover:border-slate-300 dark:hover:border-zinc-600 ${skipped ? 'opacity-80' : ''}`}>
+                                        <div className="flex items-start gap-3 min-w-0">
+                                            <CoinAvatar symbol={sig.symbol} size="w-11 h-11 text-[11px]" />
+                                            <div className="min-w-0 flex-1">
+                                                <div className="flex items-center gap-1.5 flex-wrap">
+                                                    <span className="font-black text-slate-900 dark:text-white text-base truncate">{sig.symbol}</span>
+                                                    <span className={`shrink-0 px-2 py-0.5 rounded-md text-[10px] font-black ${isBuy ? 'bg-emerald-500 text-white' : 'bg-red-500 text-white'}`}>{sig.side}</span>
+                                                    <span className="shrink-0 px-1.5 py-0.5 rounded-md bg-violet-500/10 text-violet-600 dark:text-violet-300 text-[10px] font-bold ring-1 ring-violet-500/20">{sig.strategy}</span>
+                                                    {skipped && <span className="shrink-0 px-1.5 py-0.5 rounded-md bg-slate-200 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400 text-[10px] font-bold">SKIPPED</span>}
+                                                </div>
+                                                <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1 truncate">{sig.assetType} · {sig.time} (UTC)</div>
+                                            </div>
+                                            <div className="text-right shrink-0">
+                                                <div className="text-[10px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider">Entry</div>
+                                                <div className="text-base font-black text-slate-900 dark:text-white number mt-0.5">{sig.entry}</div>
+                                            </div>
+                                        </div>
+                                        <div className="grid grid-cols-[1fr_1fr_1.4fr] gap-4 pt-3 border-t border-slate-100 dark:border-zinc-800/80 text-xs">
+                                            <div className="min-w-0">
+                                                <div className="text-slate-500 dark:text-zinc-500 mb-0.5">Take profit</div>
+                                                <div className="text-sm font-black number text-emerald-600 dark:text-emerald-400 truncate">{sig.tp}</div>
+                                            </div>
+                                            <div className="min-w-0 border-l border-slate-100 dark:border-zinc-800/80 pl-4">
+                                                <div className="text-slate-500 dark:text-zinc-500 mb-0.5">Stop loss</div>
+                                                <div className="text-sm font-black number text-red-600 dark:text-red-400 truncate">{sig.sl}</div>
+                                            </div>
+                                            <div className="min-w-0 border-l border-slate-100 dark:border-zinc-800/80 pl-4">
+                                                <div className="flex justify-between text-slate-500 dark:text-zinc-500 mb-1.5">
+                                                    <span>Confidence</span>
+                                                    <span className="font-black text-slate-900 dark:text-white number">{sig.conf}%</span>
+                                                </div>
+                                                <div className="h-1.5 bg-slate-200 dark:bg-zinc-800 rounded-full overflow-hidden" role="img" aria-label={`Confidence ${sig.conf}%`}>
+                                                    <div className={`h-full ${confTone(sig.conf)} rounded-full`} style={{ width: `${sig.conf}%` }}></div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </div>
+
+                    {filtered.length > 0 && (
+                        <TablePagination page={current} pageSize={pageSize} total={filtered.length} noun="signals"
+                            onPage={setPage} onPageSize={setPageSize} sizes={[6, 10, 20, 50]} />
                     )}
                 </div>
             );
@@ -3359,13 +3486,7 @@
             );
         };
 
-        const TabLiveSignals = () => {
-            return (
-                <div className="space-y-6 pb-5">
-                    <LiveSignalsFeed />
-                </div>
-            );
-        };
+        const TabLiveSignals = () => <LiveSignalsFeed />;
 
         // Coin avatar colours for the Positions tab, picked by a stable hash
         // of the symbol so each coin keeps the same colour between renders.
@@ -3894,8 +4015,12 @@
             // KPI card: icon + label on top, value and a one-line note below,
             // with the sparkline / share bar at the bottom right so long
             // values never get squeezed.
+            // Five KPI cards: 3 + 2 filling a 6-column row at lg (the first
+            // three span 2 columns, the last two span 3), all on one row at 2xl.
+            // kpiIndex counts calls in render order.
+            let kpiIndex = 0;
             const kpi = (label, value, sub, iconPath, iconClass, aside) => (
-                <div className="panel rounded-2xl p-4 flex flex-col gap-2 min-w-0">
+                <div className={`panel rounded-2xl p-4 flex flex-col gap-2 min-w-0 ${kpiIndex++ < 3 ? 'lg:col-span-2' : 'lg:col-span-3'} 2xl:col-span-1`}>
                     <div className="flex items-center gap-2.5 min-w-0">
                         <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${iconClass}`}>
                             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={iconPath}/></svg>
@@ -3946,7 +4071,7 @@
                         </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 2xl:grid-cols-5 gap-4">
                         {kpi('Total positions', openCount,
                             <span className="text-emerald-600 dark:text-emerald-400">{trend ? `▲ ${trend.opened_in_range} opened in ${trendRange === '24H' ? '24h' : '7d'}` : ' '}</span>,
                             'M4 6h16M4 10h16M4 14h16M4 18h16', 'bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400',
@@ -7987,7 +8112,7 @@
                         />
                         <main className="flex-1 overflow-y-auto p-4 lg:p-6 no-scrollbar relative">
                             <div className="max-w-[1600px] mx-auto h-full flex flex-col">
-                                {!['Market Overview', 'Bot Center', 'Positions', 'Order History', 'Trade History', 'Anomaly Scanner', 'Trading Analytics', 'Portfolio Analytics'].includes(activeTab) && (
+                                {!['Market Overview', 'Live Signals', 'Bot Center', 'Positions', 'Order History', 'Trade History', 'Anomaly Scanner', 'Trading Analytics', 'Portfolio Analytics'].includes(activeTab) && (
                                     <div className="flex items-center justify-between mb-5">
                                         <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">{activeTab}</h1>
                                     </div>
