@@ -1,0 +1,502 @@
+{
+ "AAVE": {
+  "file": "aave.png",
+  "name": "Aave",
+  "source": "coingecko:aave"
+ },
+ "ADA": {
+  "file": "ada.png",
+  "name": "Cardano",
+  "source": "coingecko:cardano"
+ },
+ "AERO": {
+  "file": "aero.png",
+  "name": "Aerodrome Finance",
+  "source": "coingecko:aerodrome-finance"
+ },
+ "AI": {
+  "file": "ai.jpg",
+  "name": "Sleepless AI",
+  "source": "coingecko:sleepless-ai"
+ },
+ "AKE": {
+  "file": "ake.png",
+  "name": "Akedo",
+  "source": "coingecko:akedo"
+ },
+ "AKT": {
+  "file": "akt.png",
+  "name": "Akash Network",
+  "source": "coingecko:akash-network"
+ },
+ "ALGO": {
+  "file": "algo.png",
+  "name": "Algorand",
+  "source": "coingecko:algorand"
+ },
+ "APT": {
+  "file": "apt.png",
+  "name": "Aptos",
+  "source": "coingecko:aptos"
+ },
+ "AR": {
+  "file": "ar.jpg",
+  "name": "Arweave",
+  "source": "coingecko:arweave"
+ },
+ "ARB": {
+  "file": "arb.jpg",
+  "name": "Arbitrum",
+  "source": "coingecko:arbitrum"
+ },
+ "ASTER": {
+  "file": "aster.png",
+  "name": "Aster",
+  "source": "coingecko:aster-2"
+ },
+ "ATOM": {
+  "file": "atom.png",
+  "name": "Cosmos Hub",
+  "source": "coingecko:cosmos"
+ },
+ "AVAX": {
+  "file": "avax.png",
+  "name": "Avalanche",
+  "source": "coingecko:avalanche-2"
+ },
+ "AXS": {
+  "file": "axs.png",
+  "name": "Axie Infinity",
+  "source": "coingecko:axie-infinity"
+ },
+ "BCH": {
+  "file": "bch.png",
+  "name": "Bitcoin Cash",
+  "source": "coingecko:bitcoin-cash"
+ },
+ "BNB": {
+  "file": "bnb.png",
+  "name": "BNB",
+  "source": "coingecko:binancecoin"
+ },
+ "BONK": {
+  "file": "bonk.jpg",
+  "name": "Bonk",
+  "source": "coingecko:bonk"
+ },
+ "BR": {
+  "file": "br.png",
+  "name": "Bedrock",
+  "source": "coingecko:bedrock-token"
+ },
+ "BSV": {
+  "file": "bsv.png",
+  "name": "Bitcoin SV",
+  "source": "coingecko:bitcoin-cash-sv"
+ },
+ "BTC": {
+  "file": "btc.png",
+  "name": "Bitcoin",
+  "source": "coingecko:bitcoin"
+ },
+ "CAKE": {
+  "file": "cake.png",
+  "name": "PancakeSwap",
+  "source": "coingecko:pancakeswap-token"
+ },
+ "CFX": {
+  "file": "cfx.png",
+  "name": "Conflux",
+  "source": "coingecko:conflux-token"
+ },
+ "COMP": {
+  "file": "comp.png",
+  "name": "Compound",
+  "source": "coingecko:compound-governance-token"
+ },
+ "CRV": {
+  "file": "crv.png",
+  "name": "Curve DAO",
+  "source": "coingecko:curve-dao-token"
+ },
+ "DASH": {
+  "file": "dash.png",
+  "name": "Dash",
+  "source": "coingecko:dash"
+ },
+ "DOGE": {
+  "file": "doge.png",
+  "name": "Dogecoin",
+  "source": "coingecko:dogecoin"
+ },
+ "DOT": {
+  "file": "dot.jpg",
+  "name": "Polkadot",
+  "source": "coingecko:polkadot"
+ },
+ "EIGEN": {
+  "file": "eigen.jpg",
+  "name": "EigenCloud (prev. EigenLayer)",
+  "source": "coingecko:eigenlayer"
+ },
+ "ENA": {
+  "file": "ena.png",
+  "name": "Ethena",
+  "source": "coingecko:ethena"
+ },
+ "ENS": {
+  "file": "ens.jpg",
+  "name": "Ethereum Name Service",
+  "source": "coingecko:ethereum-name-service"
+ },
+ "ETC": {
+  "file": "etc.png",
+  "name": "Ethereum Classic",
+  "source": "coingecko:ethereum-classic"
+ },
+ "ETH": {
+  "file": "eth.png",
+  "name": "Ethereum",
+  "source": "coingecko:ethereum"
+ },
+ "ETHFI": {
+  "file": "ethfi.jpg",
+  "name": "Ether.fi",
+  "source": "coingecko:ether-fi"
+ },
+ "FARTCOIN": {
+  "file": "fartcoin.jpg",
+  "name": "Fartcoin",
+  "source": "coingecko:fartcoin"
+ },
+ "FET": {
+  "file": "fet.png",
+  "name": "Artificial Superintelligence Alliance",
+  "source": "coingecko:fetch-ai"
+ },
+ "FIL": {
+  "file": "fil.png",
+  "name": "Filecoin",
+  "source": "coingecko:filecoin"
+ },
+ "FLOKI": {
+  "file": "floki.png",
+  "name": "FLOKI",
+  "source": "coingecko:floki"
+ },
+ "GRASS": {
+  "file": "grass.jpg",
+  "name": "Grass",
+  "source": "coingecko:grass"
+ },
+ "GRT": {
+  "file": "grt.png",
+  "name": "The Graph",
+  "source": "coingecko:the-graph"
+ },
+ "HBAR": {
+  "file": "hbar.png",
+  "name": "Hedera",
+  "source": "coingecko:hedera-hashgraph"
+ },
+ "HYPE": {
+  "file": "hype.jpg",
+  "name": "Hyperliquid",
+  "source": "coingecko:hyperliquid"
+ },
+ "INJ": {
+  "file": "inj.png",
+  "name": "Injective",
+  "source": "coingecko:injective-protocol"
+ },
+ "IOTA": {
+  "file": "iota.png",
+  "name": "IOTA",
+  "source": "coingecko:iota"
+ },
+ "JASMY": {
+  "file": "jasmy.jpg",
+  "name": "JasmyCoin",
+  "source": "coingecko:jasmycoin"
+ },
+ "JST": {
+  "file": "jst.jpg",
+  "name": "JUST",
+  "source": "coingecko:just"
+ },
+ "JTO": {
+  "file": "jto.png",
+  "name": "Jito",
+  "source": "coingecko:jito-governance-token"
+ },
+ "JUP": {
+  "file": "jup.png",
+  "name": "Jupiter",
+  "source": "coingecko:jupiter-exchange-solana"
+ },
+ "KAIA": {
+  "file": "kaia.png",
+  "name": "Kaia",
+  "source": "coingecko:kaia"
+ },
+ "KAS": {
+  "file": "kas.png",
+  "name": "Kaspa",
+  "source": "coingecko:kaspa"
+ },
+ "KMNO": {
+  "file": "kmno.png",
+  "name": "Kamino",
+  "source": "coingecko:kamino"
+ },
+ "LDO": {
+  "file": "ldo.png",
+  "name": "Lido DAO",
+  "source": "coingecko:lido-dao"
+ },
+ "LINK": {
+  "file": "link.png",
+  "name": "Chainlink",
+  "source": "coingecko:chainlink"
+ },
+ "LTC": {
+  "file": "ltc.png",
+  "name": "Litecoin",
+  "source": "coingecko:litecoin"
+ },
+ "LUNC": {
+  "file": "lunc.png",
+  "name": "Terra Luna Classic",
+  "source": "coingecko:terra-luna"
+ },
+ "M": {
+  "file": "m.png",
+  "name": "MemeCore",
+  "source": "coingecko:memecore"
+ },
+ "MORPHO": {
+  "file": "morpho.png",
+  "name": "Morpho",
+  "source": "coingecko:morpho"
+ },
+ "NEAR": {
+  "file": "near.jpg",
+  "name": "NEAR Protocol",
+  "source": "coingecko:near"
+ },
+ "NIGHT": {
+  "file": "night.png",
+  "name": "Midnight",
+  "source": "coingecko:midnight-3"
+ },
+ "ONDO": {
+  "file": "ondo.png",
+  "name": "Ondo",
+  "source": "coingecko:ondo-finance"
+ },
+ "OP": {
+  "file": "op.png",
+  "name": "Optimism",
+  "source": "coingecko:optimism"
+ },
+ "PENDLE": {
+  "file": "pendle.png",
+  "name": "Pendle",
+  "source": "coingecko:pendle"
+ },
+ "PENGU": {
+  "file": "pengu.png",
+  "name": "Pudgy Penguins",
+  "source": "coingecko:pudgy-penguins"
+ },
+ "PEPE": {
+  "file": "pepe.jpg",
+  "name": "Pepe",
+  "source": "coingecko:pepe"
+ },
+ "POL": {
+  "file": "pol.png",
+  "name": "POL (ex-MATIC)",
+  "source": "coingecko:polygon-ecosystem-token"
+ },
+ "PYTH": {
+  "file": "pyth.png",
+  "name": "Pyth Network",
+  "source": "coingecko:pyth-network"
+ },
+ "Q": {
+  "file": "q.png",
+  "name": "Quack AI",
+  "source": "coingecko:quack-ai"
+ },
+ "QNT": {
+  "file": "qnt.jpg",
+  "name": "Quant",
+  "source": "coingecko:quant-network"
+ },
+ "RENDER": {
+  "file": "render.png",
+  "name": "Render",
+  "source": "coingecko:render-token"
+ },
+ "RUNE": {
+  "file": "rune.png",
+  "name": "THORChain",
+  "source": "coingecko:thorchain"
+ },
+ "SEI": {
+  "file": "sei.png",
+  "name": "Sei",
+  "source": "coingecko:sei-network"
+ },
+ "SHIB": {
+  "file": "shib.png",
+  "name": "Shiba Inu",
+  "source": "coingecko:shiba-inu"
+ },
+ "SKY": {
+  "file": "sky.jpg",
+  "name": "Sky",
+  "source": "coingecko:sky"
+ },
+ "SOL": {
+  "file": "sol.png",
+  "name": "Solana",
+  "source": "coingecko:solana"
+ },
+ "SPX": {
+  "file": "spx.png",
+  "name": "SPX6900",
+  "source": "coingecko:spx6900"
+ },
+ "STRK": {
+  "file": "strk.png",
+  "name": "Starknet",
+  "source": "coingecko:starknet"
+ },
+ "STX": {
+  "file": "stx.png",
+  "name": "Stacks",
+  "source": "coingecko:blockstack"
+ },
+ "SUI": {
+  "file": "sui.png",
+  "name": "Sui",
+  "source": "coingecko:sui"
+ },
+ "SUN": {
+  "file": "sun.png",
+  "name": "Sun Token",
+  "source": "coingecko:sun-token"
+ },
+ "SYRUP": {
+  "file": "syrup.png",
+  "name": "Maple Finance",
+  "source": "coingecko:syrup"
+ },
+ "TAO": {
+  "file": "tao.jpg",
+  "name": "Bittensor",
+  "source": "coingecko:bittensor"
+ },
+ "THETA": {
+  "file": "theta.png",
+  "name": "Theta Network",
+  "source": "coingecko:theta-token"
+ },
+ "TIA": {
+  "file": "tia.jpg",
+  "name": "Celestia",
+  "source": "coingecko:celestia"
+ },
+ "TRUMP": {
+  "file": "trump.png",
+  "name": "Official Trump",
+  "source": "coingecko:official-trump"
+ },
+ "TRX": {
+  "file": "trx.png",
+  "name": "TRON",
+  "source": "coingecko:tron"
+ },
+ "TWT": {
+  "file": "twt.png",
+  "name": "Trust Wallet",
+  "source": "coingecko:trust-wallet-token"
+ },
+ "UB": {
+  "file": "ub.png",
+  "name": "Unibase",
+  "source": "coingecko:unibase"
+ },
+ "UNI": {
+  "file": "uni.png",
+  "name": "Uniswap",
+  "source": "coingecko:uniswap"
+ },
+ "USELESS": {
+  "file": "useless.png",
+  "name": "Useless Coin",
+  "source": "coingecko:useless-3"
+ },
+ "VET": {
+  "file": "vet.png",
+  "name": "VeChain",
+  "source": "coingecko:vechain"
+ },
+ "VIRTUAL": {
+  "file": "virtual.png",
+  "name": "Virtuals Protocol",
+  "source": "coingecko:virtual-protocol"
+ },
+ "VVV": {
+  "file": "vvv.png",
+  "name": "Venice Token",
+  "source": "coingecko:venice-token"
+ },
+ "WIF": {
+  "file": "wif.jpg",
+  "name": "dogwifhat",
+  "source": "coingecko:dogwifcoin"
+ },
+ "WLD": {
+  "file": "wld.jpg",
+  "name": "Worldcoin",
+  "source": "coingecko:worldcoin-wld"
+ },
+ "WLFI": {
+  "file": "wlfi.png",
+  "name": "World Liberty Financial",
+  "source": "coingecko:world-liberty-financial"
+ },
+ "XLM": {
+  "file": "xlm.jpg",
+  "name": "Stellar",
+  "source": "coingecko:stellar"
+ },
+ "XMR": {
+  "file": "xmr.png",
+  "name": "Monero",
+  "source": "coingecko:monero"
+ },
+ "XRP": {
+  "file": "xrp.png",
+  "name": "XRP",
+  "source": "coingecko:ripple"
+ },
+ "XTZ": {
+  "file": "xtz.png",
+  "name": "Tezos",
+  "source": "coingecko:tezos"
+ },
+ "ZEC": {
+  "file": "zec.png",
+  "name": "Zcash",
+  "source": "coingecko:zcash"
+ },
+ "ZRO": {
+  "file": "zro.jpg",
+  "name": "LayerZero",
+  "source": "coingecko:layerzero"
+ }
+}

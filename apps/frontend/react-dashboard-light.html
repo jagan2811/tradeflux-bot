@@ -662,6 +662,7 @@
                         const change = priceChanges[symbol];
                         return (
                             <div key={symbol} className="flex items-baseline gap-2 whitespace-nowrap text-[13px]">
+                                <span className="self-center"><CoinAvatar symbol={symbol} size="w-4 h-4 text-[6px]" /></span>
                                 <span className="font-black text-slate-900 dark:text-white tracking-wide">{symbol.replace(/USDT$/, '')}</span>
                                 <span className="font-medium text-slate-600 dark:text-zinc-300 number">{fmtPrice(price)}</span>
                                 {typeof change === 'number' && (
@@ -821,9 +822,9 @@
                     <div className="fixed inset-0 bg-slate-900/20 dark:bg-black/60 backdrop-blur-sm z-[90]" onClick={onClose}></div>
                     <div className="fixed top-0 right-0 bottom-0 w-full max-w-[400px] bg-white dark:bg-[#0a0a0c] border-l border-slate-200 dark:border-zinc-800 z-[100] flex flex-col shadow-2xl transition-transform duration-300 translate-x-0">
                         <div className="p-6 border-b border-slate-200 dark:border-zinc-800 flex items-center gap-4 shrink-0">
-                            <div className={`w-12 h-12 rounded-xl flex items-center justify-center text-2xl font-bold ${bot.iconBg}`}>
-                                {bot.iconStr}
-                            </div>
+                            <CoinAvatar symbol={bot.pair} size="w-12 h-12" shape="rounded-xl" fallback={
+                                <div className={`w-12 h-12 rounded-xl flex items-center justify-center text-2xl font-bold ${bot.iconBg}`}>{bot.iconStr}</div>
+                            } />
                             <div>
                                 <h2 className="text-lg font-bold text-slate-900 dark:text-white leading-tight">{bot.name}</h2>
                                 <p className="text-[11px] text-slate-500 dark:text-zinc-500">{bot.pair} • {bot.strategy}</p>
@@ -2316,9 +2317,9 @@
                                 <div className="p-6 pb-4">
                                     <div className="flex justify-between items-start mb-5">
                                         <div className="flex items-center gap-3">
-                                            <div className={`w-11 h-11 rounded-xl flex items-center justify-center text-white text-xl font-black ${bot.badgeColor} shadow-md`}>
-                                                {bot.iconStr}
-                                            </div>
+                                            <CoinAvatar symbol={bot.pair} size="w-11 h-11" shape="rounded-xl" fallback={
+                                                <div className={`w-11 h-11 rounded-xl flex items-center justify-center text-white text-xl font-black ${bot.badgeColor} shadow-md`}>{bot.iconStr}</div>
+                                            } />
                                             <div>
                                                 <h3 className="text-base font-bold text-slate-900 dark:text-white leading-tight">{bot.name}</h3>
                                                 <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5">{bot.pair} • {bot.strategy}</p>
@@ -2989,7 +2990,7 @@
                                 {movers.map(m => (
                                     <div key={m.symbol} className="flex items-center justify-between gap-3 py-2">
                                         <div className="flex items-center gap-3 min-w-0">
-                                            <div className="w-8 h-8 rounded-lg flex items-center justify-center font-bold text-[9px] bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 shrink-0">{baseAsset(m.symbol).substring(0, 4)}</div>
+                                            <CoinAvatar symbol={m.symbol} size="w-8 h-8 text-[9px]" shape="rounded-lg" />
                                             <div className="min-w-0">
                                                 <div className="text-sm font-bold text-slate-900 dark:text-white truncate">{baseAsset(m.symbol)}</div>
                                                 <div className="text-[11px] text-slate-500 dark:text-zinc-500">{m.symbol}</div>
@@ -3042,7 +3043,7 @@
                                         return (
                                             <div key={r.symbol} className="grid grid-cols-[1.4fr_0.9fr_1fr_1fr_0.8fr_1fr_1fr_0.8fr] gap-2 items-center px-2 py-2.5 border-b border-slate-100 dark:border-zinc-800/50 text-sm">
                                                 <div className="flex items-center gap-2.5 min-w-0">
-                                                    <div className="w-8 h-8 rounded-lg flex items-center justify-center font-bold text-[9px] bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 shrink-0">{baseAsset(r.symbol).substring(0, 4)}</div>
+                                                    <CoinAvatar symbol={r.symbol} size="w-8 h-8 text-[9px]" shape="rounded-lg" />
                                                     <div className="min-w-0">
                                                         <div className="font-bold text-slate-900 dark:text-white truncate">{baseAsset(r.symbol)}</div>
                                                         <div className="text-[11px] text-slate-500 dark:text-zinc-500">{r.side}{r.positions > 1 ? ` · ${r.positions} positions` : ''}</div>
@@ -3506,11 +3507,57 @@
             for (const ch of symbol) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
             return _COIN_TONES[h % _COIN_TONES.length];
         };
-        const CoinAvatar = ({ symbol, size = 'w-10 h-10 text-[11px]' }) => (
-            <div className={`${size} ${coinTone(symbol)} rounded-full ring-1 flex items-center justify-center font-black shrink-0`}>
-                {baseAsset(symbol).replace(/^1000/, '').slice(0, 3)}
-            </div>
-        );
+        // --- COIN LOGOS ---
+        // Logos live in assets/coins/ (downloaded once by
+        // scripts/fetch_coin_logos.py), keyed by base asset in manifest.json,
+        // so no third-party image host is hit at runtime. The manifest loads
+        // once per page; a logo that fails to load is remembered and never
+        // requested again; unknown coins keep their text initials.
+        const coinBase = (symbol) => (symbol || '').toUpperCase()
+            .replace(/(FDUSD|USDT|USDC|BUSD)$/, '')
+            .replace(/^(1000000|10000|1000)(?=[A-Z])/, '');   // 1000PEPE -> PEPE (contract multiplier)
+        let _coinLogoManifest = null;
+        const _coinLogoListeners = new Set();
+        const _failedCoinLogos = new Set();
+        fetch('assets/coins/manifest.json')
+            .then(r => (r.ok ? r.json() : {}))
+            .catch(() => ({}))
+            .then(m => { _coinLogoManifest = m || {}; _coinLogoListeners.forEach(fn => fn()); });
+        const useCoinLogo = (symbol) => {
+            const [, rerender] = useState(0);
+            useEffect(() => {
+                if (_coinLogoManifest) return undefined;
+                const fn = () => rerender(n => n + 1);
+                _coinLogoListeners.add(fn);
+                return () => _coinLogoListeners.delete(fn);
+            }, []);
+            const base = coinBase(symbol);
+            const entry = _coinLogoManifest && _coinLogoManifest[base];
+            const failed = () => { _failedCoinLogos.add(base); rerender(n => n + 1); };
+            return entry && !_failedCoinLogos.has(base)
+                ? { base, src: `assets/coins/${entry.file}`, name: entry.name, failed }
+                : { base, src: null, failed };
+        };
+
+        // Coin logo in a fixed-size frame (no layout shift while it loads),
+        // falling back to coloured initials -- or to `fallback` when given.
+        const CoinAvatar = ({ symbol, size = 'w-10 h-10 text-[11px]', shape = 'rounded-full', fallback = null }) => {
+            const logo = useCoinLogo(symbol);
+            if (logo.src) {
+                return (
+                    <div className={`${size} ${shape} shrink-0 overflow-hidden bg-white ring-1 ring-slate-200 dark:ring-white/10`}>
+                        <img src={logo.src} alt={`${logo.name || logo.base} logo`} title={logo.name || logo.base}
+                            loading="lazy" decoding="async" draggable="false" onError={logo.failed}
+                            className="w-full h-full object-cover" />
+                    </div>
+                );
+            }
+            return fallback || (
+                <div className={`${size} ${coinTone(symbol)} ${shape} ring-1 flex items-center justify-center font-black shrink-0`}>
+                    {logo.base.slice(0, 3)}
+                </div>
+            );
+        };
 
         // Tiny trend line for a KPI card; colour follows the series direction
         // unless forced.
@@ -5838,7 +5885,7 @@
                                         return (
                                             <div key={f.id} className={`${cols} items-center px-5 py-3 border-b border-slate-100 dark:border-zinc-800/60 text-sm hover:bg-slate-50 dark:hover:bg-zinc-900/40 transition-colors`}>
                                                 <div className="flex items-center gap-3 min-w-0">
-                                                    <div className="w-8 h-8 rounded-full flex items-center justify-center font-bold text-[9px] bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 shrink-0">{baseAsset(f.symbol).substring(0, 4)}</div>
+                                                    <CoinAvatar symbol={f.symbol} size="w-8 h-8 text-[9px]" />
                                                     <div className="min-w-0">
                                                         <div className="font-bold text-slate-900 dark:text-white truncate">{baseAsset(f.symbol)} / {quoteAsset(f.symbol)}</div>
                                                         <div className="text-[11px] text-slate-400 dark:text-zinc-500 number">#{f.id}</div>
@@ -5958,7 +6005,7 @@
                                         <div key={p.symbol}>
                                             <div className="flex items-center justify-between gap-3 text-sm mb-1.5">
                                                 <div className="flex items-center gap-2.5 min-w-0">
-                                                    <div className="w-7 h-7 rounded-full flex items-center justify-center font-bold text-[8px] shrink-0" style={{ backgroundColor: `${color}26`, color }}>{baseAsset(p.symbol).substring(0, 4)}</div>
+                                                    <div className="relative shrink-0"><CoinAvatar symbol={p.symbol} size="w-7 h-7 text-[8px]" /><span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-white dark:ring-zinc-950" style={{ backgroundColor: color }} aria-hidden="true"></span></div>
                                                     <span className="font-bold text-slate-900 dark:text-white truncate">{baseAsset(p.symbol)} / {quoteAsset(p.symbol)}</span>
                                                     <span className="text-[11px] text-slate-400 dark:text-zinc-500 shrink-0">{p.fills} fills</span>
                                                 </div>
@@ -6224,7 +6271,7 @@
                                         return (
                                             <div key={o.id} className={`${cols} items-center px-5 py-3 border-b border-slate-100 dark:border-zinc-800/60 text-sm hover:bg-slate-50 dark:hover:bg-zinc-900/40 transition-colors`}>
                                                 <div className="flex items-center gap-3 min-w-0">
-                                                    <div className="w-8 h-8 rounded-full flex items-center justify-center font-bold text-[9px] bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 shrink-0">{baseAsset(o.symbol).substring(0, 4)}</div>
+                                                    <CoinAvatar symbol={o.symbol} size="w-8 h-8 text-[9px]" />
                                                     <div className="min-w-0">
                                                         <div className="font-bold text-slate-900 dark:text-white truncate">{baseAsset(o.symbol)} / {quoteAsset(o.symbol)}</div>
                                                         <div className="text-[11px] text-slate-400 dark:text-zinc-500 number truncate" title={o.client_order_id}>#{o.id}</div>
@@ -7512,7 +7559,7 @@
                                         {pairSort.sorted.map(p => (
                                             <div key={p.symbol} className="grid grid-cols-[1.6fr_0.7fr_0.9fr_1fr_1fr] gap-3 items-center px-2 py-2.5 border-b border-slate-100 dark:border-zinc-800/50 text-sm">
                                                 <div className="flex items-center gap-2.5 min-w-0">
-                                                    <div className="w-7 h-7 shrink-0 rounded-lg flex items-center justify-center font-bold text-[9px] bg-indigo-500/20 text-indigo-500">{p.symbol.replace('1000', '').substring(0, 3)}</div>
+                                                    <CoinAvatar symbol={p.symbol} size="w-7 h-7 text-[9px]" shape="rounded-lg" />
                                                     <span className="font-bold text-slate-900 dark:text-white truncate">{p.symbol}</span>
                                                 </div>
                                                 <div className="text-right number text-slate-700 dark:text-zinc-300">{p.trades}</div>
