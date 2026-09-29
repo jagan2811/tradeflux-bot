@@ -6,7 +6,9 @@ from sqlalchemy import text
 
 from core.logging import setup_logger, enable_dashboard_notifications
 from core.config.settings import settings
-from core.singleton_lock import claim_singleton, heartbeat_loop
+from core.alerting import require_alerts_in_live_mode
+from core.exceptions import ConfigurationError
+from core.singleton_lock import claim_singleton, heartbeat_loop, watch_heartbeat
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
 from execution.brokers.binance_rest import BinanceRestClient
@@ -163,6 +165,11 @@ class SystemMonitor:
         logger.info("Starting System Monitor Loop...")
         asyncio.create_task(heartbeat_loop("monitor_loop", instance_id, lambda: self.is_running, on_lost=self._on_lock_lost))
         asyncio.create_task(self._anomaly_scan_loop())
+        asyncio.create_task(watch_heartbeat(
+            "trading_engine", lambda: self.is_running,
+            consequence="No signals are traded, missing take-profits aren't re-armed and fills aren't reconciled "
+                        "until it's running again. Orders already on Binance still work.",
+        ))
 
         while self.is_running:
             await asyncio.gather(
@@ -184,6 +191,11 @@ class SystemMonitor:
 
 
 if __name__ == "__main__":
+    try:
+        require_alerts_in_live_mode()
+    except ConfigurationError as e:
+        logger.critical(f"Not starting: {e}")
+        raise SystemExit(2)
     enable_dashboard_notifications()
     monitor = SystemMonitor()
     try:

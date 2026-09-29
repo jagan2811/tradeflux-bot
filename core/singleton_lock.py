@@ -188,3 +188,59 @@ async def heartbeat_loop(
             )
             if on_lapse is not None:
                 await on_lapse(True)
+
+
+# How long another process's heartbeat may go quiet before it's reported
+# as down, and how often to remind while it stays down. Its own heartbeat
+# refreshes every HEARTBEAT_INTERVAL_SECONDS, so 60 s is six missed beats.
+PEER_STALE_AFTER_SECONDS = 60
+PEER_CHECK_INTERVAL_SECONDS = 15
+PEER_REMIND_EVERY_SECONDS = 30 * 60
+
+
+async def watch_heartbeat(process_name: str, is_running: Callable[[], bool], consequence: str) -> None:
+    """
+    Alerts when another process's heartbeat stops -- the engine watches the
+    monitor and the monitor watches the engine, so a crash of either reaches
+    the alert channel instead of only the dashboard. One alert when it goes
+    down (with `consequence`: what isn't happening meanwhile), a reminder
+    every PEER_REMIND_EVERY_SECONDS while it stays down, and one when it's
+    back. Nothing is reported for the first PEER_STALE_AFTER_SECONDS after
+    this watcher starts, so processes started together don't page each
+    other. If this process can't read the database it says nothing about
+    the other one -- that's its own heartbeat's problem.
+    """
+    started = time.monotonic()
+    down_since: Optional[float] = None
+    last_alert = 0.0
+    while is_running():
+        await asyncio.sleep(PEER_CHECK_INTERVAL_SECONDS)
+        try:
+            async with AsyncSessionLocal() as session:
+                age = (await session.execute(text("""
+                    SELECT EXTRACT(EPOCH FROM (NOW() - updated_at)) FROM process_heartbeats
+                    WHERE process_name = :process_name
+                """), {"process_name": process_name})).scalar()
+        except Exception as e:
+            logger.error(f"Couldn't check the '{process_name}' heartbeat: {e}")
+            continue
+
+        now = time.monotonic()
+        stale = age is None or float(age) > PEER_STALE_AFTER_SECONDS
+        if stale and now - started < PEER_STALE_AFTER_SECONDS:
+            continue
+        if stale:
+            quiet = "no heartbeat on record" if age is None else f"no heartbeat for {float(age):.0f}s"
+            if down_since is None:
+                down_since = now
+                last_alert = now
+                logger.critical(f"'{process_name}' looks down ({quiet}).")
+                await send_alert(f"'{process_name}' is down", f"{quiet} -- it may have crashed or been stopped. {consequence}")
+            elif now - last_alert >= PEER_REMIND_EVERY_SECONDS:
+                last_alert = now
+                await send_alert(f"'{process_name}' is still down", f"{quiet}. {consequence}")
+        elif down_since is not None:
+            minutes = (now - down_since) / 60
+            down_since = None
+            logger.warning(f"'{process_name}' heartbeat is back.")
+            await send_alert(f"'{process_name}' is back up", f"Its heartbeat resumed after about {minutes:.0f} min.")

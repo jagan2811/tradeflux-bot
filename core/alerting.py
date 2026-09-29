@@ -1,6 +1,7 @@
 import httpx
 
 from core.config.settings import settings
+from core.exceptions import ConfigurationError
 from core.logging import setup_logger
 
 logger = setup_logger("Alerting")
@@ -14,8 +15,8 @@ async def send_alert(title: str, message: str, level: str = "critical") -> None:
     Every one of those happened silently this session and was only caught
     by manual investigation.
 
-    No-ops if ALERT_WEBHOOK_URL isn't configured -- this is optional,
-    additive alerting, never a hard dependency. Never raises: a failed
+    No-ops if ALERT_WEBHOOK_URL isn't configured, which is only allowed
+    in paper mode (see require_alerts_in_live_mode). Never raises: a failed
     alert must not take down the caller.
 
     Sends both `text` (Slack incoming-webhook format) and `content`
@@ -31,3 +32,17 @@ async def send_alert(title: str, message: str, level: str = "critical") -> None:
             await client.post(settings.ALERT_WEBHOOK_URL, json={"text": body, "content": body})
     except Exception as e:
         logger.error(f"Failed to send alert webhook ({title!r}): {e}")
+
+
+def require_alerts_in_live_mode(cfg=settings) -> None:
+    """
+    Called at engine and monitor startup. Live trading without an alert
+    channel means a naked position, a failed close-all or a crashed process
+    is only seen by someone reading log files -- so refuse to start instead.
+    Paper mode may run without one.
+    """
+    if cfg.TRADING_MODE == "live" and not cfg.ALERT_WEBHOOK_URL.strip():
+        raise ConfigurationError(
+            "ALERT_WEBHOOK_URL is empty. Live trading needs an alert channel: set it in .env "
+            "to a Slack or Discord incoming-webhook URL, then start again."
+        )

@@ -12,11 +12,11 @@ from sqlalchemy import text
 from core.config.settings import settings
 from core.time_utils import utcnow, utcfromtimestamp, to_epoch_ms
 from core.logging import setup_logger, enable_dashboard_notifications
-from core.exceptions import DataQualityError
+from core.exceptions import ConfigurationError, DataQualityError
 from core.models.events import CandleEvent, SignalEvent
 from core.models.enums import ExitReason, OrderSide
-from core.singleton_lock import claim_singleton, heartbeat_loop
-from core.alerting import send_alert
+from core.singleton_lock import claim_singleton, heartbeat_loop, watch_heartbeat
+from core.alerting import require_alerts_in_live_mode, send_alert
 
 from database.connection import AsyncSessionLocal
 
@@ -1374,6 +1374,10 @@ class TradingEngine:
         asyncio.create_task(self._sync_strategy_configs())
         asyncio.create_task(self._emergency_loop())            # ← emergency stop / close-all / resume requests
         asyncio.create_task(self._publish_engine_health())
+        asyncio.create_task(watch_heartbeat(
+            "monitor_loop", lambda: self.is_running,
+            consequence="The daily loss limit isn't being checked, and its close-all can't trigger, until it's running again.",
+        ))
         asyncio.create_task(self._poll_allow_short_positions())  # ← bridges the Risk tab's short-positions toggle
         asyncio.create_task(self._poll_dynamic_sizing())      # ← bridges the Risk tab's dynamic-sizing toggle
         asyncio.create_task(self._poll_min_signal_confidence())  # ← bridges the Risk tab's confidence slider
@@ -1483,6 +1487,11 @@ class TradingEngine:
 
 
 async def main():
+    try:
+        require_alerts_in_live_mode()
+    except ConfigurationError as e:
+        logger.critical(f"Not starting: {e}")
+        raise SystemExit(2)
     enable_dashboard_notifications()
 
     # What the active strategies trade -- built from the `bots` table (see
