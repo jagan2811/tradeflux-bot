@@ -7,13 +7,12 @@ keep describing positions/orders that no longer exist on the exchange
 (a permanent, unrecoverable ledger mismatch) unless it's cleared too.
 
 Safety, in order:
-  1. Refuses to run unless the emergency kill switch is already ACTIVE
-     (trip it from the dashboard's EMERGENCY STOP button, or
-     POST /api/emergency-stop first) -- trigger_emergency_stop() already
-     cancels every open order and flattens every open position, and
-     while active no new order can be submitted (RiskManager.validate_signal
-     raises on kill_switch.is_active), so nothing can race this reset by
-     placing a new order mid-wipe.
+  1. Refuses to run unless the emergency stop is already ACTIVE (the
+     dashboard's "Close all positions", or POST /api/emergency/close-all
+     first) -- close-all closes every open position and cancels what's
+     left, and while the stop is active no new entry can be submitted
+     (OrderManager checks the flag right before sending), so nothing can
+     race this reset by placing a new order mid-wipe.
   2. In live mode, double-checks directly against Binance that the
      account genuinely has no open positions or orders before touching
      the DB -- refuses to proceed otherwise, since that would mean the

@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from core.time_utils import utcnow
 
@@ -30,7 +30,7 @@ from scripts.reset_local_state_after_exchange_reset import (
     check_exchange_clear, exchange_balance_state, get_table_counts, kill_switch_is_active,
     last_local_activity, wipe_tables,
 )
-from risk.kill_switch import EmergencyKillSwitch
+from risk import emergency_events
 from execution.brokers.binance_rest import BinanceRestClient
 from market_data.adapters.binance_symbol_validator import is_well_formed_symbol, symbol_exists_on_binance, get_live_price
 from core.ws_manager import manager
@@ -62,15 +62,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 _RESTART_HELPER = str(PROJECT_ROOT / "scripts" / "restart_helper.py")
 
 # --- GLOBAL CLIENTS ---
-# Best-effort, redundant fast-path for emergency-stop cancels only (see
-# trigger_emergency_stop below) — NOT the authoritative kill-switch path.
-# The authoritative path is: set the DB flag here -> trading_engine's
-# _poll_kill_switch_flag picks it up within 5s -> its own
-# EmergencyKillSwitch (attached to the real OrderManager) cancels orders
-# AND flattens positions correctly, because it's the process that
-# actually owns the broker/position state.
+# Read-only uses (equity, reset-account checks). The emergency stop never
+# touches orders from this process: it records a request the trading engine
+# carries out (risk/emergency_events.py). A cancel-everything shortcut here
+# used to strip every position's take-profit/stop-loss without closing
+# anything whenever the engine wasn't running.
 _rest_client = BinanceRestClient()
-_kill_switch = EmergencyKillSwitch(_rest_client)
 
 # --- BOT METADATA (identity/display fields live in the `bots` table --
 # see database/models/bot.py -- so bots can be created/deleted from the
@@ -511,7 +508,7 @@ async def health_check(
     session: AsyncSession = Depends(get_db_session),
     cfg:     Settings     = Depends(get_current_settings),
 ):
-    db_flag = _kill_switch.is_active
+    db_flag = False
     position_mismatch = False
     try:
         result = await session.execute(
@@ -890,8 +887,8 @@ async def manage_bot(
     valid_actions = ["start", "pause", "stop"]
     if request.action not in valid_actions:
         raise HTTPException(status_code=400, detail=f"Invalid action. Must be one of {valid_actions}")
-    if _kill_switch.is_active and request.action == "start":
-        raise HTTPException(status_code=403, detail="Cannot start bot while Emergency Kill Switch is active.")
+    if request.action == "start" and await kill_switch_is_active():
+        raise HTTPException(status_code=403, detail="New entries are stopped. Resume trading before starting a bot.")
     bot_exists = (await session.execute(text("SELECT 1 FROM bots WHERE id = :bot_id"), {"bot_id": bot_id})).first()
     if not bot_exists:
         return {"status": "error", "message": "Bot not found"}
@@ -2464,54 +2461,175 @@ async def request_stop_loss_update(
         "message": f"Stop-loss will be moved to ${body.stop_loss_price:,.4f} within a few seconds.",
     }
 
+class CloseAllPayload(BaseModel):
+    confirm: str
+    # "reset_account" when the Reset Account wizard asks for it.
+    source: str = "dashboard"
+
+
+async def _request_emergency(session: AsyncSession, action: str, source: str) -> int:
+    """
+    Records a halt/close-all request (risk/emergency_events.py) and marks
+    every bot Stopped in the same commit, so nothing quietly resumes when
+    trading is later resumed -- restarting bots stays a deliberate choice.
+    A database failure is reported, never swallowed: the old endpoint
+    returned "activated" even when the flag write had failed.
+    """
+    try:
+        await session.execute(text("""
+            INSERT INTO bot_status (bot_id, status, updated_at)
+            SELECT id, 'Stopped', NOW() FROM bots
+            ON CONFLICT (bot_id) DO UPDATE SET status = 'Stopped', updated_at = EXCLUDED.updated_at
+        """))
+        return await emergency_events.request_action(session, action, source)
+    except Exception as e:
+        await session.rollback()
+        logger.error(f"Couldn't record the emergency {action} request: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail="Couldn't save the emergency stop: the database didn't respond. Nothing changed. Try again.",
+        )
+
+
 @app.post("/api/emergency-stop")
 async def trigger_emergency_stop(
-    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_db_session),
     _local:  None        = Depends(verify_local_access),
     _key:    None        = Depends(verify_api_key),
 ):
-    logger.critical("Emergency stop requested via API!")
-    bot_metadata = await _load_bot_metadata(session)
-    active_symbols = [b["pair"] for b in bot_metadata]
-
-    # Redundant best-effort fast path (see _kill_switch comment above) —
-    # NOT what actually flattens positions. Deliberately does NOT touch
-    # order_executions directly: the old code optimistically marked every
-    # open order CANCELED in the DB regardless of whether the broker call
-    # actually succeeded, which could leave the DB claiming "canceled"
-    # for an order still live at the exchange. The DB is only ever
-    # updated by OrderManager, from a confirmed broker response.
-    background_tasks.add_task(_kill_switch.trigger_emergency_stop, active_symbols)
-
-    try:
-        await _set_kill_switch_flag(session, active=True)
-        # The kill switch alone only blocks new orders and flattens what's
-        # already open -- it doesn't touch a bot's own Running/Paused/
-        # Stopped state, so the Bot Center kept showing every bot as
-        # "Running" right after an emergency stop even though nothing
-        # could actually trade. Stop every bot too, so the dashboard
-        # reflects reality and nothing quietly resumes generating signals
-        # the moment the kill switch is later reset. Left Stopped (not
-        # auto-restarted) on emergency-reset -- resuming trading after an
-        # incident should be a deliberate per-bot choice, not automatic.
-        await session.execute(text("""
-            INSERT INTO bot_status (bot_id, status, updated_at)
-            SELECT unnest(CAST(:bot_ids AS int[])), 'Stopped', NOW()
-            ON CONFLICT (bot_id) DO UPDATE
-                SET status     = 'Stopped',
-                    updated_at = EXCLUDED.updated_at
-        """), {"bot_ids": [b["id"] for b in bot_metadata]})
-        await session.commit()
-        logger.info("Kill switch flag set in DB and every bot marked Stopped. Trading engine will cancel orders and flatten positions within 5 seconds.")
-    except Exception as e:
-        logger.error(f"Failed to write kill switch flag / stop bots in DB: {e}")
-
+    """Stops new entries. Open positions and their take-profit/stop-loss orders stay in place."""
+    logger.critical("Emergency stop (stop new entries) requested via API.")
+    event_id = await _request_emergency(session, emergency_events.HALT, "dashboard")
     return {
-        "status":           "emergency_stop_activated",
-        "message":          "Kill switch written to DB and every bot marked Stopped. Trading engine will halt, cancel open orders, and flatten open positions within 5 seconds.",
-        "affected_symbols": active_symbols,
+        "status":   "entries_stopped",
+        "event_id": event_id,
+        "message":  "New entries are stopped. Open positions and their orders stay in place.",
     }
+
+
+@app.post("/api/emergency/close-all")
+async def trigger_close_all(
+    payload: CloseAllPayload,
+    session: AsyncSession = Depends(get_db_session),
+    _local:  None        = Depends(verify_local_access),
+    _key:    None        = Depends(verify_api_key),
+):
+    """Stops new entries, then closes every open position at market."""
+    if payload.confirm.strip().upper() != "CLOSE":
+        raise HTTPException(status_code=400, detail="Type CLOSE to confirm.")
+    if payload.source not in ("dashboard", "reset_account"):
+        raise HTTPException(status_code=400, detail="Unknown source.")
+    logger.critical(f"Emergency close-all requested via API ({payload.source}).")
+    event_id = await _request_emergency(session, emergency_events.CLOSE_ALL, payload.source)
+    return {
+        "status":   "close_all_requested",
+        "event_id": event_id,
+        "message":  "New entries are stopped and every position is being closed.",
+    }
+
+
+_ENGINE_STALE_SECONDS = 30
+_RECONCILE_STALE_SECONDS = 120
+
+
+def _age_seconds(ts) -> Optional[float]:
+    return (utcnow() - ts).total_seconds() if ts else None
+
+
+async def _engine_heartbeat_age(session: AsyncSession) -> Optional[float]:
+    ts = (await session.execute(text(
+        "SELECT updated_at FROM process_heartbeats WHERE process_name = 'trading_engine'"
+    ))).scalar()
+    return _age_seconds(ts)
+
+
+async def _resume_checks(session: AsyncSession) -> list[dict]:
+    """What must be true before new entries are allowed again."""
+    checks = []
+
+    def add(key, ok, text_):
+        checks.append({"key": key, "ok": ok, "text": text_})
+
+    heartbeat_age = await _engine_heartbeat_age(session)
+    if heartbeat_age is not None and heartbeat_age <= _ENGINE_STALE_SECONDS:
+        add("engine", True, f"Trading engine running (heartbeat {heartbeat_age:.0f}s ago)")
+    else:
+        add("engine", False, "Trading engine isn't running. Start it first.")
+
+    health = (await session.execute(text(
+        "SELECT user_stream_connected, last_broker_reconcile_at, updated_at FROM engine_health WHERE id = 1"
+    ))).mappings().fetchone()
+    health_fresh = health is not None and (_age_seconds(health["updated_at"]) or 1e9) <= _ENGINE_STALE_SECONDS
+    if not health_fresh:
+        add("stream", False, "The engine hasn't reported its connection status yet.")
+    elif health["user_stream_connected"] is None:
+        add("stream", True, "Paper mode (no Binance fill stream needed)")
+    elif health["user_stream_connected"]:
+        add("stream", True, "Binance fill stream connected")
+    else:
+        add("stream", False, "Binance fill stream is disconnected.")
+
+    reconcile_age = _age_seconds(health["last_broker_reconcile_at"]) if health else None
+    if reconcile_age is not None and reconcile_age <= _RECONCILE_STALE_SECONDS:
+        add("reconcile", True, f"Orders reconciled {reconcile_age:.0f}s ago")
+    else:
+        add("reconcile", False, "Orders haven't been reconciled with Binance in the last 2 minutes.")
+
+    running = [e for e in await emergency_events.open_events(session) if e["action"] != emergency_events.RESUME]
+    if running:
+        add("running", False, "An emergency action is still running. Wait for it to finish.")
+
+    baseline = (await session.execute(text(
+        "SELECT starting_equity FROM daily_equity_snapshots WHERE trading_day = :day"
+    ), {"day": date.today()})).scalar()
+    if baseline:
+        limit = (await session.execute(text(
+            "SELECT value FROM system_settings WHERE key = 'max_daily_drawdown_pct'"
+        ))).scalar()
+        limit = float(limit) if limit is not None else settings.MAX_DAILY_DRAWDOWN_PCT
+        try:
+            cfg = get_current_settings()
+            equity = await TradingRepository(session).get_risk_equity(
+                _rest_client if cfg.TRADING_MODE == "live" else None, cfg.INITIAL_PAPER_BALANCE, use_live_prices=True,
+            )
+            loss_pct = (baseline - equity) / baseline
+            if loss_pct >= limit:
+                add("loss", False, f"Today's loss {loss_pct * 100:.1f}% is over your {limit * 100:.0f}% limit. Resumes tomorrow.")
+            else:
+                add("loss", True, f"Today's loss {max(loss_pct, 0) * 100:.1f}% is within your {limit * 100:.0f}% limit")
+        except Exception as e:
+            logger.error(f"Resume check couldn't read equity: {e}")
+            add("loss", False, "Couldn't read your account equity to check today's loss.")
+    return checks
+
+
+def _event_view(event: Optional[dict]) -> Optional[dict]:
+    if event is None:
+        return None
+    confirm = None
+    if event["acknowledged_at"] and event["created_at"]:
+        confirm = round((event["acknowledged_at"] - event["created_at"]).total_seconds(), 1)
+    return {
+        "id": event["id"], "action": event["action"], "source": event["source"], "status": event["status"],
+        "created_at": _iso(event["created_at"]), "acknowledged_at": _iso(event["acknowledged_at"]),
+        "completed_at": _iso(event["completed_at"]), "confirm_seconds": confirm,
+        "steps": event["steps"] or [], "error": event["error"],
+    }
+
+
+@app.get("/api/emergency/status")
+async def emergency_status(checks: bool = False, session: AsyncSession = Depends(get_db_session)):
+    """The halted banner and the Resume dialog (checks=true adds the resume checks)."""
+    heartbeat_age = await _engine_heartbeat_age(session)
+    open_positions = (await session.execute(text("SELECT COUNT(*) FROM positions WHERE status = 'OPEN'"))).scalar()
+    return {
+        "active": await emergency_events.kill_switch_flag(session),
+        "engine_online": heartbeat_age is not None and heartbeat_age <= _ENGINE_STALE_SECONDS,
+        "open_positions": open_positions,
+        "latest": _event_view(await emergency_events.latest_event(session)),
+        "checks": await _resume_checks(session) if checks else None,
+    }
+
 
 async def _rebase_fresh_account_baseline() -> Optional[float]:
     """Sets today's drawdown baseline to the current real equity, but only
@@ -2540,24 +2658,27 @@ async def reset_emergency_stop(
     _local:  None        = Depends(verify_local_access),
     _key:    None        = Depends(verify_api_key),
 ):
-    """Deactivates the kill switch. The engine picks up the DB change within 5 seconds."""
-    logger.warning("Emergency stop RESET requested via API.")
-    _kill_switch.reset()
+    """Allows new entries again -- only when every resume check passes. Bots stay Stopped."""
+    logger.warning("Resume trading requested via API.")
+    checks = await _resume_checks(session)
+    if not all(c["ok"] for c in checks):
+        raise HTTPException(status_code=409, detail={
+            "message": "Trading can't resume yet.", "checks": checks,
+        })
     # A freshly reset account (empty ledger) may have had its balance reset
     # on Binance after the wipe -- re-base today's baseline before trading
     # resumes. Never after real trading: see reset_daily_baseline.
     await _rebase_fresh_account_baseline()
-
     try:
-        await _set_kill_switch_flag(session, active=False)
-        await session.commit()
-        logger.info("Kill switch flag cleared in DB. Trading engine may resume.")
+        event_id = await emergency_events.request_action(session, emergency_events.RESUME, "dashboard")
     except Exception as e:
-        logger.error(f"Failed to reset kill switch flag: {e}")
-
+        await session.rollback()
+        logger.error(f"Couldn't record the resume request: {e}")
+        raise HTTPException(status_code=503, detail="Couldn't save the change: the database didn't respond. Try again.")
     return {
-        "status":  "kill_switch_reset",
-        "message": "Trading engine will resume normal operation within 5 seconds.",
+        "status":   "trading_resumed",
+        "event_id": event_id,
+        "message":  "New entries are allowed. Start bots from Bot Center.",
     }
 
 # Module invocation (python -m apps.worker.<name>) matches how api_server

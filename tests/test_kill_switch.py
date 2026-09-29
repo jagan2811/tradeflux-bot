@@ -1,152 +1,181 @@
 """
-Unit tests for risk/kill_switch.py -- specifically the algo-book-aware
-emergency stop fix. Previously EmergencyKillSwitch.trigger_emergency_stop
-only called cancel_all_orders(), which on Binance Futures is DELETE
-/fapi/v1/allOpenOrders -- the REGULAR order book's bulk-cancel endpoint
-only. Every SL/TP bracket this app places lives on the separate algo
-order book, which has no equivalent bulk-cancel call, so an "emergency
-stop" never actually touched a single resting bracket order. These tests
-use a minimal fake broker (no DB, no real network) to verify the fixed
-behavior directly against the BrokerClient contract.
+Unit tests for risk/kill_switch.py with a fake broker and order manager (no
+DB, no network): "stop new entries" must cancel only entry orders and never
+protective ones; "close all" must close every position Binance reports --
+tracked or not -- retry until flat, and only then cancel leftover orders.
 """
+from core.exceptions import OrderNotFoundError
 from core.models.enums import ExitReason
-from risk.kill_switch import EmergencyKillSwitch
+from risk.kill_switch import EmergencyKillSwitch, _is_entry_order
 
 
 class _FakeBroker:
-    def __init__(self, open_orders, fail_get_open_orders=False, fail_cancel_ids=None):
-        self._open_orders = open_orders
-        self._fail_get_open_orders = fail_get_open_orders
-        self._fail_cancel_ids = fail_cancel_ids or set()
+    def __init__(self, open_orders=None, positions=None, fail_cancel_ids=None, stuck_symbols=None):
+        self.open_orders = list(open_orders or [])
+        self.positions = dict(positions or {})     # symbol -> signed qty
+        self.fail_cancel_ids = set(fail_cancel_ids or [])
+        self.stuck_symbols = set(stuck_symbols or [])
         self.cancelled = []
-        self.cancel_all_called_for = []
+        self.placed = []
+        self.events = []                           # ordered log of what happened
 
     async def get_open_orders(self, symbol=None):
-        if self._fail_get_open_orders:
-            raise RuntimeError("simulated network failure listing open orders")
-        if symbol:
-            return [o for o in self._open_orders if o["symbol"] == symbol]
-        return self._open_orders
+        return [o for o in self.open_orders if symbol is None or o["symbol"] == symbol]
 
     async def cancel_order(self, symbol, client_order_id):
-        if client_order_id in self._fail_cancel_ids:
-            raise RuntimeError(f"simulated cancel failure for {client_order_id}")
+        if client_order_id in self.fail_cancel_ids:
+            raise RuntimeError("simulated cancel failure")
+        if not any(o["clientOrderId"] == client_order_id for o in self.open_orders):
+            raise OrderNotFoundError("gone")
+        self.open_orders = [o for o in self.open_orders if o["clientOrderId"] != client_order_id]
         self.cancelled.append(client_order_id)
-        return {"status": "CANCELED"}
+        self.events.append(("cancel", client_order_id))
 
-    async def cancel_all_orders(self, symbol):
-        self.cancel_all_called_for.append(symbol)
-        return []
+    async def get_positions(self):
+        return [{"symbol": s, "positionAmt": str(q)} for s, q in self.positions.items() if q]
+
+    async def place_order(self, **kwargs):
+        self.placed.append(kwargs)
+        self.events.append(("close_untracked", kwargs["symbol"]))
+        if kwargs["symbol"] not in self.stuck_symbols:
+            self.positions[kwargs["symbol"]] = 0
+
+
+class _Snap:
+    def __init__(self, symbol):
+        self.symbol, self.id, self.bot_id = symbol, hash(symbol), 1
+
+
+class _FakeStore:
+    def __init__(self, symbols):
+        self.snaps = [_Snap(s) for s in symbols]
+
+    def all_open(self):
+        return list(self.snaps)
 
 
 class _FakeOrderManager:
-    def __init__(self):
+    def __init__(self, broker, tracked_symbols=()):
+        self.broker = broker
+        self.position_store = _FakeStore(tracked_symbols)
         self.flatten_calls = []
+        self.marked = []
 
-    async def flatten_all_positions(self, reason):
-        self.flatten_calls.append(reason)
+    async def _flatten_position(self, snap, reason, keep_protection=False):
+        self.flatten_calls.append((snap.symbol, reason, keep_protection))
+        self.broker.events.append(("flatten", snap.symbol))
+        if snap.symbol not in self.broker.stuck_symbols:
+            self.broker.positions[snap.symbol] = 0
+
+    async def mark_cancelled(self, client_order_id, reason):
+        self.marked.append(client_order_id)
 
 
-async def test_emergency_stop_cancels_both_regular_and_algo_orders():
+def _order(cid, symbol="BTCUSDT", reduce_only=False, **extra):
+    return {"clientOrderId": cid, "symbol": symbol, "reduceOnly": reduce_only, **extra}
+
+
+def _switch(broker, om=None):
+    ks = EmergencyKillSwitch(broker)
+    ks.CANCEL_RETRY_SECONDS = 0
+    ks.CLOSE_ROUND_SECONDS = 0
+    ks.CLOSE_ROUNDS = 5
+    if om is not None:
+        ks.attach_order_manager(om)
+    return ks
+
+
+def test_only_explicitly_non_reduce_only_orders_count_as_entries():
+    assert _is_entry_order({"reduceOnly": False})
+    assert _is_entry_order({"reduceOnly": "false"})
+    assert _is_entry_order({"reduce_only": False})                       # paper broker's shape
+    assert not _is_entry_order({"reduceOnly": True})
+    assert not _is_entry_order({"reduceOnly": "true"})
+    assert not _is_entry_order({})                                       # unknown: leave it alone
+    assert not _is_entry_order({"reduceOnly": False, "closePosition": True})
+
+
+async def test_halt_cancels_entry_orders_and_leaves_protection_alone():
     broker = _FakeBroker(open_orders=[
-        {"symbol": "BTCUSDT", "clientOrderId": "regular-limit-1", "type": "LIMIT"},
-        {"symbol": "BTCUSDT", "clientOrderId": "algo-sl-1", "type": "STOP_MARKET"},
-        {"symbol": "BTCUSDT", "clientOrderId": "algo-tp-1", "type": "TAKE_PROFIT_MARKET"},
+        _order("NXS_entry1"),
+        _order("NXS_EXIT_7_TP", reduce_only=True, type="TAKE_PROFIT_MARKET"),
+        _order("NXS_EXIT_7_SL", reduce_only=True, type="STOP_MARKET"),
+        {"clientOrderId": "no-flag", "symbol": "BTCUSDT"},
     ])
-    kill_switch = EmergencyKillSwitch(broker)
+    om = _FakeOrderManager(broker)
+    ks = _switch(broker, om)
 
-    await kill_switch.trigger_emergency_stop(["BTCUSDT"])
+    steps = await ks.halt()
 
-    assert set(broker.cancelled) == {"regular-limit-1", "algo-sl-1", "algo-tp-1"}
-    # The old regular-book-only bulk endpoint is a fallback only -- not
-    # relied on when get_open_orders() succeeds.
-    assert broker.cancel_all_called_for == []
-    assert kill_switch.is_active is True
-
-
-async def test_emergency_stop_only_touches_the_requested_symbol():
-    broker = _FakeBroker(open_orders=[
-        {"symbol": "BTCUSDT", "clientOrderId": "btc-order", "type": "STOP_MARKET"},
-        {"symbol": "ETHUSDT", "clientOrderId": "eth-order", "type": "STOP_MARKET"},
-    ])
-    kill_switch = EmergencyKillSwitch(broker)
-
-    await kill_switch.trigger_emergency_stop(["BTCUSDT"])
-
-    assert broker.cancelled == ["btc-order"]
+    assert ks.is_active is True
+    assert broker.cancelled == ["NXS_entry1"]
+    assert om.marked == ["NXS_entry1"]
+    assert [s["key"] for s in steps] == ["entries_blocked", "entry_orders"]
+    assert all(s["state"] == "ok" for s in steps)
+    assert "1 unfilled entry order" in steps[1]["text"]
 
 
-async def test_emergency_stop_falls_back_to_bulk_cancel_when_listing_orders_fails():
-    """
-    If the broker's open-order list can't even be fetched, fall back to
-    the regular-book bulk cancel rather than cancelling nothing at all --
-    strictly worse than the primary path (misses algo orders) but better
-    than a total no-op during an emergency stop.
-    """
-    broker = _FakeBroker(open_orders=[], fail_get_open_orders=True)
-    kill_switch = EmergencyKillSwitch(broker)
+async def test_halt_reports_an_entry_order_it_could_not_cancel():
+    broker = _FakeBroker(open_orders=[_order("stuck", symbol="SOLUSDT")], fail_cancel_ids={"stuck"})
+    ks = _switch(broker)
 
-    await kill_switch.trigger_emergency_stop(["BTCUSDT"])
+    steps = await ks.halt()
 
-    assert broker.cancel_all_called_for == ["BTCUSDT"]
+    assert steps[-1]["state"] == "warn" and "SOLUSDT" in steps[-1]["text"]
 
 
-async def test_emergency_stop_continues_cancelling_remaining_orders_after_one_failure():
+async def test_close_all_closes_tracked_and_untracked_positions_then_cancels_leftovers():
     broker = _FakeBroker(
-        open_orders=[
-            {"symbol": "BTCUSDT", "clientOrderId": "will-fail", "type": "LIMIT"},
-            {"symbol": "BTCUSDT", "clientOrderId": "will-succeed", "type": "STOP_MARKET"},
-        ],
-        fail_cancel_ids={"will-fail"},
+        positions={"ETHUSDT": 2.0, "DOGEUSDT": -500.0},
+        open_orders=[_order("NXS_EXIT_9_TP", symbol="ETHUSDT", reduce_only=True)],
     )
-    kill_switch = EmergencyKillSwitch(broker)
+    om = _FakeOrderManager(broker, tracked_symbols=["ETHUSDT"])
+    ks = _switch(broker, om)
+    progress = []
 
-    # Must not raise -- a single order's cancel failure must not abort the
-    # rest of the emergency stop (including flattening positions).
-    await kill_switch.trigger_emergency_stop(["BTCUSDT"])
+    async def report(steps):
+        progress.append(steps)
 
-    assert broker.cancelled == ["will-succeed"]
+    steps, flat = await ks.close_all(report=report)
 
-
-async def test_emergency_stop_with_no_open_orders_is_a_clean_no_op():
-    broker = _FakeBroker(open_orders=[])
-    kill_switch = EmergencyKillSwitch(broker)
-
-    await kill_switch.trigger_emergency_stop(["BTCUSDT"])
-
-    assert broker.cancelled == []
-    assert broker.cancel_all_called_for == []
-
-
-async def test_emergency_stop_still_flattens_positions_when_order_manager_attached():
-    broker = _FakeBroker(open_orders=[])
-    kill_switch = EmergencyKillSwitch(broker)
-    om = _FakeOrderManager()
-    kill_switch.attach_order_manager(om)
-
-    await kill_switch.trigger_emergency_stop(["BTCUSDT"])
-
-    assert om.flatten_calls == [ExitReason.KILL_SWITCH]
+    assert flat is True
+    assert om.flatten_calls == [("ETHUSDT", ExitReason.KILL_SWITCH, True)]   # keep_protection
+    [untracked] = broker.placed
+    assert untracked["symbol"] == "DOGEUSDT" and untracked["side"] == "BUY"
+    assert untracked["reduce_only"] is True and untracked["quantity"] == 500.0
+    # The take-profit is cancelled only after every close went out and Binance showed flat.
+    assert broker.events.index(("cancel", "NXS_EXIT_9_TP")) > broker.events.index(("flatten", "ETHUSDT"))
+    assert {s["key"]: s["state"] for s in steps}["close"] == "ok"
+    assert "All 2 position(s) closed" in {s["key"]: s["text"] for s in steps}["close"]
+    assert progress, "progress should be reported while closing"
 
 
-async def test_emergency_stop_without_order_manager_still_cancels_orders():
-    """
-    attach_order_manager() may not have been called (e.g. a standalone
-    script constructing EmergencyKillSwitch directly) -- order cancellation
-    must still happen even though positions can't be flattened in that case.
-    """
-    broker = _FakeBroker(open_orders=[
-        {"symbol": "BTCUSDT", "clientOrderId": "algo-sl-1", "type": "STOP_MARKET"},
-    ])
-    kill_switch = EmergencyKillSwitch(broker)
+async def test_close_all_keeps_protection_and_reports_failure_when_a_position_will_not_close():
+    broker = _FakeBroker(
+        positions={"ETHUSDT": 1.0},
+        open_orders=[_order("NXS_EXIT_3_TP", symbol="ETHUSDT", reduce_only=True)],
+        stuck_symbols={"ETHUSDT"},
+    )
+    om = _FakeOrderManager(broker, tracked_symbols=["ETHUSDT"])
+    ks = _switch(broker, om)
 
-    await kill_switch.trigger_emergency_stop(["BTCUSDT"])
+    steps, flat = await ks.close_all()
 
-    assert broker.cancelled == ["algo-sl-1"]
+    assert flat is False
+    assert len(om.flatten_calls) == ks.CLOSE_ROUNDS                      # retried every round
+    assert "NXS_EXIT_3_TP" not in broker.cancelled                      # never stripped while still open
+    close = {s["key"]: s for s in steps}["close"]
+    assert close["state"] == "fail" and "ETHUSDT" in close["text"]
 
 
-def test_reset_deactivates_kill_switch():
-    kill_switch = EmergencyKillSwitch(_FakeBroker(open_orders=[]))
-    kill_switch.is_active = True
-    kill_switch.reset()
-    assert kill_switch.is_active is False
+async def test_close_all_with_nothing_open_is_a_clean_success():
+    ks = _switch(_FakeBroker(), _FakeOrderManager(_FakeBroker()))
+    steps, flat = await ks.close_all()
+    assert flat is True and {s["key"]: s["text"] for s in steps}["close"] == "No open positions"
+
+
+def test_reset_lifts_the_entry_block():
+    ks = EmergencyKillSwitch(_FakeBroker())
+    ks.is_active = True
+    ks.reset()
+    assert ks.is_active is False

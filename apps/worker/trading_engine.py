@@ -4,6 +4,7 @@ import json
 import time
 from typing import Dict, List, Optional, Tuple
 
+import asyncpg
 import httpx
 from sqlalchemy import text
 
@@ -45,6 +46,7 @@ from strategies.goal_hunter_strategy import GoalHunterStrategy
 
 from risk.risk_manager import RiskManager
 from risk.limits import RiskEngine
+from risk import emergency_events
 from risk.kill_switch import EmergencyKillSwitch
 
 from execution.brokers.factory import create_broker
@@ -459,27 +461,133 @@ class TradingEngine:
         })
 
     # ------------------------------------------------------------------
-    # KILL SWITCH POLLING  (bridges API server ↔ engine processes)
+    # EMERGENCY STOP  (requests written by the API / drawdown monitor --
+    # see risk/emergency_events.py; carried out by risk/kill_switch.py)
     # ------------------------------------------------------------------
-    async def _poll_kill_switch_flag(self):
-        """Reads system_flags every 5 s and syncs the local kill switch."""
+    async def _sync_kill_switch_flag(self) -> None:
+        """Copies the database's entry block into the engine. Only ever blocks
+        or unblocks entries -- it never closes anything on its own, so a restart
+        while stopped doesn't re-run a close-all (unfinished requests are
+        resumed by _emergency_loop instead)."""
+        async with AsyncSessionLocal() as session:
+            active = await emergency_events.kill_switch_flag(session)
+        if active and not self.kill_switch.is_active:
+            logger.critical("[EMERGENCY] Entry block is set -- new entries stopped.")
+        elif not active and self.kill_switch.is_active:
+            logger.warning("[EMERGENCY] Entry block lifted.")
+        self.kill_switch.is_active = active
+
+    async def _listen_for_emergency_requests(self, wake: asyncio.Event) -> None:
+        """
+        Holds a LISTEN connection so a request wakes _emergency_loop within
+        milliseconds instead of on its next 5 s poll. Best-effort: if the
+        connection can't be made or drops, the poll still picks requests up.
+        """
+        while self.is_running:
+            conn = None
+            try:
+                conn = await asyncpg.connect(
+                    host=settings.DB_HOST, port=settings.DB_PORT, user=settings.DB_USER,
+                    password=settings.DB_PASSWORD, database=settings.DB_NAME,
+                )
+                await conn.add_listener(emergency_events.CHANNEL, lambda *_: wake.set())
+                logger.info("Listening for emergency requests.")
+                while self.is_running:
+                    await asyncio.sleep(15)
+                    await conn.fetchval("SELECT 1")  # notices a dropped connection
+            except Exception as e:
+                logger.warning(f"Emergency-request listener unavailable, relying on the 5 s poll: {e}")
+            finally:
+                if conn is not None and not conn.is_closed():
+                    await conn.close()
+            await asyncio.sleep(10)
+
+    async def _emergency_loop(self) -> None:
+        wake = asyncio.Event()
+        asyncio.create_task(self._listen_for_emergency_requests(wake))
         while self.is_running:
             try:
+                await self._sync_kill_switch_flag()
                 async with AsyncSessionLocal() as session:
-                    result = await session.execute(
-                        text("SELECT value FROM system_flags WHERE key = 'kill_switch_active'")
-                    )
-                    row = result.fetchone()
-                    if row is not None:
-                        db_active = bool(row[0])
-                        if db_active and not self.kill_switch.is_active:
-                            logger.critical("[KILL SWITCH] Activated by API — halting execution.")
-                            await self.kill_switch.trigger_emergency_stop(self.symbols)
-                        elif not db_active and self.kill_switch.is_active:
-                            logger.warning("[KILL SWITCH] Reset by API — resuming execution.")
-                            self.kill_switch.reset()
+                    requests = await emergency_events.open_events(session)
+                for request in requests:
+                    await self._handle_emergency_request(request)
+                if requests:
+                    await self._sync_kill_switch_flag()
             except Exception as e:
-                logger.error(f"Kill switch poll failed: {e}")
+                logger.error(f"Emergency request handling failed: {e}")
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
+            wake.clear()
+
+    async def _handle_emergency_request(self, request: dict) -> None:
+        request_id, action = request["id"], request["action"]
+
+        async def save(**fields):
+            async with AsyncSessionLocal() as session:
+                await emergency_events.update_event(session, request_id, **fields)
+
+        if request["status"] == "requested":
+            await save(status="in_progress", acknowledged_at=utcnow())
+        logger.critical(f"[EMERGENCY] Request #{request_id}: {action} (from {request['source']}).")
+        try:
+            if action == emergency_events.RESUME:
+                self.kill_switch.reset()
+                await save(status="completed", completed_at=utcnow(),
+                           steps=[emergency_events.step("resumed", "ok", "New entries allowed")])
+                return
+            if action == emergency_events.HALT:
+                steps, ok = await self.kill_switch.halt(), True
+                steps.append(await self._protection_summary())
+            else:
+                steps, ok = await self.kill_switch.close_all(report=lambda progress: save(steps=progress))
+            await save(status="completed" if ok else "failed", completed_at=utcnow(), steps=steps,
+                       error=None if ok else "Some positions are still open -- close them on Binance.")
+        except Exception as e:
+            logger.error(f"[EMERGENCY] Request #{request_id} ({action}) failed: {e}")
+            await save(status="failed", completed_at=utcnow(), error=str(e)[:500])
+            await send_alert("Emergency request failed", f"{action} request #{request_id} failed: {e}")
+
+    async def _protection_summary(self) -> dict:
+        """The banner line after a halt: what's still open, and what protects it."""
+        open_positions = self.position_store.all_open()
+        if not open_positions:
+            return emergency_events.step("positions", "ok", "No open positions")
+        ids = {snap.id for snap in open_positions}
+        async with AsyncSessionLocal() as session:
+            resting = [o for o in await TradingRepository(session).get_open_orders() if o.position_id in ids]
+        take_profits = sum(1 for o in resting if (o.leg or "") == "TP")
+        stop_losses = sum(1 for o in resting if (o.leg or "") == "SL")
+        text_ = f"{len(open_positions)} position(s) still open, {take_profits} take-profit(s)"
+        if stop_losses:
+            text_ += f" and {stop_losses} stop-loss(es)"
+        return emergency_events.step("positions", "ok", text_ + " resting on Binance")
+
+    async def _publish_engine_health(self) -> None:
+        """Refreshes engine_health for the dashboard's Resume check."""
+        while self.is_running:
+            try:
+                user_stream = getattr(self.broker, "user_stream", None)
+                async with AsyncSessionLocal() as session:
+                    await session.execute(text("""
+                        INSERT INTO engine_health (id, instance_id, user_stream_connected, last_broker_reconcile_at, updated_at)
+                        VALUES (1, :instance, :connected, :reconciled, :now)
+                        ON CONFLICT (id) DO UPDATE SET
+                            instance_id = EXCLUDED.instance_id,
+                            user_stream_connected = EXCLUDED.user_stream_connected,
+                            last_broker_reconcile_at = EXCLUDED.last_broker_reconcile_at,
+                            updated_at = EXCLUDED.updated_at
+                    """), {
+                        "instance": self._singleton_instance_id,
+                        "connected": user_stream.connected if user_stream is not None else None,
+                        "reconciled": self.order_manager.last_broker_reconcile_at,
+                        "now": utcnow(),
+                    })
+                    await session.commit()
+            except Exception as e:
+                logger.debug(f"Engine health publish failed: {e}")
             await asyncio.sleep(5)
 
     # ------------------------------------------------------------------
@@ -761,7 +869,7 @@ class TradingEngine:
         The API process doesn't hold the live broker connection or
         position store — only this worker process does — so a
         dashboard-initiated close is flagged in the DB and picked up here,
-        same bridging pattern as _poll_kill_switch_flag and _poll_bot_commands.
+        same bridging pattern as _poll_bot_commands.
 
         close_requested stays True until the position actually closes, so
         this re-polls (and re-calls close_position) every cycle for as
@@ -1246,6 +1354,9 @@ class TradingEngine:
         # single new signal is processed, then resolve any order left
         # ambiguous by a prior crash or broker timeout.
         await self.position_store.load_from_db()
+        # Before any signal can be evaluated: an emergency stop that was
+        # active when the engine went down still blocks entries.
+        await self._sync_kill_switch_flag()
         await self.order_manager.resolve_stale_orders()
         await self._warm_up(self.active_strategies)
         await self._publish_roster()
@@ -1254,7 +1365,8 @@ class TradingEngine:
         asyncio.create_task(self._poll_position_reconciliation())
         asyncio.create_task(self.aggregator.run_periodic_flush())
         asyncio.create_task(self._sync_strategy_configs())
-        asyncio.create_task(self._poll_kill_switch_flag())
+        asyncio.create_task(self._emergency_loop())            # ← emergency stop / close-all / resume requests
+        asyncio.create_task(self._publish_engine_health())
         asyncio.create_task(self._poll_allow_short_positions())  # ← bridges the Risk tab's short-positions toggle
         asyncio.create_task(self._poll_dynamic_sizing())      # ← bridges the Risk tab's dynamic-sizing toggle
         asyncio.create_task(self._poll_min_signal_confidence())  # ← bridges the Risk tab's confidence slider

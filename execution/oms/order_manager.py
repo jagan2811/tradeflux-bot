@@ -71,8 +71,8 @@ class OrderManager:
         which is what keeps strategies from ever needing to guess at
         their own position state.
 
-    flatten_all_positions() is the kill switch's hook to close every open
-    position at market, independent of the strategies that opened them.
+    The emergency stop (risk/kill_switch.py) closes positions through
+    _flatten_position, independent of the strategies that opened them.
 
     Concurrency: every method that mutates order/position state for a
     given (bot_id, symbol) acquires that key's lock from self._locks
@@ -108,6 +108,8 @@ class OrderManager:
         # Serializes the portfolio-limit check with its reservation across
         # every bot -- see submit_entry.
         self._portfolio_lock = asyncio.Lock()
+        # Set by each successful reconcile_broker_state (see engine_health).
+        self.last_broker_reconcile_at = None
 
     async def _get_daily_equity_baseline(self) -> float:
         """
@@ -267,9 +269,49 @@ class OrderManager:
                 logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): {e}")
                 return EntryOutcome(blocked_reason=f"risk: {e}")
 
+            # Last check before anything reaches the exchange. The emergency
+            # stop commits its flag to the database the moment it's pressed,
+            # so this also catches an entry that passed validation just before
+            # the engine itself heard about the stop.
+            if await self._entries_blocked():
+                logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): emergency stop is active.")
+                await self.mark_cancelled(client_order_id, "not sent: emergency stop is active")
+                return EntryOutcome(blocked_reason="emergency stop active")
+
             logger.info(f"[SIGNAL] {symbol} {signal.side.value} qty={qty} strategy={signal.strategy_id} client_order_id={client_order_id}")
             await self._place_and_track(client_order_id, symbol, signal.side.value, signal.order_type.value, qty)
             return EntryOutcome(client_order_id=client_order_id)
+
+    async def _entries_blocked(self) -> bool:
+        """The engine's own flag, or the database flag if the engine hasn't
+        caught up yet. An unreadable flag blocks the entry (fail closed)."""
+        if self.risk_manager.kill_switch.is_active:
+            return True
+        try:
+            async with AsyncSessionLocal() as session:
+                row = (await session.execute(text(
+                    "SELECT value FROM system_flags WHERE key = 'kill_switch_active'"
+                ))).fetchone()
+            return bool(row and row[0])
+        except Exception as e:
+            logger.error(f"Couldn't read the emergency-stop flag, blocking this entry: {e}")
+            return True
+
+    async def mark_cancelled(self, client_order_id: str, reason: str) -> None:
+        """
+        Records that an order is gone (cancelled, or never sent) when that was
+        done outside _cancel_and_mark -- the emergency stop cancels through
+        the broker directly. An unfilled entry's exposure reservation is
+        released too. No-op for unknown or already-terminal orders.
+        """
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            order = await repo.get_order_by_client_id(client_order_id)
+            if order is None or OrderStateMachine.is_terminal(order.status):
+                return
+            await repo.update_order(client_order_id, status=OrderStatus.CANCELED, review_reason=reason[:255])
+        if order.position_id is None:
+            self.position_store.clear_pending(order.bot_id, order.symbol, client_order_id)
 
     async def _cap_to_max_quantity(self, symbol: str, order_type: str, qty: float, strategy_id: str) -> float:
         """
@@ -1590,20 +1632,6 @@ class OrderManager:
             f"filled {fill_qty} @ {fill_price} (remaining size {new_size}) realized_pnl_delta={realized_delta:.4f}"
         )
 
-    # ------------------------------------------------------------------
-    # Kill switch hook
-    # ------------------------------------------------------------------
-    async def flatten_all_positions(self, reason: ExitReason) -> None:
-        positions = self.position_store.all_open()
-        if not positions:
-            logger.info("Flatten requested — no open positions.")
-            return
-        for snap in positions:
-            try:
-                await self._flatten_position(snap, reason)
-            except Exception as e:
-                logger.error(f"Failed to flatten position {snap.id} ({snap.symbol}): {e}")
-
     async def close_position(
         self,
         position_id: int,
@@ -1611,8 +1639,8 @@ class OrderManager:
         limit_price: Optional[float] = None,
     ) -> None:
         """
-        Closes a single open position — the same flatten logic the
-        emergency kill switch uses for every position, scoped to one.
+        Closes a single open position -- the same flatten logic the
+        emergency close-all uses for every position, scoped to one.
         limit_price=None places an immediate reduce-only MARKET order
         (the "Market Close Position" button); a value places a reduce-only
         LIMIT order resting at that price instead ("Limit Close Position").
@@ -1644,8 +1672,15 @@ class OrderManager:
         snap: PositionSnapshot,
         reason: ExitReason,
         limit_price: Optional[float] = None,
+        keep_protection: bool = False,
     ) -> None:
         """
+        keep_protection=True (the emergency close-all) leaves the position's
+        take-profit/stop-loss orders resting after the close is placed: they're
+        cancelled by the close's own fill (_handle_exit_fill cancels siblings)
+        or by close-all's final sweep once Binance confirms the account flat,
+        so a close that never fills doesn't leave the position unprotected.
+
         Place-then-cancel (fixes D4/D5 in ORDER_LIFECYCLE_AUDIT.md): the
         close order is placed and confirmed resting BEFORE any existing
         bracket or outdated same-leg order is cancelled. Previously
@@ -1777,7 +1812,7 @@ class OrderManager:
                     and o.client_order_id not in (outdated_order_id, client_order_id)
                 ]
 
-            for order in bracket_orders:
+            for order in ([] if keep_protection else bracket_orders):
                 await self._cancel_and_mark(snap.symbol, order.client_order_id, "bracket order during flatten")
 
             if limit_price is not None:
@@ -2045,6 +2080,8 @@ class OrderManager:
         db_open_cids = {o.client_order_id for o in db_open}
         untracked = [o for o in broker_orders if o.get("clientOrderId") not in db_open_cids]
         untracked = [o for o in untracked if not await self._repair_untracked_exit_order(o, db_open)]
+        # For the Resume check: the broker's order book was read and compared.
+        self.last_broker_reconcile_at = utcnow()
 
         async with AsyncSessionLocal() as session:
             await session.execute(text("""

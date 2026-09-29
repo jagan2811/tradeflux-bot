@@ -1,4 +1,5 @@
 import asyncio
+from datetime import date, datetime, time, timezone
 
 from sqlalchemy import text
 
@@ -9,6 +10,7 @@ from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
 from execution.brokers.binance_rest import BinanceRestClient
 from monitoring import anomaly_scanner
+from risk import emergency_events
 
 logger = setup_logger("MonitorLoop")
 
@@ -57,22 +59,19 @@ class SystemMonitor:
         return await repo.get_risk_equity(self._rest_client, settings.INITIAL_PAPER_BALANCE, use_live_prices=True)
 
     @staticmethod
-    async def _set_kill_switch_flag(session, active: bool):
-        """Writes to the same system_flags table used by api_server.py."""
-        await session.execute(text("""
-            INSERT INTO system_flags (key, value)
-            VALUES ('kill_switch_active', :val)
-            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
-        """), {"val": active})
-        await session.commit()
+    def _trading_day_start_utc() -> datetime:
+        """Start of today's trading day (the same local date daily_equity_snapshots
+        uses), as naive UTC to compare with emergency_events.created_at."""
+        return datetime.combine(date.today(), time.min).astimezone(timezone.utc).replace(tzinfo=None)
 
     async def _check_global_drawdown(self):
         """
-        Computes real equity from the DB and compares it against today's
-        recorded starting baseline. Trips the shared kill switch flag on
-        breach — the trading engine's _poll_kill_switch_flag() picks this
-        up within 5s and calls kill_switch.trigger_emergency_stop(), which
-        now also flattens open positions (see risk/kill_switch.py).
+        Computes real equity and compares it against today's recorded
+        starting baseline. On a breach it requests a close-all (stop new
+        entries, then close every position -- risk/emergency_events.py),
+        once per trading day: the breach persists after the positions are
+        closed, and a new request every 5 s would only pile up events. A
+        close-all that failed is requested again on the next tick.
         """
         try:
             async with AsyncSessionLocal() as session:
@@ -96,11 +95,14 @@ class SystemMonitor:
 
                 drawdown_pct = (baseline - current_equity) / baseline
                 if drawdown_pct >= max_drawdown_pct:
+                    if await emergency_events.close_all_requested_since(session, self._trading_day_start_utc()):
+                        return
                     logger.critical(
                         f"Daily drawdown breached: {drawdown_pct * 100:.2f}% "
-                        f"(limit {max_drawdown_pct * 100:.0f}%, baseline=${baseline:,.2f}, current=${current_equity:,.2f}). Activating kill switch!"
+                        f"(limit {max_drawdown_pct * 100:.0f}%, baseline=${baseline:,.2f}, current=${current_equity:,.2f}). "
+                        f"Requesting close-all."
                     )
-                    await self._set_kill_switch_flag(session, active=True)
+                    await emergency_events.request_action(session, emergency_events.CLOSE_ALL, "drawdown_monitor")
                 else:
                     logger.debug(
                         f"Drawdown check OK: {drawdown_pct * 100:.2f}% "

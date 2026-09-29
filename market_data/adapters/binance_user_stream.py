@@ -73,6 +73,9 @@ class BinanceUserStreamClient:
         self._ws_task: Optional[asyncio.Task] = None
         self._keepalive_task: Optional[asyncio.Task] = None
         self._consecutive_failures = 0
+        # True while the fill stream's socket is open -- published to
+        # engine_health for the dashboard's Resume check.
+        self.connected = False
 
     def set_execution_report_handler(self, handler: ExecutionReportHandler) -> None:
         self._handler = handler
@@ -124,11 +127,13 @@ class BinanceUserStreamClient:
                     url, ping_interval=_PING_INTERVAL_SECONDS, ping_timeout=_PING_TIMEOUT_SECONDS
                 ) as ws:
                     logger.info("Connected to Binance user-data-stream.")
+                    self.connected = True
                     while self.is_running:
                         msg = await ws.recv()
                         self._consecutive_failures = 0
                         await self._handle_message(json.loads(msg))
             except websockets.exceptions.ConnectionClosed as e:
+                self.connected = False
                 self._consecutive_failures += 1
                 logger.warning(
                     f"User-data-stream closed: {e}. Reconnecting in 5s... "
@@ -137,6 +142,7 @@ class BinanceUserStreamClient:
                 await self._maybe_alert_sustained_outage()
                 await asyncio.sleep(5)
             except Exception as e:
+                self.connected = False
                 self._consecutive_failures += 1
                 logger.error(
                     f"Unexpected user-data-stream error: {e}. Reconnecting in 5s... "
