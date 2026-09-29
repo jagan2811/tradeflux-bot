@@ -33,7 +33,7 @@ async def test_exit_fees_are_not_charged_twice(db_session):
     entry_fees_before = await repo.get_entry_commission()
 
     # A closed trade: +1100 gross, the 100 exit fee already netted into
-    # realized_pnl (as _handle_exit_fill books it), 50 paid on entry.
+    # realized_pnl (as _book_exit_fill books it), 50 paid on entry.
     position = await repo.create_position({
         "bot_id": TEST_BOT_ID, "strategy_id": "TEST_STRAT", "symbol": "NXSTESTUSDT",
         "side": PositionSide.LONG, "size": 1.0, "avg_entry_price": 100.0,

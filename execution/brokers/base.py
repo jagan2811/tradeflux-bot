@@ -53,7 +53,7 @@ class BrokerClient(ABC):
         sibling bracket leg when one fills) -- Binance has no such concept
         server-side for STOP_MARKET/TAKE_PROFIT_MARKET pairs, so
         LiveBrokerClient accepts and ignores it; the OMS already cancels
-        the sibling manually on fill (see OrderManager._handle_exit_fill).
+        the sibling manually on fill (see OrderManager._book_exit_fill).
         Declared here so every implementation's signature actually matches
         what OrderManager._place_and_track calls with, instead of only
         PaperBrokerClient happening to accept it — confirmed live: this

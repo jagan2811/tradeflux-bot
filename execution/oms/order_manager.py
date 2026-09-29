@@ -466,7 +466,7 @@ class OrderManager:
             # relies on comparing against the CURRENT status to detect.
             # Confirmed live: this raced a position's own opening fill —
             # the resulting spurious second FILLED event was misrouted to
-            # _handle_exit_fill (since position_id was already set by the
+            # _book_exit_fill (since position_id was already set by the
             # first, real fill), closing the position at a fabricated zero
             # PnL seconds after it opened, with its just-placed SL/TP
             # brackets cancelled as a side effect.
@@ -674,6 +674,15 @@ class OrderManager:
         """
         order_snapshot = None
         new_status = None
+        after_commit = None
+
+        # A fill reported without a price (a triggered conditional order
+        # whose lookup fell back to Binance's algo book, which answers
+        # actualPrice="0") would book P&L at price 0. Look the real price up
+        # in this account's trade history first; see _with_real_fill_price.
+        if event.status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) \
+                and not (event.last_filled_price or event.average_price):
+            event = await self._with_real_fill_price(event)
 
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
@@ -683,7 +692,7 @@ class OrderManager:
                 return
 
             # Captured before update_order overwrites it below -- the delta
-            # against this is _handle_exit_partial_fill's fallback for
+            # against this is _book_exit_partial_fill's fallback for
             # computing an incremental fill when the event itself doesn't
             # carry Binance's own last-fill quantity/price ("l"/"L").
             previous_filled_quantity = order.filled_quantity or 0.0
@@ -695,7 +704,7 @@ class OrderManager:
             # already recorded. Without this carve-out, the repeat guard
             # below (written when PARTIALLY_FILLED had no handler at all)
             # would silently swallow every partial fill after the first as
-            # a same-status no-op, and _handle_exit_partial_fill would
+            # a same-status no-op, and _book_exit_partial_fill would
             # never see them.
             is_new_partial_progress = (
                 current_status == OrderStatus.PARTIALLY_FILLED
@@ -765,13 +774,20 @@ class OrderManager:
                     logger.error(f"Rejected out-of-order execution report for {event.client_order_id}: {e}")
                     return
 
+            order_commission = (order.commission_paid or 0.0) + (event.commission_paid or 0.0)
+            is_entry = order.position_id is None
+            entry_died_after_filling = (
+                new_status in (OrderStatus.REJECTED, OrderStatus.EXPIRED, OrderStatus.CANCELED)
+                and is_entry and (event.filled_quantity or 0) > 0
+            )
             await repo.update_order(
                 event.client_order_id,
+                commit=False,
                 status=new_status,
                 exchange_order_id=event.order_id or order.exchange_order_id,
                 filled_quantity=event.filled_quantity,
                 avg_fill_price=event.average_price or order.avg_fill_price,
-                commission_paid=(order.commission_paid or 0.0) + (event.commission_paid or 0.0),
+                commission_paid=order_commission,
                 commission_asset=event.commission_asset or order.commission_asset,
                 rejection_reason=f"broker status {event.status.value}" if new_status == OrderStatus.REJECTED else order.rejection_reason,
                 review_reason=(
@@ -781,19 +797,40 @@ class OrderManager:
             )
             order_snapshot = order
 
-        if new_status == OrderStatus.FILLED:
-            if order_snapshot.position_id is None:
-                await self._handle_entry_fill(order_snapshot, event)
-            else:
-                await self._handle_exit_fill(order_snapshot, event, previous_filled_quantity)
-        elif new_status == OrderStatus.PARTIALLY_FILLED:
-            if order_snapshot.position_id is not None:
-                await self._handle_exit_partial_fill(order_snapshot, event, previous_filled_quantity)
-            else:
+            # The position change is written in the SAME transaction as the
+            # order status. They used to be separate commits: a crash in
+            # between left an order FILLED (never re-checked -- it's
+            # terminal) with no position opened or closed for it.
+            if (new_status == OrderStatus.FILLED and is_entry) or entry_died_after_filling:
+                after_commit = await self._book_entry_fill(session, order, event, order_commission)
+            elif new_status == OrderStatus.FILLED:
+                after_commit = await self._book_exit_fill(session, order, event, previous_filled_quantity)
+            elif new_status == OrderStatus.PARTIALLY_FILLED and not is_entry:
+                after_commit = await self._book_exit_partial_fill(session, order, event, previous_filled_quantity)
+            await session.commit()
+
+        # Side effects (in-memory ledger, brackets, cancelling siblings) run
+        # only once the database change is durable.
+        if new_status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) or entry_died_after_filling:
+            if entry_died_after_filling:
+                logger.critical(
+                    f"[PARTIAL-THEN-{new_status.value}] {event.client_order_id} ({order_snapshot.symbol}): "
+                    f"entry order reached {new_status.value} after filling {event.filled_quantity} -- "
+                    f"opened a position for the filled quantity instead of discarding it."
+                )
+                await send_alert(
+                    "Entry Order Partially Filled Then Died",
+                    f"{event.client_order_id} ({order_snapshot.symbol}) reached {new_status.value} after "
+                    f"filling {event.filled_quantity} -- a position has been opened for that quantity "
+                    f"(its SL/TP are armed right away). Verify it matches the broker's real position.",
+                )
+            if after_commit is not None:
+                await after_commit()
+            if new_status == OrderStatus.PARTIALLY_FILLED and is_entry:
                 # Entries are all MARKET orders in this codebase -- a
                 # partial MARKET fill is normally reported by Binance as a
                 # terminal FILLED with a reduced executedQty (handled by
-                # _handle_entry_fill above), not as an intermediate
+                # _book_entry_fill above), not as an intermediate
                 # PARTIALLY_FILLED. Nothing to do here but make it visible;
                 # no position exists yet by design (see the class
                 # docstring) until a confirmed FILLED.
@@ -802,31 +839,9 @@ class OrderManager:
                     f"(cumulative {event.filled_quantity}) -- no position opened yet, waiting for FILLED."
                 )
         elif new_status in (OrderStatus.REJECTED, OrderStatus.EXPIRED, OrderStatus.CANCELED):
-            if order_snapshot.position_id is None and (event.filled_quantity or 0) > 0:
-                # Real exchange exposure exists (this entry order DID fill,
-                # at least partially) even though it never reached FILLED --
-                # e.g. a PARTIALLY_FILLED order whose unfilled remainder was
-                # later cancelled/expired. Discarding this would leave a
-                # real position on the exchange with zero record of it in
-                # this app (no row, no bracket, no risk tracking) -- strictly
-                # worse than the "vanishes from the dashboard" class of bug
-                # this OMS was already hardened against. Open a position for
-                # whatever quantity actually filled instead.
-                logger.critical(
-                    f"[PARTIAL-THEN-{new_status.value}] {event.client_order_id} ({order_snapshot.symbol}): "
-                    f"entry order reached {new_status.value} after filling {event.filled_quantity} -- "
-                    f"opening a position for the filled quantity instead of discarding it."
-                )
-                await send_alert(
-                    "Entry Order Partially Filled Then Died",
-                    f"{event.client_order_id} ({order_snapshot.symbol}) reached {new_status.value} after "
-                    f"filling {event.filled_quantity} -- a position has been opened for that quantity "
-                    f"(no bracket-less window: _handle_entry_fill arms SL/TP immediately). Verify it "
-                    f"matches the broker's real position.",
-                )
-                await self._handle_entry_fill(order_snapshot, event)
-                return
-
+            # (An entry that died AFTER filling some quantity was booked as a
+            # position above -- discarding it would leave real exchange
+            # exposure with no record in this app at all.)
             logger.warning(
                 f"Order {event.client_order_id} ended in {new_status.value} — "
                 f"no position change (nothing marks a position open except a confirmed FILL)."
@@ -838,49 +853,78 @@ class OrderManager:
                 # PositionStore.mark_pending/D8 in ORDER_LIFECYCLE_AUDIT.md.
                 self.position_store.clear_pending(order_snapshot.bot_id, order_snapshot.symbol, order_snapshot.client_order_id)
 
-    async def _handle_entry_fill(self, order, event: ExecutionReportEvent) -> None:
+    async def _with_real_fill_price(self, event: ExecutionReportEvent) -> ExecutionReportEvent:
+        """
+        The event with its price filled in from this account's trade history
+        (trades whose orderId matches the event's), or unchanged if none are
+        found -- callers then refuse to book P&L at price 0.
+        """
+        try:
+            since_ms = to_epoch_ms(utcnow()) - 7 * 24 * 3600 * 1000   # Binance's maximum lookback
+            trades = [t for t in await self.broker.get_account_trades(event.symbol, since_ms)
+                      if str(t.get("orderId")) == str(event.order_id)]
+        except Exception as e:
+            logger.warning(f"Couldn't look up the fill price of {event.client_order_id}: {e}")
+            return event
+        qty = sum(float(t["qty"]) for t in trades)
+        if qty <= 0:
+            logger.warning(f"No trades found for {event.client_order_id} (order {event.order_id}) -- its fill price is unknown.")
+            return event
+        price = sum(float(t["qty"]) * float(t["price"]) for t in trades) / qty
+        logger.warning(f"[FILL PRICE] {event.client_order_id} was reported without a price; using {price:g} from its trades.")
+        return event.model_copy(update={"average_price": price})
+
+    async def _book_entry_fill(self, session, order, event: ExecutionReportEvent, entry_fee: float):
+        """
+        Opens the position for a filled entry inside the caller's transaction
+        (see _apply_execution_report). Returns the after-commit step: the
+        in-memory ledger and the protective orders.
+        """
         side = order.side if isinstance(order.side, OrderSide) else OrderSide(order.side)
         position_side = PositionSide.LONG if side == OrderSide.BUY else PositionSide.SHORT
+        repo = TradingRepository(session)
+        config = await repo.get_bot_config(order.bot_id)
+        entry_price = event.average_price
+        if not entry_price or entry_price <= 0:
+            # Exposure must still be tracked; use the signal price and say so.
+            entry_price = order.price
+            logger.critical(f"[FILL PRICE] Entry {order.client_order_id} filled with no known price -- using the signal price {entry_price}.")
+            await send_alert("Entry fill price unknown",
+                             f"{order.client_order_id} ({order.symbol}) filled with no price reported; the position was "
+                             f"opened at the signal price {entry_price}. Check it against Binance.")
+        # entry_fee: the whole entry order's fee, accumulated over every
+        # partial fill (event.commission_paid alone is just the last piece's
+        # -- confirmed live: 21 positions under-stated their opening fee).
+        position = await repo.create_position({
+            "bot_id": order.bot_id,
+            "strategy_id": order.strategy_id,
+            "symbol": order.symbol,
+            "side": position_side,
+            "size": event.filled_quantity,
+            "avg_entry_price": entry_price,
+            "commission_paid": entry_fee,
+            "status": PositionStatus.OPEN,
+        }, commit=False)
+        await repo.update_order(order.client_order_id, commit=False, position_id=position.id)
 
-        async with AsyncSessionLocal() as session:
-            repo = TradingRepository(session)
-            config = await repo.get_bot_config(order.bot_id)
-            # The whole entry order's fee, as already accumulated on its row
-            # by _apply_execution_report (every partial fill adds its own).
-            # event.commission_paid alone is just the last piece's fee
-            # (confirmed live: 21 positions under-stated their opening fee).
-            current = await repo.get_order_by_client_id(order.client_order_id)
-            entry_fee = float(current.commission_paid or 0.0) if current is not None else (event.commission_paid or 0.0)
-            position = await repo.create_position({
-                "bot_id": order.bot_id,
-                "strategy_id": order.strategy_id,
-                "symbol": order.symbol,
-                "side": position_side,
-                "size": event.filled_quantity,
-                "avg_entry_price": event.average_price,
-                "commission_paid": entry_fee,
-                "status": PositionStatus.OPEN,
-            })
-            await repo.update_order(order.client_order_id, position_id=position.id)
-
-        self.position_store.upsert(position)
-        # The entry order resolved (successfully) -- clear its pending
-        # marker. is_flat() would already report False via the cache entry
-        # upsert() just wrote regardless, but this keeps _pending from
-        # accumulating a stale, unreachable entry for this key.
-        self.position_store.clear_pending(order.bot_id, order.symbol, order.client_order_id)
-        logger.info(
-            f"[POSITION OPEN] bot={position.bot_id} {position.symbol} "
-            f"{position.side.value} size={position.size} @ {position.avg_entry_price}"
-        )
-        notify("SUCCESS", f"Position opened: {position.symbol} {position.side.value} {position.size} @ {position.avg_entry_price}")
-        await self._place_exit_brackets(
-            position, config,
-            override_tp=order.override_take_profit_price,
-            override_sl=order.override_stop_loss_price,
-            signal_price=order.price,
-            recompute_exits_after_fill=order.recompute_exits_after_fill,
-        )
+        async def after_commit():
+            self.position_store.upsert(position)
+            # The entry resolved -- clear its pending marker (is_flat() already
+            # reports False via the cache entry, but this keeps _pending tidy).
+            self.position_store.clear_pending(order.bot_id, order.symbol, order.client_order_id)
+            logger.info(
+                f"[POSITION OPEN] bot={position.bot_id} {position.symbol} "
+                f"{position.side.value} size={position.size} @ {position.avg_entry_price}"
+            )
+            notify("SUCCESS", f"Position opened: {position.symbol} {position.side.value} {position.size} @ {position.avg_entry_price}")
+            await self._place_exit_brackets(
+                position, config,
+                override_tp=order.override_take_profit_price,
+                override_sl=order.override_stop_loss_price,
+                signal_price=order.price,
+                recompute_exits_after_fill=order.recompute_exits_after_fill,
+            )
+        return after_commit
 
     async def _place_exit_brackets(
         self,
@@ -1431,7 +1475,7 @@ class OrderManager:
 
             if existing is not None and existing.status == OrderStatus.FILLED:
                 # Already filled -- the position should already be closing via
-                # _handle_exit_fill; nothing sensible left to replace.
+                # _book_exit_fill; nothing sensible left to replace.
                 logger.warning(f"update_exit_bracket[{leg}]: {leg} for position {position_id} already filled -- skipping replace.")
                 async with AsyncSessionLocal() as session:
                     repo = TradingRepository(session)
@@ -1575,7 +1619,7 @@ class OrderManager:
         CUMULATIVE across the order's whole life -- using them directly
         (as this method's callers used to) double-counts any quantity a
         prior PARTIALLY_FILLED event for the same order already booked via
-        _handle_exit_partial_fill.
+        _book_exit_partial_fill.
 
         Prefers Binance's own last-fill fields (event.last_filled_quantity/
         _price -- "l"/"L" on ORDER_TRADE_UPDATE, precise to this exact
@@ -1591,42 +1635,54 @@ class OrderManager:
             return event.last_filled_quantity, (event.last_filled_price or event.average_price)
         return max(0.0, event.filled_quantity - previous_filled_quantity), event.average_price
 
-    async def _handle_exit_fill(self, order, event: ExecutionReportEvent, previous_filled_quantity: float = 0.0) -> None:
-        realized_delta = 0.0
+    async def _book_exit_fill(self, session, order, event: ExecutionReportEvent, previous_filled_quantity: float = 0.0):
+        """
+        Closes the position for a filled exit inside the caller's transaction
+        (see _apply_execution_report). Returns the after-commit step: the
+        in-memory ledger and cancelling the sibling bracket. If the fill's
+        price is still unknown the position is left open -- the ledger check
+        then books it from Binance's trade history
+        (recover_closed_position) instead of at a made-up price.
+        """
         position_id, symbol, bot_id = order.position_id, order.symbol, order.bot_id
         fill_qty, fill_price = self._incremental_fill(event, previous_filled_quantity)
+        repo = TradingRepository(session)
+        position = await session.get(Position, position_id)
+        if position is None or position.status == PositionStatus.CLOSED:
+            logger.warning(f"Exit fill for {order.client_order_id} references an already-closed/missing position {position_id}.")
+            return None
 
-        async with AsyncSessionLocal() as session:
-            repo = TradingRepository(session)
-            position = await session.get(Position, position_id)
-            if position is None or position.status == PositionStatus.CLOSED:
-                logger.warning(f"Exit fill for {order.client_order_id} references an already-closed/missing position {position_id}.")
-                return
+        if not fill_price or fill_price <= 0:
+            await repo.update_order(order.client_order_id, commit=False,
+                                    review_reason="filled with no known price -- booked from trade history instead")
 
-            is_long = position.side == PositionSide.LONG
-            price_diff = (
-                (fill_price - position.avg_entry_price) if is_long
-                else (position.avg_entry_price - fill_price)
+            async def price_unknown():
+                message = (f"pos={position_id} {symbol}: {order.client_order_id} filled but no fill price could be found, "
+                           f"so its P&L wasn't booked at a guess. The position closes from Binance's trade history "
+                           f"within a few minutes (ledger check).")
+                logger.critical(f"[FILL PRICE] {message}")
+                await send_alert("Exit fill price unknown", message)
+            return price_unknown
+
+        is_long = position.side == PositionSide.LONG
+        price_diff = (fill_price - position.avg_entry_price) if is_long else (position.avg_entry_price - fill_price)
+        realized_delta = price_diff * fill_qty - (event.commission_paid or 0.0)
+        await repo.close_position(position.id, realized_delta, commit=False)
+
+        async def after_commit():
+            self.position_store.remove(bot_id, symbol)
+            logger.info(
+                f"[POSITION CLOSED] pos={position_id} {symbol} via {order.client_order_id} "
+                f"realized_pnl_delta={realized_delta:.4f}"
             )
-            realized_delta = price_diff * fill_qty - (event.commission_paid or 0.0)
-            await repo.close_position(position.id, realized_delta)
-
-        self.position_store.remove(bot_id, symbol)
-        logger.info(
-            f"[POSITION CLOSED] pos={position_id} {symbol} via {order.client_order_id} "
-            f"realized_pnl_delta={realized_delta:.4f}"
-        )
-        notify("SUCCESS", f"Position closed: {symbol} (pos={position_id}) realized PnL {realized_delta:+.4f}")
-
-        # Binance Futures has no server-side OCO for STOP_MARKET/TAKE_PROFIT_MARKET
-        # pairs — explicitly cancel the sibling bracket leg ourselves.
-        async with AsyncSessionLocal() as session:
-            repo = TradingRepository(session)
-            open_orders = await repo.get_open_orders(symbol=symbol)
-            siblings = [o for o in open_orders if o.position_id == position_id and o.client_order_id != order.client_order_id]
-
-        for sibling in siblings:
-            await self._cancel_and_mark(symbol, sibling.client_order_id, "sibling bracket order")
+            notify("SUCCESS", f"Position closed: {symbol} (pos={position_id}) realized PnL {realized_delta:+.4f}")
+            # Binance Futures has no server-side OCO for STOP_MARKET/
+            # TAKE_PROFIT_MARKET pairs -- cancel the sibling leg ourselves.
+            async with AsyncSessionLocal() as s:
+                open_orders = await TradingRepository(s).get_open_orders(symbol=symbol)
+            for sibling in (o for o in open_orders if o.position_id == position_id and o.client_order_id != order.client_order_id):
+                await self._cancel_and_mark(symbol, sibling.client_order_id, "sibling bracket order")
+        return after_commit
 
     async def recover_closed_position(self, snap: PositionSnapshot) -> bool:
         """
@@ -1639,7 +1695,7 @@ class OrderManager:
 
         Finds the closing fills in the broker's own trade history since the
         position opened (execution/oms/recovery.py), books them exactly
-        like _handle_exit_fill would have (realized P/L net of the exit fee,
+        like _book_exit_fill would have (realized P/L net of the exit fee,
         closed at the real fill time) with a FILLED ..._RECOVERED order row
         for the audit trail, then cancels anything still resting for the
         position on either side. Returns False -- touching nothing -- when
@@ -1725,61 +1781,47 @@ class OrderManager:
             if client_order_id.startswith(prefix) and client_order_id not in tracked:
                 await self._cancel_and_mark(symbol, client_order_id, "untracked leftover order for recovered position")
 
-    async def _handle_exit_partial_fill(
-        self, order, event: ExecutionReportEvent, previous_filled_quantity: float
-    ) -> None:
+    async def _book_exit_partial_fill(self, session, order, event: ExecutionReportEvent, previous_filled_quantity: float):
         """
         Books the incremental realized PnL and position-size reduction for
-        one partial fill of an exit order (a resting bracket leg or a
-        LIMIT close), without closing the position -- only a cumulative
-        FILLED status (via _handle_exit_fill) does that.
+        one partial fill of an exit order (a resting bracket leg or a LIMIT
+        close) inside the caller's transaction, without closing the position
+        -- only a cumulative FILLED does that. Returns the after-commit step
+        (the in-memory ledger's size).
 
-        Without this, a partially-filled exit order left the DB reporting
-        the position at its full original size until the resting
-        remainder eventually fully filled (self-correcting) or
-        TradingEngine._poll_position_reconciliation's grace period caught
-        the broker-vs-ledger drift and alerted -- neither actually
-        repairs the size in the interim, and every risk/PnL calculation
-        reading PositionStore during that window (aggregate notional,
-        dashboard unrealized PnL) was working off a stale, overstated size.
+        Without this, a partially-filled exit left the position at its full
+        original size until the remainder filled or the ledger check alerted,
+        and every risk/PnL figure read a stale, overstated size meanwhile.
         """
         position_id, symbol, bot_id = order.position_id, order.symbol, order.bot_id
         fill_qty, fill_price = self._incremental_fill(event, previous_filled_quantity)
 
         if fill_qty <= 0 or not fill_price:
-            logger.debug(f"Partial fill event for {event.client_order_id} carries no new incremental quantity -- no-op.")
-            return
+            logger.debug(f"Partial fill event for {event.client_order_id} carries no new incremental quantity or price -- no-op.")
+            return None
 
-        async with AsyncSessionLocal() as session:
-            repo = TradingRepository(session)
-            position = await session.get(Position, position_id)
-            if position is None or position.status == PositionStatus.CLOSED:
-                logger.warning(f"Partial exit fill for {event.client_order_id} references an already-closed/missing position {position_id}.")
-                return
+        position = await session.get(Position, position_id)
+        if position is None or position.status == PositionStatus.CLOSED:
+            logger.warning(f"Partial exit fill for {event.client_order_id} references an already-closed/missing position {position_id}.")
+            return None
 
-            is_long = position.side == PositionSide.LONG
-            price_diff = (fill_price - position.avg_entry_price) if is_long else (position.avg_entry_price - fill_price)
-            realized_delta = price_diff * fill_qty - (event.commission_paid or 0.0)
-            new_size = max(0.0, position.size - fill_qty)
-
-            await repo.update_position(
-                position.id,
-                size=new_size,
-                realized_pnl=(position.realized_pnl or 0.0) + realized_delta,
-            )
-
-        # Keep the in-memory cache (what strategies/risk checks read)
-        # immediately consistent -- the same reason every other position
-        # mutation in this file re-syncs PositionStore right after its own
-        # DB write instead of waiting for the next full reload.
-        snap = self.position_store.get(bot_id, symbol)
-        if snap is not None and snap.id == position_id:
-            snap.size = new_size
-
-        logger.info(
-            f"[PARTIAL EXIT FILL] pos={position_id} {symbol} via {event.client_order_id} "
-            f"filled {fill_qty} @ {fill_price} (remaining size {new_size}) realized_pnl_delta={realized_delta:.4f}"
+        is_long = position.side == PositionSide.LONG
+        price_diff = (fill_price - position.avg_entry_price) if is_long else (position.avg_entry_price - fill_price)
+        realized_delta = price_diff * fill_qty - (event.commission_paid or 0.0)
+        new_size = max(0.0, position.size - fill_qty)
+        await TradingRepository(session).update_position(
+            position.id, commit=False, size=new_size, realized_pnl=(position.realized_pnl or 0.0) + realized_delta,
         )
+
+        async def after_commit():
+            snap = self.position_store.get(bot_id, symbol)
+            if snap is not None and snap.id == position_id:
+                snap.size = new_size
+            logger.info(
+                f"[PARTIAL EXIT FILL] pos={position_id} {symbol} via {event.client_order_id} "
+                f"filled {fill_qty} @ {fill_price} (remaining size {new_size}) realized_pnl_delta={realized_delta:.4f}"
+            )
+        return after_commit
 
     async def close_position(
         self,
@@ -1826,7 +1868,7 @@ class OrderManager:
         """
         keep_protection=True (the emergency close-all) leaves the position's
         take-profit/stop-loss orders resting after the close is placed: they're
-        cancelled by the close's own fill (_handle_exit_fill cancels siblings)
+        cancelled by the close's own fill (_book_exit_fill cancels siblings)
         or by close-all's final sweep once Binance confirms the account flat,
         so a close that never fills doesn't leave the position unprotected.
 

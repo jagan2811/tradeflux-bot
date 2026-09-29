@@ -188,7 +188,7 @@ class BinanceUserStreamClient:
                 # from "z"/"ap" (cumulative across the order's whole life).
                 # Only meaningful when this update actually carries a trade
                 # (l > 0); a pure status change (e.g. a cancel) reports l=0,
-                # which OrderManager._handle_exit_partial_fill's fallback
+                # which OrderManager._book_exit_partial_fill's fallback
                 # already treats as "no new fill" via its own >0 check --
                 # left as None here regardless so that check never has to
                 # distinguish "zero" from "not provided".

@@ -101,14 +101,18 @@ class TradingRepository:
         )
         return result.scalar_one_or_none()
 
-    async def update_order(self, client_order_id: str, **fields) -> None:
+    async def update_order(self, client_order_id: str, commit: bool = True, **fields) -> None:
+        """commit=False leaves the change in the session's open transaction, so
+        a caller can commit it together with a position change (see
+        OrderManager._apply_execution_report)."""
         fields["updated_at"] = utcnow()
         await self.session.execute(
             sa_update(OrderExecution)
             .where(OrderExecution.client_order_id == client_order_id)
             .values(**fields)
         )
-        await self.session.commit()
+        if commit:
+            await self.session.commit()
 
     async def get_open_orders(self, symbol: Optional[str] = None) -> List[OrderExecution]:
         query = select(OrderExecution).where(
@@ -307,21 +311,26 @@ class TradingRepository:
         )
         return [(row[0], row[1]) for row in result.all()]
 
-    async def create_position(self, position_data: dict) -> Position:
+    async def create_position(self, position_data: dict, commit: bool = True) -> Position:
+        """commit=False flushes (so the new id is known) without committing."""
         position = Position(**position_data)
         self.session.add(position)
+        if not commit:
+            await self.session.flush()
+            return position
         await self.session.commit()
         await self.session.refresh(position)
         return position
 
-    async def update_position(self, position_id: int, **fields) -> None:
+    async def update_position(self, position_id: int, commit: bool = True, **fields) -> None:
         fields["updated_at"] = utcnow()
         await self.session.execute(
             sa_update(Position).where(Position.id == position_id).values(**fields)
         )
-        await self.session.commit()
+        if commit:
+            await self.session.commit()
 
-    async def close_position(self, position_id: int, realized_pnl_delta: float, closed_at=None) -> None:
+    async def close_position(self, position_id: int, realized_pnl_delta: float, closed_at=None, commit: bool = True) -> None:
         """`closed_at` defaults to now; pass the real fill time when booking
         a close after the fact (OrderManager.recover_closed_position)."""
         position = await self.session.get(Position, position_id)
@@ -331,7 +340,10 @@ class TradingRepository:
         position.status = PositionStatus.CLOSED
         position.closed_at = closed_at or utcnow()
         position.updated_at = utcnow()
-        await self.session.commit()
+        if commit:
+            await self.session.commit()
+        else:
+            await self.session.flush()
 
     async def get_realized_pnl_summary(self) -> float:
         """Sum of realized PnL across every closed (and open, mark-agnostic) position."""
@@ -347,7 +359,7 @@ class TradingRepository:
         """
         Commission paid on every order EXCEPT exits. An exit fill's fee is
         already deducted from the realized_pnl it books onto its position
-        (OrderManager._handle_exit_fill / _handle_exit_partial_fill), so
+        (OrderManager._book_exit_fill / _book_exit_partial_fill), so
         subtracting it again from the ledger -- as get_current_equity did
         when it used the total of every order's commission -- charged each
         take-profit/stop-loss fee twice.

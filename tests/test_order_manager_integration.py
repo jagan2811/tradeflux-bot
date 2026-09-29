@@ -1204,7 +1204,7 @@ async def test_racing_execution_report_does_not_close_a_freshly_opened_position(
     to NEW -- erasing the FILLED status the race-winning report had just
     set. Its own synthetic FILLED event (built from the same ack) would
     then no longer look like a duplicate, and on_execution_report would
-    route it to _handle_exit_fill (since position_id was already set),
+    route it to _book_exit_fill (since position_id was already set),
     closing the just-opened position at a fabricated zero PnL. Confirmed
     live against a real BCHUSDC position.
     """
