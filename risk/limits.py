@@ -99,7 +99,7 @@ class RiskEngine:
         if open_position_count >= self.max_concurrent_positions:
             raise RiskViolationError(
                 f"Max concurrent positions reached ({open_position_count}/"
-                f"{self.max_concurrent_positions}); new entry rejected."
+                f"{self.max_concurrent_positions} open or pending); new entry rejected."
             )
 
         tradeable_capacity = equity_baseline * leverage

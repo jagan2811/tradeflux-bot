@@ -75,6 +75,10 @@ class PositionStore:
         # signal from another path) still sees is_flat()==True and submits
         # a second, duplicate entry. See ORDER_LIFECYCLE_AUDIT.md's D8/R2.
         self._pending: Dict[Tuple[int, str], Tuple[str, datetime]] = {}
+        # Notional each pending entry was approved for -- counted toward
+        # portfolio exposure until the entry fills or dies (see
+        # committed_count/committed_notional).
+        self._pending_notional: Dict[Tuple[int, str], float] = {}
 
     async def load_from_db(self) -> None:
         """Seeds the cache from the DB — call once at engine startup (restart recovery)."""
@@ -86,7 +90,7 @@ class PositionStore:
             }
         logger.info(f"PositionStore loaded {len(self._cache)} open position(s) from DB.")
 
-    def mark_pending(self, bot_id: int, symbol: str, client_order_id: str) -> None:
+    def mark_pending(self, bot_id: int, symbol: str, client_order_id: str, notional: float = 0.0) -> None:
         """
         Records that an entry order is in flight for (bot_id, symbol) --
         called by OrderManager.submit_entry right after the PENDING_NEW
@@ -94,9 +98,12 @@ class PositionStore:
         so no other submit_entry can observe a stale is_flat() in between.
         Must be paired with a later clear_pending() once the order's fate
         is known one way or another (see is_flat()'s docstring for what
-        happens if that never occurs).
+        happens if that never occurs). `notional` is the entry's approved
+        size, reserved against the portfolio limits until then (see
+        committed_count/committed_notional).
         """
         self._pending[(bot_id, symbol)] = (client_order_id, utcnow())
+        self._pending_notional[(bot_id, symbol)] = notional
 
     def clear_pending(self, bot_id: int, symbol: str, client_order_id: Optional[str] = None) -> None:
         """
@@ -109,6 +116,7 @@ class PositionStore:
         key = (bot_id, symbol)
         if client_order_id is None or self._pending.get(key, (None, None))[0] == client_order_id:
             self._pending.pop(key, None)
+            self._pending_notional.pop(key, None)
 
     def is_flat(self, bot_id: int, symbol: str) -> bool:
         key = (bot_id, symbol)
@@ -130,6 +138,7 @@ class PositionStore:
                 f"clearing it and treating the bot as flat again."
             )
             self._pending.pop(key, None)
+            self._pending_notional.pop(key, None)
             return True
         return False
 
@@ -149,6 +158,32 @@ class PositionStore:
             mark = mark_prices.get(snap.symbol, snap.avg_entry_price)
             total += abs(snap.size) * mark
         return total
+
+    def _reserved_keys(self) -> List[Tuple[int, str]]:
+        """Pending entries that still hold a reservation: not filled yet (no
+        open position for the key) and younger than the safety-valve age
+        is_flat() uses, so the two never disagree about an old marker."""
+        now = utcnow()
+        return [
+            key for key, (_, marked_at) in self._pending.items()
+            if key not in self._cache
+            and (now - marked_at).total_seconds() <= _PENDING_ENTRY_MAX_AGE_SECONDS
+        ]
+
+    def committed_count(self) -> int:
+        """
+        Open positions plus entries submitted but not yet filled -- what the
+        portfolio limits must be checked against. open_count() alone lags
+        every entry by its fill latency: live, three entries sent within
+        three seconds each saw the same count and filled the book to 51/50.
+        """
+        return len(self._cache) + len(self._reserved_keys())
+
+    def committed_notional(self, mark_prices: Dict[str, float]) -> float:
+        """aggregate_notional() plus the approved notional of every pending entry."""
+        return self.aggregate_notional(mark_prices) + sum(
+            self._pending_notional.get(key, 0.0) for key in self._reserved_keys()
+        )
 
     def upsert(self, position: Position) -> None:
         self._cache[(position.bot_id, position.symbol)] = PositionSnapshot.from_orm(position)

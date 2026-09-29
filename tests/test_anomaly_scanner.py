@@ -1,7 +1,7 @@
 """
-The scanner's tracking of anomalies across scans, against the real Postgres
+The scanner's tracking of anomalies across scans, against the test database
 (see tests/conftest.py). Uses a check key no real check has, and only lists
-that key as "ran", so real anomalies in the shared database are untouched.
+that key as "ran", so no other anomaly rows are touched.
 """
 from sqlalchemy import text
 

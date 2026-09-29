@@ -1,3 +1,4 @@
+import asyncio
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -104,6 +105,9 @@ class OrderManager:
         self._daily_baseline_cache: Optional[Tuple[date, float]] = None
         self._bot_leverage_cache: Dict[int, Tuple[date, float]] = {}
         self._locks = PerKeyLock()
+        # Serializes the portfolio-limit check with its reservation across
+        # every bot -- see submit_entry.
+        self._portfolio_lock = asyncio.Lock()
 
     async def _get_daily_equity_baseline(self) -> float:
         """
@@ -207,49 +211,61 @@ class OrderManager:
                 equity_baseline = await self._get_daily_equity_baseline()
                 leverage = await self._get_bot_leverage(bot_id, symbol)
                 min_notional = await self.broker.get_min_notional(symbol)
-                self.risk_manager.validate_signal(
-                    symbol, price, qty, equity_baseline, leverage, min_notional,
-                    open_position_count=self.position_store.open_count(),
-                    current_aggregate_notional=self.position_store.aggregate_notional(self.mark_prices),
-                )
+
+                # Check-and-reserve is one step across ALL bots. The lock
+                # above is per (bot, symbol), so without this two bots could
+                # both pass the portfolio limits against the same snapshot;
+                # and the limits count pending entries (committed_*), since
+                # a MARKET entry only becomes an open position once its fill
+                # arrives -- live, entries sent seconds apart each saw the
+                # same open count and took the book to 51/50. The broker call
+                # itself stays outside this lock: the reservation already
+                # holds the slot.
+                async with self._portfolio_lock:
+                    self.risk_manager.validate_signal(
+                        symbol, price, qty, equity_baseline, leverage, min_notional,
+                        open_position_count=self.position_store.committed_count(),
+                        current_aggregate_notional=self.position_store.committed_notional(self.mark_prices),
+                    )
+
+                    client_order_id = IdempotencyKeyGenerator.generate_client_order_id(
+                        strategy_id=signal.strategy_id, symbol=symbol, side=signal.side,
+                    )
+
+                    async with AsyncSessionLocal() as session:
+                        repo = TradingRepository(session)
+                        if await repo.get_order_by_client_id(client_order_id) is not None:
+                            logger.info(f"Duplicate signal suppressed (idempotency key {client_order_id} already exists).")
+                            return EntryOutcome(blocked_reason="duplicate signal")
+
+                        await repo.create_pending_order({
+                            "client_order_id": client_order_id,
+                            "bot_id": bot_id,
+                            "strategy_id": signal.strategy_id,
+                            "symbol": symbol,
+                            "side": signal.side,
+                            "order_type": signal.order_type,
+                            "status": OrderStatus.PENDING_NEW,
+                            "price": price,
+                            "quantity": qty,
+                            "override_take_profit_price": signal.take_profit_price,
+                            "override_stop_loss_price": signal.stop_loss_price,
+                            "recompute_exits_after_fill": signal.recompute_exits_after_fill,
+                            "leg": "ENTRY",
+                        })
+
+                    # Marked only now that the intent is durably written -- if
+                    # the DB write above had thrown, we'd never reach here and
+                    # is_flat() would correctly stay accurate. This is also the
+                    # exposure reservation. Cleared by _apply_execution_report
+                    # (fill, reject, or expire) or by _reconcile_one_order's
+                    # direct EXPIRE path for an entry order that never made it
+                    # to the broker at all; see PositionStore.is_flat's
+                    # safety-valve fallback if neither ever fires.
+                    self.position_store.mark_pending(bot_id, symbol, client_order_id, notional=price * qty)
             except RiskViolationError as e:
                 logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): {e}")
                 return EntryOutcome(blocked_reason=f"risk: {e}")
-
-            client_order_id = IdempotencyKeyGenerator.generate_client_order_id(
-                strategy_id=signal.strategy_id, symbol=symbol, side=signal.side,
-            )
-
-            async with AsyncSessionLocal() as session:
-                repo = TradingRepository(session)
-                if await repo.get_order_by_client_id(client_order_id) is not None:
-                    logger.info(f"Duplicate signal suppressed (idempotency key {client_order_id} already exists).")
-                    return EntryOutcome(blocked_reason="duplicate signal")
-
-                await repo.create_pending_order({
-                    "client_order_id": client_order_id,
-                    "bot_id": bot_id,
-                    "strategy_id": signal.strategy_id,
-                    "symbol": symbol,
-                    "side": signal.side,
-                    "order_type": signal.order_type,
-                    "status": OrderStatus.PENDING_NEW,
-                    "price": price,
-                    "quantity": qty,
-                    "override_take_profit_price": signal.take_profit_price,
-                    "override_stop_loss_price": signal.stop_loss_price,
-                    "recompute_exits_after_fill": signal.recompute_exits_after_fill,
-                    "leg": "ENTRY",
-                })
-
-            # Marked only now that the intent is durably written -- if the
-            # DB write above had thrown, we'd never reach here and is_flat()
-            # would correctly stay accurate. Cleared by _apply_execution_report
-            # (fill, reject, or expire) or by _reconcile_one_order's direct
-            # EXPIRE path for an entry order that never made it to the broker
-            # at all; see PositionStore.is_flat's safety-valve fallback if
-            # neither ever fires.
-            self.position_store.mark_pending(bot_id, symbol, client_order_id)
 
             logger.info(f"[SIGNAL] {symbol} {signal.side.value} qty={qty} strategy={signal.strategy_id} client_order_id={client_order_id}")
             await self._place_and_track(client_order_id, symbol, signal.side.value, signal.order_type.value, qty)

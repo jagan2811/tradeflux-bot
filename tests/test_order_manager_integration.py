@@ -11,7 +11,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import text
 
-from core.exceptions import ExecutionError, ReduceOnlyRejectedError
+from core.exceptions import ExecutionError, OrderRejectedError, ReduceOnlyRejectedError
 from core.models.enums import OrderSide, OrderType, OrderStatus, ExitReason, PositionSide, PositionStatus
 from core.models.events import SignalEvent, ExecutionReportEvent
 from core.time_utils import utcnow, to_epoch_ms
@@ -19,7 +19,7 @@ from database.repository import TradingRepository
 from database.models.position import Position
 from execution.brokers.paper_broker import PaperBrokerClient
 from execution.oms.order_manager import OrderManager
-from execution.oms.position_store import PositionStore
+from execution.oms.position_store import PositionStore, PositionSnapshot
 from risk.limits import RiskEngine
 from risk.risk_manager import RiskManager
 from risk.kill_switch import EmergencyKillSwitch
@@ -48,13 +48,12 @@ async def _drain(broker: PaperBrokerClient):
 
 @pytest.fixture
 async def om(db_session, monkeypatch):
-    # This suite shares the LIVE trading database (see conftest.py), and
-    # resolve_stale_orders() sweeps every non-terminal order account-wide.
-    # Unscoped, it reconciled the real engine's resting brackets against
-    # this test's paper broker -- which knows none of them -- and stamped
-    # "not found" misses on them (confirmed live: two real take-profits
-    # got flagged "kept open" by a test run). Scope the sweep to this
-    # suite's bot_id=999 rows for every test using this fixture.
+    # resolve_stale_orders() sweeps every non-terminal order in the
+    # database. Tests now run against their own database (see conftest.py),
+    # but other tests' leftover rows would still be reconciled against this
+    # test's paper broker, which knows none of them -- so the sweep stays
+    # scoped to this suite's bot_id=999 rows. (Back when tests shared the
+    # live database, the unscoped sweep flagged two real take-profits.)
     real_needing = TradingRepository.get_orders_needing_reconciliation
 
     async def scoped_needing(self, *args, **kwargs):
@@ -2533,3 +2532,120 @@ async def test_position_keeps_the_fee_of_every_partial_entry_fill(om, db_session
     snap = om.position_store.get(999, "BTCUSDT")
     position = await db_session.get(Position, snap.id)
     assert position.commission_paid == pytest.approx(0.05)
+
+
+# ---------------------------------------------------------------------------
+# Portfolio exposure limits count entries that haven't filled yet (C4 in the
+# 2026-09-29 safety audit). Live, three entries sent within three seconds
+# each passed the concurrent-position check against the same filled-only
+# count, and the book reached 51/50.
+# ---------------------------------------------------------------------------
+EXPOSURE_SYMBOLS = [f"ZZEXP{i}USDT" for i in range(5)]
+
+
+def _entry(symbol: str) -> SignalEvent:
+    return SignalEvent(
+        strategy_id="TEST_STRAT", bot_id=999, symbol=symbol,
+        side=OrderSide.BUY, order_type=OrderType.MARKET,
+        suggested_quantity=1.0, suggested_price=100.0,
+    )
+
+
+def _preload_open_positions(om, count: int) -> None:
+    """Puts `count` already-open positions in the ledger (memory only)."""
+    for i in range(count):
+        symbol = f"ZZOPEN{i}USDT"
+        om.position_store._cache[(999, symbol)] = PositionSnapshot(
+            id=-(i + 1), bot_id=999, strategy_id="TEST_STRAT", symbol=symbol, side="LONG",
+            size=1.0, avg_entry_price=100.0, take_profit_price=None, stop_loss_price=None,
+        )
+
+
+def _hold_fills(om, monkeypatch) -> asyncio.Event:
+    """Market fills wait until the returned event is set -- a real exchange's
+    fill arrives after the ack, which is the window the limits must cover."""
+    broker = om.broker
+    release = asyncio.Event()
+    real_settle = broker._settle_fill
+
+    async def delayed_settle(order, fill_price):
+        await release.wait()
+        await real_settle(order, fill_price)
+
+    monkeypatch.setattr(broker, "_settle_fill", delayed_settle)
+    return release
+
+
+async def test_concurrent_position_limit_counts_unfilled_entries(om, monkeypatch):
+    release = _hold_fills(om, monkeypatch)
+    _preload_open_positions(om, 3)  # limit is 4 (see the om fixture): one slot left
+
+    outcomes = [await om.submit_entry(_entry(sym)) for sym in EXPOSURE_SYMBOLS]
+
+    placed = [o for o in outcomes if o.client_order_id]
+    blocked = [o for o in outcomes if o.blocked_reason]
+    assert len(placed) == 1
+    assert len(blocked) == 4 and all("Max concurrent positions" in o.blocked_reason for o in blocked)
+    assert om.position_store.committed_count() == 4
+
+    release.set()
+    await _drain(om.broker)
+    await asyncio.sleep(0.1)
+    # The fill turns the reservation into an open position -- counted once.
+    assert om.position_store.open_count() == 4
+    assert om.position_store.committed_count() == 4
+
+
+async def test_simultaneous_entries_for_different_positions_cannot_overshoot(om, monkeypatch):
+    release = _hold_fills(om, monkeypatch)
+    _preload_open_positions(om, 3)
+
+    outcomes = await asyncio.gather(*(om.submit_entry(_entry(sym)) for sym in EXPOSURE_SYMBOLS))
+
+    assert sum(1 for o in outcomes if o.client_order_id) == 1
+    release.set()
+    await _drain(om.broker)
+
+
+async def test_aggregate_notional_limit_counts_unfilled_entries(om, monkeypatch):
+    release = _hold_fills(om, monkeypatch)
+
+    async def fixed_baseline():
+        return 10000.0
+
+    monkeypatch.setattr(om, "_get_daily_equity_baseline", fixed_baseline)
+    om.risk_manager.limits.max_concurrent_positions = 100
+    # Cap = 0.005 x $10,000 equity x 5x leverage = $250: two $100 entries fit.
+    om.risk_manager.limits.max_aggregate_notional_pct = 0.005
+
+    outcomes = [await om.submit_entry(_entry(sym)) for sym in EXPOSURE_SYMBOLS]
+
+    assert sum(1 for o in outcomes if o.client_order_id) == 2
+    assert all("Aggregate notional" in o.blocked_reason for o in outcomes if o.blocked_reason)
+    assert om.position_store.committed_notional(om.mark_prices) == pytest.approx(200.0)
+    release.set()
+    await _drain(om.broker)
+
+
+async def test_rejected_entry_releases_its_reservation(om, monkeypatch):
+    _preload_open_positions(om, 3)
+    broker = om.broker
+    real_place = broker.place_order
+    calls = {"n": 0}
+
+    async def reject_first(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OrderRejectedError("API HTTP Error: -2019 Margin is insufficient.")
+        return await real_place(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "place_order", reject_first)
+
+    first = await om.submit_entry(_entry(EXPOSURE_SYMBOLS[0]))
+    assert first.client_order_id  # an order was created, then rejected by the exchange
+    assert om.position_store.committed_count() == 3  # ...and its slot was given back
+
+    second = await om.submit_entry(_entry(EXPOSURE_SYMBOLS[1]))
+    assert second.client_order_id
+    await _drain(broker)
+
