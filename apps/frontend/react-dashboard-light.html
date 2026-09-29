@@ -3602,6 +3602,8 @@
             const [tpPriceInput, setTpPriceInput] = useState('');
             const [editingSlFor, setEditingSlFor] = useState(null);
             const [slPriceInput, setSlPriceInput] = useState('');
+            // { r, leg } -- the table view's refused-edit pop-up (the card view shows it inline).
+            const [editErrorFor, setEditErrorFor] = useState(null);
 
             useEffect(() => {
                 const fetchPositions = async () => {
@@ -3639,7 +3641,7 @@
             useEffect(() => {
                 const onKey = (e) => {
                     if (e.key !== 'Escape') return;
-                    setMenuFor(null); setConfirmClose(null); setLimitCloseFor(null);
+                    setMenuFor(null); setConfirmClose(null); setLimitCloseFor(null); setEditErrorFor(null);
                 };
                 window.addEventListener('keydown', onKey);
                 return () => window.removeEventListener('keydown', onKey);
@@ -3891,6 +3893,65 @@
                     </div>
                 );
 
+            // A take-profit/stop-loss edit Binance refused (positions.exit_edit_errors,
+            // see OrderManager._record_exit_edit_failure). "Close at market" is only
+            // offered when price is already past the requested level (-2021): that's
+            // what the order would have done. Anything else can be edited again.
+            const dismissEditError = async (pos, leg) => {
+                setEditErrorFor(null);
+                setPositions(prev => prev.map(p => {
+                    if (p.id !== pos.id) return p;
+                    const rest = { ...(p.exit_edit_errors || {}) };
+                    delete rest[leg];
+                    return { ...p, exit_edit_errors: rest };
+                }));
+                try {
+                    const res = await fetch(`http://localhost:8000/api/positions/${pos.id}/exit-edit-error/${leg}/dismiss`, {
+                        method: 'POST', headers: authHeaders(),
+                    });
+                    if (!res.ok) showToast(res.status === 401 || res.status === 403 ? 'Set the Internal API Key first (top-right key icon).' : "Couldn't dismiss the notice.");
+                } catch (err) {
+                    showToast("Can't reach the API.");
+                }
+            };
+
+            const editErrorNotice = (r, leg, extraClass = '') => {
+                const err = (r.pos.exit_edit_errors || {})[leg];
+                if (!err) return null;
+                const what = leg === 'TP' ? 'Take-profit' : 'Stop-loss';
+                const current = leg === 'TP' ? r.pos.take_profit : r.pos.stop_loss;
+                const crossed = err.code === -2021;
+                return (
+                    <div className={`rounded-lg border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-3 py-2 ${extraClass}`}>
+                        <p className="flex items-start gap-1.5 text-xs text-red-700 dark:text-red-300">
+                            <svg className="w-3.5 h-3.5 shrink-0 mt-px" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+                            <span>{what} not moved to {String(err.price)}. {err.message}</span>
+                        </p>
+                        {current != null && (
+                            <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5 pl-5">Your existing {what.toLowerCase()} at ${current.toFixed(4)} is still in place.</p>
+                        )}
+                        <div className="flex flex-wrap gap-2 mt-2 pl-5">
+                            {crossed ? (
+                                <button type="button" onClick={() => { setEditErrorFor(null); setConfirmClose(r); }} disabled={r.isClosing}
+                                    className="px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold disabled:opacity-40 transition-colors">Close at market</button>
+                            ) : (
+                                <button type="button" onClick={() => { setEditErrorFor(null); leg === 'TP' ? startTpEdit(r.pos) : startSlEdit(r.pos); }}
+                                    className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 text-[11px] font-bold hover:bg-white dark:hover:bg-zinc-800 transition-colors">Edit again</button>
+                            )}
+                            <button type="button" onClick={() => dismissEditError(r.pos, leg)}
+                                className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 text-[11px] font-bold hover:bg-white dark:hover:bg-zinc-800 transition-colors">Dismiss</button>
+                        </div>
+                    </div>
+                );
+            };
+
+            const editErrorIcon = (r, leg) => (r.pos.exit_edit_errors || {})[leg] ? (
+                <button type="button" onClick={() => setEditErrorFor({ r, leg })} title="Your last edit was refused" aria-label="Your last edit was refused"
+                    className="p-0.5 rounded text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10">
+                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+                </button>
+            ) : null;
+
             // Entry-centred bar: fills right (green) toward the TP, left (red)
             // when the price has moved the other way.
             const progressBar = (r, width = 'w-full') => (
@@ -3979,6 +4040,8 @@
                             {kv('Margin', `$${r.margin.toFixed(2)}`)}
                             {kv('Take profit', tpValue(r), editBtn(r, () => startTpEdit(r.pos), 'Edit take profit'))}
                             {kv('Stop loss', slValue(r), editBtn(r, () => startSlEdit(r.pos), 'Edit stop loss'))}
+                            {editErrorNotice(r, 'TP', 'col-span-2')}
+                            {editErrorNotice(r, 'SL', 'col-span-2')}
                         </div>
                         {!r.isPending && (
                             <div className="flex items-end gap-3">
@@ -4036,8 +4099,8 @@
                         )}
                     </td>
                     <td className="py-2.5 px-3 min-w-[9rem]">{!r.isPending && progressBar(r)}</td>
-                    <td className="py-2.5 px-3 text-right"><div className="inline-flex items-center gap-1.5 justify-end">{tpValue(r)}{editingTpFor !== r.pos.id && editBtn(r, () => startTpEdit(r.pos), 'Edit take profit')}</div></td>
-                    <td className="py-2.5 px-3"><div className="inline-flex items-center gap-1.5">{slValue(r)}{editingSlFor !== r.pos.id && editBtn(r, () => startSlEdit(r.pos), 'Edit stop loss')}</div></td>
+                    <td className="py-2.5 px-3 text-right"><div className="inline-flex items-center gap-1.5 justify-end">{tpValue(r)}{editingTpFor !== r.pos.id && editErrorIcon(r, 'TP')}{editingTpFor !== r.pos.id && editBtn(r, () => startTpEdit(r.pos), 'Edit take profit')}</div></td>
+                    <td className="py-2.5 px-3"><div className="inline-flex items-center gap-1.5">{slValue(r)}{editingSlFor !== r.pos.id && editErrorIcon(r, 'SL')}{editingSlFor !== r.pos.id && editBtn(r, () => startSlEdit(r.pos), 'Edit stop loss')}</div></td>
                     <td className="py-2.5 px-3 text-right number text-sm text-slate-700 dark:text-zinc-300 whitespace-nowrap">${r.margin.toFixed(2)}</td>
                     <td className="py-2.5 px-3 text-right number text-xs text-slate-600 dark:text-zinc-400 whitespace-nowrap">{formatElapsed(r.pos.opened_at_iso) || '—'}</td>
                     <td className="py-2.5 px-3">
@@ -4306,6 +4369,22 @@
                                     <button type="button" autoFocus onClick={() => { requestClose(confirmClose.pos, null); setConfirmClose(null); }}
                                         className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-sm font-bold text-white">Close position</button>
                                 </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {editErrorFor && (
+                        <div className="fixed inset-0 z-[110] bg-black/50 flex items-center justify-center p-4" onClick={() => setEditErrorFor(null)}>
+                            <div role="dialog" aria-modal="true" aria-label={`${editErrorFor.r.pos.symbol}: refused edit`} onClick={e => e.stopPropagation()}
+                                className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-2xl p-5">
+                                <div className="flex items-center gap-3 mb-3">
+                                    <CoinAvatar symbol={editErrorFor.r.pos.symbol} />
+                                    <h2 className="text-base font-black text-slate-900 dark:text-white flex-1">{editErrorFor.r.pos.symbol}</h2>
+                                    <button type="button" onClick={() => setEditErrorFor(null)} aria-label="Close" className="p-1 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800">
+                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                                    </button>
+                                </div>
+                                {editErrorNotice({ ...editErrorFor.r, pos: positions.find(p => p.id === editErrorFor.r.pos.id) || editErrorFor.r.pos }, editErrorFor.leg) || <p className="text-sm text-slate-500 dark:text-zinc-400">This notice was dismissed.</p>}
                             </div>
                         </div>
                     )}

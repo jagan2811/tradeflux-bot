@@ -2252,6 +2252,7 @@ async def get_active_positions(
             SELECT p.id, p.bot_id, p.strategy_id, p.symbol, p.side, p.size, p.avg_entry_price,
                    p.take_profit_price, p.stop_loss_price, p.opened_at,
                    p.close_requested, p.close_limit_price, p.pending_take_profit_price, p.pending_stop_loss_price,
+                   p.exit_edit_errors,
                    COALESCE(bc.leverage, 5.0) AS leverage
             FROM positions p
             LEFT JOIN bot_configs bc ON bc.bot_id = p.bot_id
@@ -2309,6 +2310,10 @@ async def get_active_positions(
                 # Same as pending_take_profit_price above, but for "Edit
                 # Stop Loss" / OrderManager.update_stop_loss.
                 "pending_stop_loss_price": float(row["pending_stop_loss_price"]) if row["pending_stop_loss_price"] is not None else None,
+                # Why the last take-profit/stop-loss edit was refused, per leg
+                # ("TP"/"SL": {message, code, price, at}) -- see
+                # OrderManager._record_exit_edit_failure.
+                "exit_edit_errors": row["exit_edit_errors"] or {},
             })
 
         # Entry orders submitted but not yet confirmed filled -- a real,
@@ -2460,6 +2465,15 @@ async def request_stop_loss_update(
         "status": "stop_loss_update_requested",
         "message": f"Stop-loss will be moved to ${body.stop_loss_price:,.4f} within a few seconds.",
     }
+
+@app.post("/api/positions/{position_id}/exit-edit-error/{leg}/dismiss", dependencies=[Depends(verify_api_key)])
+async def dismiss_exit_edit_error(position_id: int, leg: str, session: AsyncSession = Depends(get_db_session)):
+    """Hides the notice for a refused take-profit (TP) or stop-loss (SL) edit."""
+    if leg not in ("TP", "SL"):
+        raise HTTPException(status_code=400, detail="leg must be TP or SL.")
+    if not await TradingRepository(session).dismiss_exit_edit_error(position_id, leg):
+        raise HTTPException(status_code=404, detail="No position with that id.")
+    return {"status": "dismissed"}
 
 class CloseAllPayload(BaseModel):
     confirm: str

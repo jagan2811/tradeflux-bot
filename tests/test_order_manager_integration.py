@@ -2737,3 +2737,112 @@ async def test_guard_closes_a_position_whose_missing_take_profit_is_already_cros
     assert om.position_store.get(999, "BTCUSDT") is None
     assert "Position closed: take-profit already crossed" in titles
 
+
+# ---------------------------------------------------------------------------
+# Refused and unconfirmed SL/TP edits (Batch 8, M3 in the 2026-09-29 audit).
+# Entry 100, TP 110 from the fixture's bot config.
+# ---------------------------------------------------------------------------
+async def _position_row(db_session, position_id):
+    db_session.expire_all()
+    return await db_session.get(Position, position_id)
+
+
+async def test_a_refused_take_profit_edit_is_recorded_once_not_retried(om, db_session, monkeypatch):
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+    old_tp_id = f"NXS_EXIT_{snap.id}_TP"
+    repo = TradingRepository(db_session)
+    await repo.request_take_profit_update(snap.id, new_price=99.0)   # already below the market for a long
+    real_place = broker.place_order
+    tp_attempts = []
+
+    async def refuse_tp(*args, **kwargs):
+        if kwargs.get("order_type") == OrderType.TAKE_PROFIT_MARKET.value:
+            tp_attempts.append(kwargs.get("stop_price"))
+            raise OrderWouldTriggerImmediatelyError('API HTTP Error: {"code":-2021,"msg":"Order would immediately trigger."}')
+        return await real_place(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "place_order", refuse_tp)
+    for _ in range(3):   # three engine poll cycles
+        for position_id, price in await TradingRepository(db_session).list_take_profit_update_requests():
+            await om.update_take_profit(position_id, price)
+
+    assert tp_attempts == [99.0], "a refused edit must not be resent every poll"
+    assert old_tp_id in broker.resting_orders, "the existing take-profit stays in place"
+    position = await _position_row(db_session, snap.id)
+    assert position.pending_take_profit_price is None
+    assert position.take_profit_price == pytest.approx(110.0)
+    error = position.exit_edit_errors["TP"]
+    assert error["message"] == "Price is already past this level." and error["code"] == -2021 and error["price"] == 99.0
+
+    # Asking again clears the notice and gets a fresh attempt.
+    await repo.request_take_profit_update(snap.id, new_price=112.0)
+    position = await _position_row(db_session, snap.id)
+    assert "TP" not in (position.exit_edit_errors or {})
+
+
+async def test_an_unconfirmed_edit_is_finished_once_reconciliation_confirms_it(om, db_session, monkeypatch):
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+    old_tp_id = f"NXS_EXIT_{snap.id}_TP"
+    repo = TradingRepository(db_session)
+    await repo.request_take_profit_update(snap.id, new_price=115.0)
+    real_place = broker.place_order
+    tp_attempts = []
+
+    async def timeout_tp(*args, **kwargs):
+        if kwargs.get("order_type") == OrderType.TAKE_PROFIT_MARKET.value:
+            tp_attempts.append(kwargs.get("client_order_id"))
+            raise ExecutionError("simulated timeout: outcome unknown")
+        return await real_place(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "place_order", timeout_tp)
+    await om.update_take_profit(snap.id, 115.0)
+    await om.update_take_profit(snap.id, 115.0)   # next poll: must wait, not resend or give up
+
+    assert tp_attempts == [f"{old_tp_id}_R2"]
+    position = await _position_row(db_session, snap.id)
+    assert position.pending_take_profit_price == pytest.approx(115.0), "the request stays until the outcome is known"
+    assert old_tp_id in broker.resting_orders
+
+    # Reconciliation finds the attempt resting on the exchange after all.
+    await repo.update_order(f"{old_tp_id}_R2", status=OrderStatus.NEW)
+    monkeypatch.setattr(broker, "place_order", real_place)
+    await om.update_take_profit(snap.id, 115.0)
+    await _drain(broker)
+
+    position = await _position_row(db_session, snap.id)
+    assert position.take_profit_price == pytest.approx(115.0)
+    assert position.pending_take_profit_price is None
+    assert old_tp_id not in broker.resting_orders, "the old take-profit is cancelled once the new one is confirmed"
+    old = await repo.get_order_by_client_id(old_tp_id)
+    assert old.status == OrderStatus.CANCELED
+
+
+async def test_an_unconfirmed_edit_that_never_reached_the_exchange_is_retried(om, db_session, monkeypatch):
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+    old_tp_id = f"NXS_EXIT_{snap.id}_TP"
+    repo = TradingRepository(db_session)
+    await repo.request_take_profit_update(snap.id, new_price=115.0)
+    real_place = broker.place_order
+    calls = {"n": 0}
+
+    async def timeout_once(*args, **kwargs):
+        if kwargs.get("order_type") == OrderType.TAKE_PROFIT_MARKET.value:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ExecutionError("simulated timeout: outcome unknown")
+        return await real_place(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "place_order", timeout_once)
+    await om.update_take_profit(snap.id, 115.0)
+    await repo.update_order(f"{old_tp_id}_R2", status=OrderStatus.EXPIRED)   # reconciliation: never arrived
+    await om.update_take_profit(snap.id, 115.0)
+    await _drain(broker)
+
+    assert calls["n"] == 2
+    assert f"{old_tp_id}_R3" in broker.resting_orders
+    position = await _position_row(db_session, snap.id)
+    assert position.take_profit_price == pytest.approx(115.0) and position.pending_take_profit_price is None
+

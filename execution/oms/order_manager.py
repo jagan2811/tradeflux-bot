@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -1361,15 +1362,24 @@ class OrderManager:
         Place-then-cancel (fixes D4/D5 in ORDER_LIFECYCLE_AUDIT.md): the
         replacement is placed and confirmed resting BEFORE the old order
         is cancelled, and the DB's desired price / pending-request flag
-        are only updated once that's confirmed. This used to cancel the
-        old order and write the new price / clear the pending flag FIRST,
-        then place the replacement -- so a placement failure left Binance
-        with no order for this leg at all while the DB still reported the
-        new price as live, and the flag being already cleared meant the
-        next poll cycle would never retry it. Now a failed replacement
-        leaves the old order (if any) untouched, the DB's price field
-        unchanged, and the pending flag still set so the next 5s poll
-        retries it.
+        are only updated once that's confirmed (_finish_exit_edit), so a
+        failed replacement always leaves the old order untouched.
+
+        What happens when the replacement doesn't go through depends on
+        whether the outcome is known:
+          - Binance refused it (REJECTED -- e.g. -2021, price already past
+            the new level): the request is cleared and the reason recorded
+            on the position (_record_exit_edit_failure). Retrying the same
+            price can only be refused again; it used to be resent every
+            poll, indefinitely.
+          - The outcome is unknown (a timeout -- the attempt stays
+            PENDING_NEW): the request stays set, and later polls wait for
+            reconciliation to settle that attempt before doing anything.
+            If it turns out to be resting, the edit is finished from it;
+            if it never reached Binance, it's retried. (Previously the next
+            poll mistook the unknown attempt for a finished edit and
+            cleared the request: the new price was never recorded and the
+            old order never cancelled.)
         """
         snap = next((p for p in self.position_store.all_open() if p.id == position_id), None)
         if snap is None:
@@ -1409,25 +1419,31 @@ class OrderManager:
                     await repo.update_position(position_id, **{pending_field: None})
                 return
 
-            outdated_order_id = None
-            if existing is not None and existing.status in self._DEAD_ORDER_STATUSES:
-                # Latest attempt is dead -- safe to place fresh under a new id.
-                attempt += 1
-                new_client_order_id = f"{base_client_order_id}_R{attempt}"
-            elif existing is not None:
-                # Still live (PENDING_NEW/NEW/PARTIALLY_FILLED). Already resting
-                # at the requested price -- same no-op check _flatten_position
-                # uses for a re-priced limit close at an unchanged price.
-                if existing.price is not None and abs(existing.price - new_price) < 1e-9:
-                    async with AsyncSessionLocal() as session:
-                        repo = TradingRepository(session)
-                        await repo.update_position(position_id, **{pending_field: None})
-                    return
-                outdated_order_id = existing.client_order_id
-                attempt += 1
-                new_client_order_id = f"{base_client_order_id}_R{attempt}"
-            else:
+            if existing is not None and existing.status == OrderStatus.PENDING_NEW:
+                # Sent, but whether it reached Binance isn't known yet.
+                # Placing another now could leave two resting; wait for
+                # reconciliation to settle it (see this method's docstring).
+                logger.info(
+                    f"update_exit_bracket[{leg}]: {existing.client_order_id} for position {position_id} "
+                    f"is still unconfirmed -- waiting for reconciliation before continuing the edit."
+                )
+                return
+
+            same_price = existing is not None and existing.price is not None and abs(existing.price - new_price) < 1e-9
+            if existing is not None and existing.status not in self._DEAD_ORDER_STATUSES and same_price:
+                # Already resting at the requested price (typically an
+                # earlier attempt whose outcome was unknown, now confirmed) --
+                # finish the edit from it.
+                await self._finish_exit_edit(snap, leg, existing.client_order_id, new_price, price_field, pending_field)
+                return
+
+            if existing is None:
                 new_client_order_id = client_order_id
+            else:
+                # The latest attempt is dead, or resting at an older price
+                # (it's cancelled once the replacement is confirmed).
+                attempt += 1
+                new_client_order_id = f"{base_client_order_id}_R{attempt}"
 
             async with AsyncSessionLocal() as session:
                 repo = TradingRepository(session)
@@ -1452,27 +1468,85 @@ class OrderManager:
             )
 
             if not placed:
+                async with AsyncSessionLocal() as session:
+                    attempt_row = await TradingRepository(session).get_order_by_client_id(new_client_order_id)
+                if attempt_row is not None and attempt_row.status == OrderStatus.REJECTED:
+                    await self._record_exit_edit_failure(
+                        snap, leg, new_price, attempt_row.rejection_reason or attempt_row.review_reason or "", pending_field,
+                    )
+                    return
                 logger.error(
-                    f"update_exit_bracket[{leg}]: failed to place replacement for position {position_id} "
-                    f"@ {new_price} -- leaving the existing {leg} order (if any) untouched; the pending "
-                    f"request stays set for the next poll cycle to retry."
+                    f"update_exit_bracket[{leg}]: replacement for position {position_id} @ {new_price} "
+                    f"didn't confirm -- the existing {leg} order (if any) is untouched; the edit continues "
+                    f"once reconciliation settles {new_client_order_id}."
                 )
                 return
 
-            if outdated_order_id is not None:
-                await self._cancel_and_mark(snap.symbol, outdated_order_id, f"{leg} order (replaced)")
+            await self._finish_exit_edit(snap, leg, new_client_order_id, new_price, price_field, pending_field)
 
-            async with AsyncSessionLocal() as session:
-                repo = TradingRepository(session)
-                await repo.update_position(position_id, **{price_field: new_price, pending_field: None})
+    async def _finish_exit_edit(
+        self, snap: PositionSnapshot, leg: str, resting_client_order_id: str,
+        new_price: float, price_field: str, pending_field: str,
+    ) -> None:
+        """The replacement for `leg` is confirmed resting: cancel every other
+        live order of that leg for the position, record the new price and
+        clear the request (and any earlier refusal notice)."""
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            outdated = [
+                o.client_order_id for o in await repo.get_open_orders(symbol=snap.symbol)
+                if o.position_id == snap.id and o.leg == leg and o.client_order_id != resting_client_order_id
+            ]
+        for client_order_id in outdated:
+            await self._cancel_and_mark(snap.symbol, client_order_id, f"{leg} order (replaced)")
 
-            # Keep the PositionStore cache in sync immediately -- the same
-            # reason _place_exit_brackets updates its Position object's
-            # bracket prices right after its own DB write, rather than
-            # leaving this snapshot (what strategies and the dashboard read)
-            # serving the old price until the next full reload.
-            setattr(snap, price_field, new_price)
-            logger.info(f"[{leg} UPDATED] pos={position_id} {snap.symbol} new_{leg}={new_price:.4f}")
+        async with AsyncSessionLocal() as session:
+            await session.execute(text(f"""
+                UPDATE positions SET {price_field} = :price, {pending_field} = NULL,
+                    exit_edit_errors = COALESCE(exit_edit_errors, '{{}}'::jsonb) - CAST(:leg AS TEXT), updated_at = :now
+                WHERE id = :id
+            """), {"price": new_price, "leg": leg, "now": utcnow(), "id": snap.id})
+            await session.commit()
+
+        # Keep the PositionStore cache in sync immediately -- the same
+        # reason _place_exit_brackets updates its Position object's
+        # bracket prices right after its own DB write, rather than
+        # leaving this snapshot (what strategies and the dashboard read)
+        # serving the old price until the next full reload.
+        setattr(snap, price_field, new_price)
+        logger.info(f"[{leg} UPDATED] pos={snap.id} {snap.symbol} new_{leg}={new_price:.4f}")
+
+    # Plain-language reasons for the Binance codes an edit is most often
+    # refused with; anything else shows Binance's own message.
+    _EDIT_REFUSAL_MESSAGES = {
+        -2021: "Price is already past this level.",
+        -1111: "The price has too many decimal places for this coin.",
+        -4164: "The order is below this coin's minimum size.",
+    }
+
+    async def _record_exit_edit_failure(
+        self, snap: PositionSnapshot, leg: str, new_price: float, reason: str, pending_field: str,
+    ) -> None:
+        """Binance refused the edit outright: clear the request and store why
+        on the position for the dashboard. The existing order is untouched."""
+        code_match = re.search(r'"code"\s*:\s*(-?\d+)', reason)
+        msg_match = re.search(r'"msg"\s*:\s*"([^"]*)"', reason)
+        code = int(code_match.group(1)) if code_match else None
+        message = self._EDIT_REFUSAL_MESSAGES.get(code) or (
+            f"Binance refused it: {msg_match.group(1)}" if msg_match else "Binance refused it."
+        )
+        what = "take-profit" if leg == "TP" else "stop-loss"
+        error = {"message": message, "code": code, "price": new_price, "at": utcnow().isoformat() + "Z"}
+        async with AsyncSessionLocal() as session:
+            await session.execute(text(f"""
+                UPDATE positions SET {pending_field} = NULL,
+                    exit_edit_errors = COALESCE(exit_edit_errors, '{{}}'::jsonb) || jsonb_build_object(CAST(:leg AS TEXT), CAST(:error AS JSONB)),
+                    updated_at = :now
+                WHERE id = :id
+            """), {"leg": leg, "error": json.dumps(error), "now": utcnow(), "id": snap.id})
+            await session.commit()
+        logger.warning(f"[{leg} EDIT REFUSED] pos={snap.id} {snap.symbol} -> {new_price}: {message} ({reason[:200]})")
+        notify("WARNING", f"{snap.symbol}: {what} not moved to {new_price:g} -- {message}")
 
     @staticmethod
     def _incremental_fill(event: ExecutionReportEvent, previous_filled_quantity: float) -> Tuple[float, float]:

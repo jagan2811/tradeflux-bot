@@ -1,4 +1,5 @@
 from sqlalchemy import Column, String, Float, DateTime, Integer, Boolean, Enum as SQLEnum
+from sqlalchemy.dialects.postgresql import JSONB
 
 from database.models.orm_base import Base
 from core.models.enums import PositionSide, PositionStatus
@@ -62,6 +63,13 @@ class Position(Base):
     # "Edit Stop Loss" action (POST /api/positions/{id}/stop-loss) and
     # OrderManager.update_stop_loss.
     pending_stop_loss_price = Column(Float, nullable=True)
+
+    # Why the last take-profit/stop-loss edit was refused, per leg:
+    # {"TP": {"message", "code", "price", "at"}}. Written when Binance
+    # rejects an edit outright (OrderManager._record_exit_edit_failure);
+    # a leg's entry is removed by a successful edit, a new edit request, or
+    # the dashboard's Dismiss.
+    exit_edit_errors = Column(JSONB, nullable=True)
 
     opened_at = Column(DateTime, default=utcnow)
     closed_at = Column(DateTime, nullable=True)

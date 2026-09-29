@@ -3,7 +3,7 @@ from typing import List, Optional, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import update as sa_update, text, or_, and_
+from sqlalchemy import update as sa_update, text, or_, and_, literal_column
 
 from database.models.market import Candlestick
 from database.models.execution import OrderExecution
@@ -36,6 +36,13 @@ _DEFAULT_BOT_CONFIG = {
 
 logger = setup_logger("DatabaseRepository")
 
+
+
+def _without_edit_error(leg: str):
+    """SQL for positions.exit_edit_errors with `leg`'s entry removed (TP or SL)."""
+    if leg not in ("TP", "SL"):
+        raise ValueError(f"Unknown leg {leg!r}")
+    return literal_column(f"COALESCE(exit_edit_errors, '{{}}'::jsonb) - '{leg}'")
 
 class TradingRepository:
     """
@@ -254,7 +261,7 @@ class TradingRepository:
         result = await self.session.execute(
             sa_update(Position)
             .where(Position.id == position_id, Position.status == PositionStatus.OPEN)
-            .values(pending_take_profit_price=new_price)
+            .values(pending_take_profit_price=new_price, exit_edit_errors=_without_edit_error("TP"))
         )
         await self.session.commit()
         return result.rowcount > 0
@@ -278,7 +285,15 @@ class TradingRepository:
         result = await self.session.execute(
             sa_update(Position)
             .where(Position.id == position_id, Position.status == PositionStatus.OPEN)
-            .values(pending_stop_loss_price=new_price)
+            .values(pending_stop_loss_price=new_price, exit_edit_errors=_without_edit_error("SL"))
+        )
+        await self.session.commit()
+        return result.rowcount > 0
+
+    async def dismiss_exit_edit_error(self, position_id: int, leg: str) -> bool:
+        """Removes a leg's refused-edit notice (the dashboard's Dismiss)."""
+        result = await self.session.execute(
+            sa_update(Position).where(Position.id == position_id).values(exit_edit_errors=_without_edit_error(leg))
         )
         await self.session.commit()
         return result.rowcount > 0
