@@ -25,6 +25,7 @@ import database.models.funding_fee
 import database.models.engine_roster
 import database.models.signal
 import database.models.emergency
+import database.models.untracked_position
 
 config = context.config
 

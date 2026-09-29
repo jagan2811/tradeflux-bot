@@ -166,7 +166,7 @@ class EmergencyKillSwitch:
                     if snap is not None:
                         await self._order_manager._flatten_position(snap, ExitReason.KILL_SWITCH, keep_protection=True)
                     else:
-                        await self._close_untracked(symbol, qty)
+                        await self.close_untracked_position(symbol, qty)
                 except Exception as e:
                     logger.error(f"[EMERGENCY] Close attempt {attempts[symbol]} for {symbol} failed: {e}")
 
@@ -209,9 +209,10 @@ class EmergencyKillSwitch:
         except Exception:
             return fallback
 
-    async def _close_untracked(self, symbol: str, qty: float) -> None:
+    async def close_untracked_position(self, symbol: str, qty: float) -> None:
         """A position Binance holds that the bot has no record of -- closed with
-        a plain reduce-only market order (nothing to book it against)."""
+        a plain reduce-only market order (nothing to book it against). Used by
+        close_all and by the dashboard's per-position "Close at market"."""
         side = "SELL" if qty > 0 else "BUY"
         client_order_id = f"NXS_KILL_{uuid.uuid4().hex[:20]}"
         logger.critical(f"[EMERGENCY] Closing untracked {symbol} position ({qty}) with {client_order_id}.")

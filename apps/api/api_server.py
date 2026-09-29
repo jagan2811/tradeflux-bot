@@ -2466,6 +2466,52 @@ async def request_stop_loss_update(
         "message": f"Stop-loss will be moved to ${body.stop_loss_price:,.4f} within a few seconds.",
     }
 
+@app.get("/api/untracked-positions")
+async def list_untracked_positions(session: AsyncSession = Depends(get_db_session)):
+    """
+    Positions Binance holds on coins where the bot's ledger has none (see
+    TradingEngine._check_untracked_positions). Marked to the latest live
+    price when there is one.
+    """
+    rows = (await session.execute(text("""
+        SELECT u.symbol, u.quantity, u.entry_price, u.first_seen_at, u.last_seen_at, u.close_requested, u.close_error,
+               lp.price AS mark_price
+        FROM untracked_positions u
+        LEFT JOIN live_prices lp ON lp.symbol = u.symbol
+        ORDER BY u.first_seen_at
+    """))).mappings().fetchall()
+    result = []
+    for r in rows:
+        qty, entry, mark = float(r["quantity"]), r["entry_price"], r["mark_price"]
+        unrealized = (float(mark) - float(entry)) * qty if mark is not None and entry is not None else None
+        result.append({
+            "symbol": r["symbol"],
+            "side": "LONG" if qty > 0 else "SHORT",
+            "quantity": abs(qty),
+            "entry_price": float(entry) if entry is not None else None,
+            "mark_price": float(mark) if mark is not None else None,
+            "notional": abs(qty) * float(mark if mark is not None else (entry or 0)),
+            "unrealized_pnl": round(unrealized, 4) if unrealized is not None else None,
+            "first_seen_at": _iso(r["first_seen_at"]),
+            "last_seen_at": _iso(r["last_seen_at"]),
+            "close_requested": bool(r["close_requested"]),
+            "close_error": r["close_error"],
+        })
+    return result
+
+
+@app.post("/api/untracked-positions/{symbol}/close", dependencies=[Depends(verify_api_key)])
+async def close_untracked_position(symbol: str, session: AsyncSession = Depends(get_db_session)):
+    """Asks the engine to close an untracked position with a reduce-only market order."""
+    result = await session.execute(text("""
+        UPDATE untracked_positions SET close_requested = TRUE, close_error = NULL WHERE symbol = :symbol
+    """), {"symbol": symbol.upper()})
+    await session.commit()
+    if result.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Binance no longer shows an untracked position on that coin.")
+    return {"status": "close_requested", "message": f"Closing {symbol.upper()} at market within a few seconds."}
+
+
 @app.post("/api/positions/{position_id}/exit-edit-error/{leg}/dismiss", dependencies=[Depends(verify_api_key)])
 async def dismiss_exit_edit_error(position_id: int, leg: str, session: AsyncSession = Depends(get_db_session)):
     """Hides the notice for a refused take-profit (TP) or stop-loss (SL) edit."""

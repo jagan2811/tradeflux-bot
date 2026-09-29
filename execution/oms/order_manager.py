@@ -219,6 +219,12 @@ class OrderManager:
             if not self.position_store.is_flat(bot_id, symbol):
                 logger.debug(f"[{signal.strategy_id}] {symbol}: bot {bot_id} already holds a position; entry ignored.")
                 return EntryOutcome(blocked_reason="bot already has a position or pending entry")
+            if symbol in self.position_store.external_positions:
+                # Binance nets everything on a coin into one position (one-way
+                # mode): an entry here would merge into a position the bot
+                # doesn't track.
+                logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): Binance holds an untracked position on this coin.")
+                return EntryOutcome(blocked_reason="untracked Binance position on this coin")
 
             qty = await self._cap_to_max_quantity(symbol, signal.order_type.value, qty, signal.strategy_id)
 

@@ -383,6 +383,9 @@ class TradingEngine:
         # _poll_position_reconciliation's grace period -- see
         # _update_mismatch_streaks and settings.POSITION_MISMATCH_ALERT_AFTER_CHECKS.
         self._position_mismatch_streaks: Dict[int, int] = {}
+        # symbol -> consecutive position checks it was seen untracked on
+        # Binance (see _check_untracked_positions).
+        self._untracked_streaks: Dict[str, int] = {}
 
         # Dashboard-adjustable, polled from system_settings (see
         # _poll_min_signal_confidence) so moving the Risk tab's slider
@@ -893,6 +896,7 @@ class TradingEngine:
                     kind = f"LIMIT @ {limit_price}" if limit_price is not None else "MARKET"
                     logger.debug(f"[MANUAL CLOSE] Requested via dashboard for position id={position_id} ({kind})")
                     await self.order_manager.close_position(position_id, reason=ExitReason.MANUAL, limit_price=limit_price)
+                await self._process_untracked_close_requests()
             except Exception as e:
                 logger.error(f"Manual close poll failed: {e}")
             await asyncio.sleep(5)
@@ -1151,6 +1155,11 @@ class TradingEngine:
                     if qty != 0:
                         broker_qty_by_symbol[p["symbol"]] = qty
 
+                try:
+                    await self._check_untracked_positions(broker_positions)
+                except Exception as e:
+                    logger.error(f"Untracked-position check failed: {e}")
+
                 mismatches = _compute_position_mismatches(self.position_store.all_open(), broker_qty_by_symbol)
                 self._position_mismatch_streaks = _update_mismatch_streaks(
                     set(mismatches.keys()), self._position_mismatch_streaks
@@ -1193,6 +1202,101 @@ class TradingEngine:
     # ------------------------------------------------------------------
     # CUSTOM WATCHLIST POLLING  (dashboard-added ticker symbols)
     # ------------------------------------------------------------------
+    # A Binance position with no ledger entry must be seen on this many
+    # position checks in a row (60 s apart) before it's reported: a fill whose
+    # confirmation is still on its way looks the same for a moment.
+    _UNTRACKED_CONFIRM_CHECKS = 2
+
+    async def _check_untracked_positions(self, broker_positions: list) -> None:
+        """
+        Finds positions Binance holds on coins where the ledger has none --
+        the gap the per-position mismatch check can't see, since it only
+        walks positions the ledger already knows (H4 in the 2026-09-29
+        audit). A missed or duplicate fill, a manual trade or what's left of
+        a partial liquidation would otherwise sit with no take-profit, no
+        place in the risk limits, and outside every close.
+
+        Alert-only by design: the position is recorded in
+        untracked_positions, counted toward the portfolio limits
+        (PositionStore.external_positions), and entries on that coin are
+        blocked -- nothing is closed unless you ask (or close-all runs).
+        """
+        tracked = {snap.symbol for snap in self.position_store.all_open()}
+        in_flight = self.position_store.pending_symbols()
+        seen: Dict[str, Tuple[float, Optional[float]]] = {}
+        for p in broker_positions:
+            qty = float(p.get("positionAmt", p.get("size", 0)) or 0)
+            symbol = p.get("symbol")
+            if qty and symbol not in tracked and symbol not in in_flight:
+                entry = p.get("entryPrice", p.get("avg_entry_price"))
+                seen[symbol] = (qty, float(entry) if entry not in (None, "") and float(entry) > 0 else None)
+
+        self._untracked_streaks = {s: self._untracked_streaks.get(s, 0) + 1 for s in seen}
+        async with AsyncSessionLocal() as session:
+            known = {r[0] for r in (await session.execute(text("SELECT symbol FROM untracked_positions"))).fetchall()}
+            # Already-recorded rows stay confirmed (e.g. after an engine restart).
+            confirmed = {
+                s: v for s, v in seen.items()
+                if s in known or self._untracked_streaks[s] >= self._UNTRACKED_CONFIRM_CHECKS
+            }
+            now = utcnow()
+            for symbol, (qty, entry) in confirmed.items():
+                await session.execute(text("""
+                    INSERT INTO untracked_positions (symbol, quantity, entry_price, first_seen_at, last_seen_at, close_requested)
+                    VALUES (:symbol, :qty, :entry, :now, :now, FALSE)
+                    ON CONFLICT (symbol) DO UPDATE SET
+                        quantity = EXCLUDED.quantity, entry_price = EXCLUDED.entry_price, last_seen_at = EXCLUDED.last_seen_at
+                """), {"symbol": symbol, "qty": qty, "entry": entry, "now": now})
+            gone = sorted(known - set(confirmed))
+            if gone:
+                await session.execute(text("DELETE FROM untracked_positions WHERE symbol = ANY(:gone)"), {"gone": gone})
+            await session.commit()
+
+        self.position_store.external_positions = confirmed
+        for symbol in sorted(set(confirmed) - known):
+            qty, entry = confirmed[symbol]
+            side = "long" if qty > 0 else "short"
+            at = f" (entry {entry:g})" if entry else ""
+            message = (
+                f"Binance holds a {side} {abs(qty):g} {symbol} position{at} that the bot has no record of. "
+                f"It counts toward your position limits and the bot won't open new entries on {symbol} "
+                f"until it's gone. Close it from the dashboard or on Binance."
+            )
+            logger.critical(f"[UNTRACKED POSITION] {message}")
+            await send_alert(f"Untracked position on Binance: {symbol}", message)
+        for symbol in gone:
+            logger.warning(f"[UNTRACKED POSITION] {symbol} is no longer untracked.")
+            await send_alert(f"Untracked position resolved: {symbol}",
+                             f"{symbol}: Binance no longer shows a position the bot doesn't track (closed, or now in the bot's ledger).")
+
+    async def _process_untracked_close_requests(self) -> None:
+        """Closes untracked positions the dashboard asked to close, with a
+        reduce-only market order sized from Binance's current position."""
+        async with AsyncSessionLocal() as session:
+            symbols = [r[0] for r in (await session.execute(text(
+                "SELECT symbol FROM untracked_positions WHERE close_requested"
+            ))).fetchall()]
+        if not symbols:
+            return
+        live = {p["symbol"]: float(p.get("positionAmt", p.get("size", 0)) or 0) for p in await self.broker.get_positions()}
+        tracked = {snap.symbol for snap in self.position_store.all_open()}
+        for symbol in symbols:
+            error = None
+            qty = live.get(symbol, 0.0)
+            if symbol in tracked:
+                error = "The bot now tracks this position -- close it from its position card."
+            elif qty:
+                try:
+                    await self.kill_switch.close_untracked_position(symbol, qty)
+                    logger.critical(f"[UNTRACKED POSITION] Closing {symbol} ({qty}) at market, as requested from the dashboard.")
+                except Exception as e:
+                    error = f"Binance refused the close: {e}"[:255]
+            async with AsyncSessionLocal() as session:
+                await session.execute(text(
+                    "UPDATE untracked_positions SET close_requested = FALSE, close_error = :error WHERE symbol = :symbol"
+                ), {"error": error, "symbol": symbol})
+                await session.commit()
+
     async def _poll_custom_watchlist(self):
         """
         Every 30s, checks for symbols the dashboard has added to (or

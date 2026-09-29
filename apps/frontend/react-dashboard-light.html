@@ -8710,6 +8710,129 @@
             );
         };
 
+        // --- UNTRACKED POSITIONS ---
+        // Positions Binance holds on coins where the bot has no record of one
+        // (TradingEngine._check_untracked_positions). Shown on every page while
+        // they exist: they count toward the limits, block entries on that coin
+        // and have no take-profit. "Close at market" asks the engine to close
+        // one with a reduce-only market order.
+        const UntrackedPositionsBanner = ({ showToast }) => {
+            const [rows, setRows] = useState([]);
+            const [confirmFor, setConfirmFor] = useState(null);
+            const [busy, setBusy] = useState(false);
+
+            const load = async () => {
+                try {
+                    const res = await fetch('http://localhost:8000/api/untracked-positions');
+                    if (res.ok) setRows(await res.json());
+                } catch (e) { /* the header's health poll already shows the API as offline */ }
+            };
+
+            const anyClosing = rows.some(r => r.close_requested);
+            useEffect(() => {
+                load();
+                const timer = setInterval(load, anyClosing ? 3000 : 10000);
+                return () => clearInterval(timer);
+            }, [anyClosing]);
+
+            useEffect(() => {
+                if (!confirmFor) return;
+                const onKey = (e) => { if (e.key === 'Escape' && !busy) setConfirmFor(null); };
+                window.addEventListener('keydown', onKey);
+                return () => window.removeEventListener('keydown', onKey);
+            }, [confirmFor, busy]);
+
+            if (!rows.length) return null;
+
+            const requestClose = async (row) => {
+                setBusy(true);
+                try {
+                    const res = await fetch(`http://localhost:8000/api/untracked-positions/${row.symbol}/close`, { method: 'POST', headers: authHeaders() });
+                    if (res.ok) {
+                        showToast(`Closing ${row.symbol} at market`);
+                        setRows(prev => prev.map(r => r.symbol === row.symbol ? { ...r, close_requested: true, close_error: null } : r));
+                        setConfirmFor(null);
+                    } else {
+                        showToast((await apiErrorDetail(res, "Couldn't request the close.")).message);
+                    }
+                } catch (err) {
+                    showToast("Can't reach the API. Nothing changed.");
+                } finally {
+                    setBusy(false);
+                }
+            };
+
+            const fmtPx = (n) => n == null ? '—' : n.toLocaleString(undefined, { maximumSignificantDigits: 6 });
+            const seenAgo = (iso) => {
+                const mins = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+                return mins < 1 ? 'seen just now' : mins < 60 ? `seen ${mins} min ago` : `seen ${Math.round(mins / 60)} h ago`;
+            };
+
+            return (
+                <div className="px-4 lg:px-6 pt-4">
+                    <div className="max-w-[1600px] mx-auto rounded-xl border border-amber-300 dark:border-amber-500/40 bg-white dark:bg-zinc-950 px-4 py-3">
+                        <p className="flex items-center gap-2 text-sm font-bold text-amber-700 dark:text-amber-400">
+                            <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+                            {rows.length} position{rows.length === 1 ? '' : 's'} on Binance the bot doesn't track
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1">
+                            {rows.length === 1 ? 'It counts' : 'They count'} toward your position limits, and the bot won't open new trades on {rows.length === 1 ? 'this coin' : 'these coins'} until {rows.length === 1 ? "it's" : "they're"} gone. No take-profit protects {rows.length === 1 ? 'it' : 'them'}.
+                        </p>
+                        <div className="mt-2 divide-y divide-slate-100 dark:divide-zinc-800">
+                            {rows.map(row => (
+                                <div key={row.symbol} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 py-2 text-sm">
+                                    <CoinAvatar symbol={row.symbol} size="w-6 h-6 text-[9px]" />
+                                    <span className="font-bold text-slate-900 dark:text-white">{row.symbol}</span>
+                                    <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${row.side === 'LONG' ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400' : 'bg-red-500/10 text-red-700 dark:text-red-400'}`}>
+                                        {row.side} {row.quantity.toLocaleString(undefined, { maximumFractionDigits: 6 })}
+                                    </span>
+                                    <span className="text-xs text-slate-500 dark:text-zinc-400 number">entry {fmtPx(row.entry_price)} · mark {fmtPx(row.mark_price)}</span>
+                                    {row.unrealized_pnl != null && (
+                                        <span className={`text-xs font-bold number ${row.unrealized_pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>{fmtSignedUsd(row.unrealized_pnl)}</span>
+                                    )}
+                                    <span className="text-xs text-slate-400 dark:text-zinc-500">{seenAgo(row.first_seen_at)}</span>
+                                    <span className="flex-1"></span>
+                                    {row.close_requested ? (
+                                        <span className="flex items-center gap-1.5 text-xs font-bold text-amber-600 dark:text-amber-400"><EmergencyStepIcon state="running" />Closing…</span>
+                                    ) : (
+                                        <>
+                                            {row.close_error && <span className="text-xs text-red-600 dark:text-red-400 max-w-md">{row.close_error}</span>}
+                                            <button type="button" onClick={() => setConfirmFor(row)}
+                                                className="px-3 h-8 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold transition-colors">
+                                                {row.close_error ? 'Try again' : 'Close at market'}
+                                            </button>
+                                        </>
+                                    )}
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+
+                    {confirmFor && (
+                        <div className="fixed inset-0 z-[110] bg-black/50 flex items-center justify-center p-4" onClick={() => !busy && setConfirmFor(null)}>
+                            <div role="dialog" aria-modal="true" aria-labelledby="untracked-close-title" onClick={e => e.stopPropagation()}
+                                className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-2xl p-6">
+                                <div className="flex items-center gap-3 mb-3">
+                                    <CoinAvatar symbol={confirmFor.symbol} />
+                                    <h2 id="untracked-close-title" className="text-base font-black text-slate-900 dark:text-white">Close {confirmFor.symbol} at market?</h2>
+                                </div>
+                                <p className="text-sm text-slate-600 dark:text-zinc-300 mb-5">
+                                    {confirmFor.side === 'LONG' ? 'Sells' : 'Buys back'} {confirmFor.quantity.toLocaleString(undefined, { maximumFractionDigits: 6 })} {confirmFor.symbol} with a reduce-only market order
+                                    {confirmFor.unrealized_pnl != null && <>, locking in about <span className={`font-bold ${confirmFor.unrealized_pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>{fmtSignedUsd(confirmFor.unrealized_pnl)}</span> before fees</>}.
+                                    {' '}This position isn't one of your bots', so no bot is affected.
+                                </p>
+                                <div className="flex justify-end gap-2">
+                                    <button type="button" onClick={() => setConfirmFor(null)} disabled={busy} className="px-4 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-sm font-bold text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800">Cancel</button>
+                                    <button type="button" autoFocus disabled={busy} onClick={() => requestClose(confirmFor)}
+                                        className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-sm font-bold text-white disabled:opacity-60">{busy ? 'Requesting…' : 'Close position'}</button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
         const App = () => {
             const [activeTab, setActiveTab] = useState('Dashboard');
             // null | 'stop' | 'close' | 'resume' -- see EmergencyDialog.
@@ -8957,6 +9080,7 @@
                             onCloseAll={() => setEmergencyMode('close')}
                             onViewPositions={() => setActiveTab('Positions')}
                         />
+                        <UntrackedPositionsBanner showToast={showToast} />
                         <main className="flex-1 overflow-y-auto p-4 lg:p-6 no-scrollbar relative">
                             <div className="max-w-[1600px] mx-auto h-full flex flex-col">
                                 {!['Market Overview', 'Live Signals', 'Bot Center', 'Positions', 'Order History', 'Trade History', 'Anomaly Scanner', 'Trading Analytics', 'Portfolio Analytics', 'Signal Analytics'].includes(activeTab) && (

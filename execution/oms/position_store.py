@@ -80,6 +80,13 @@ class PositionStore:
         # committed_count/committed_notional).
         self._pending_notional: Dict[Tuple[int, str], float] = {}
 
+        # symbol -> (signed quantity, entry price) for positions Binance holds
+        # on coins where this ledger has none -- set by the engine's untracked-
+        # position check (TradingEngine._check_untracked_positions). They count
+        # toward the portfolio limits (committed_*) and block new entries on
+        # that coin (OrderManager.submit_entry).
+        self.external_positions: Dict[str, Tuple[float, Optional[float]]] = {}
+
     async def load_from_db(self) -> None:
         """Seeds the cache from the DB — call once at engine startup (restart recovery)."""
         async with AsyncSessionLocal() as session:
@@ -170,6 +177,11 @@ class PositionStore:
             and (now - marked_at).total_seconds() <= _PENDING_ENTRY_MAX_AGE_SECONDS
         ]
 
+    def pending_symbols(self) -> set:
+        """Coins with an entry submitted but not yet resolved -- a Binance
+        position on one of these is most likely that entry's fill arriving."""
+        return {symbol for (_, symbol) in self._reserved_keys()}
+
     def committed_count(self) -> int:
         """
         Open positions plus entries submitted but not yet filled -- what the
@@ -177,11 +189,16 @@ class PositionStore:
         every entry by its fill latency: live, three entries sent within
         three seconds each saw the same count and filled the book to 51/50.
         """
-        return len(self._cache) + len(self._reserved_keys())
+        return len(self._cache) + len(self._reserved_keys()) + len(self.external_positions)
 
     def committed_notional(self, mark_prices: Dict[str, float]) -> float:
-        """aggregate_notional() plus the approved notional of every pending entry."""
-        return self.aggregate_notional(mark_prices) + sum(
+        """aggregate_notional() plus the approved notional of every pending entry
+        and of every untracked Binance position (marked to market)."""
+        external = sum(
+            abs(qty) * (mark_prices.get(symbol) or entry or 0.0)
+            for symbol, (qty, entry) in self.external_positions.items()
+        )
+        return self.aggregate_notional(mark_prices) + external + sum(
             self._pending_notional.get(key, 0.0) for key in self._reserved_keys()
         )
 
