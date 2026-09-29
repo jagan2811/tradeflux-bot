@@ -114,13 +114,21 @@ class RiskEngine:
         return True
 
     def validate_account_drawdown(self, starting_balance: float, current_equity: float):
-        """Validates that the portfolio has not breached the daily max drawdown limit."""
+        """
+        Refuses a new entry once today's loss (from the day's starting
+        equity) has reached the daily limit. Checked before every entry by
+        the engine itself, so the limit holds even when monitor_loop -- whose
+        own check triggers the close-all -- is down or a few seconds behind.
+        """
         if starting_balance <= 0:
             return True
 
         drawdown_pct = (starting_balance - current_equity) / starting_balance
         if drawdown_pct >= self.max_drawdown:
             logger.critical(f"Drawdown {drawdown_pct*100:.2f}% exceeds limit {self.max_drawdown*100:.2f}%")
-            raise RiskViolationError("Max daily drawdown breached.")
+            raise RiskViolationError(
+                f"Today's loss {drawdown_pct * 100:.1f}% has reached your {self.max_drawdown * 100:.0f}% daily limit; "
+                f"no new entries until tomorrow."
+            )
 
         return True

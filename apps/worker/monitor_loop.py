@@ -6,8 +6,8 @@ from sqlalchemy import text
 
 from core.logging import setup_logger, enable_dashboard_notifications
 from core.config.settings import settings
-from core.alerting import require_alerts_in_live_mode
-from core.exceptions import ConfigurationError
+from core.alerting import require_alerts_in_live_mode, send_alert
+from core.exceptions import ConfigurationError, EquityUnavailableError
 from core.singleton_lock import claim_singleton, heartbeat_loop, watch_heartbeat
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
@@ -45,6 +45,9 @@ class SystemMonitor:
         # BinanceRestClient._client_or_raise) -- no explicit start()/stop()
         # lifecycle needed here.
         self._rest_client = BinanceRestClient() if settings.TRADING_MODE == "live" else None
+        # Consecutive drawdown checks that couldn't read equity -- see
+        # _check_global_drawdown's alert once this reaches EQUITY_ALERT_AFTER.
+        self._equity_failures = 0
 
     async def _get_equity(self, session) -> float:
         # get_risk_equity prefers the broker's real equity (live mode)
@@ -67,6 +70,11 @@ class SystemMonitor:
         uses), as naive UTC to compare with emergency_events.created_at."""
         return datetime.combine(date.today(), time.min).astimezone(timezone.utc).replace(tzinfo=None)
 
+    # Checks in a row (MONITOR_LOOP_INTERVAL_SECONDS apart, ~15 s) that
+    # couldn't read equity before alerting that the daily loss limit isn't
+    # being checked. The engine blocks entries on its own meanwhile.
+    EQUITY_ALERT_AFTER = 3
+
     async def _check_global_drawdown(self):
         """
         Computes real equity and compares it against today's recorded
@@ -78,7 +86,21 @@ class SystemMonitor:
         """
         try:
             async with AsyncSessionLocal() as session:
-                current_equity = await self._get_equity(session)
+                try:
+                    current_equity = await self._get_equity(session)
+                except EquityUnavailableError as e:
+                    self._equity_failures += 1
+                    logger.error(f"Drawdown check skipped: {e}")
+                    if self._equity_failures == self.EQUITY_ALERT_AFTER:
+                        await send_alert(
+                            "Daily loss limit can't be checked",
+                            f"Account equity couldn't be read from Binance for {self._equity_failures} checks in a row "
+                            f"({e}). New entries are blocked until it can; open positions keep their take-profits.",
+                        )
+                    return
+                if self._equity_failures >= self.EQUITY_ALERT_AFTER:
+                    await send_alert("Daily loss limit check restored", "Account equity can be read from Binance again.")
+                self._equity_failures = 0
                 repo = TradingRepository(session)
                 baseline = await repo.get_or_create_daily_baseline(current_equity)
 

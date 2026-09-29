@@ -18,6 +18,7 @@ from core.models.events import CandleEvent
 from core.models.enums import OrderStatus, OrderType, PositionStatus
 from core.logging import setup_logger
 from core.time_utils import utcnow, utcfromtimestamp
+from core.exceptions import EquityUnavailableError
 
 _DEFAULT_BOT_CONFIG = {
     "investment_amount": 10000.0,
@@ -537,11 +538,13 @@ class TradingRepository:
         position sizing (TradingEngine._sync_strategy_configs) all call
         this instead of get_current_equity directly.
 
-        Prefers broker.get_real_equity_usd() -- the account's real,
-        exchange-confirmed balance -- falling back to the locally-
-        simulated ledger (get_current_equity) if broker is None, the
-        call fails, or the broker has no real balance to report (paper
-        mode, where get_real_equity_usd() returns None by design).
+        Uses broker.get_real_equity_usd() -- the account's real,
+        exchange-confirmed balance -- and falls back to the locally-
+        simulated ledger (get_current_equity) only when broker is None or
+        has no real balance to report (paper mode, where
+        get_real_equity_usd() returns None by design). If the broker call
+        FAILS it raises EquityUnavailableError instead of falling back, so
+        every capital-protection check fails closed.
         monitor_loop.py passes None for `broker` in paper mode since it
         deliberately holds no live broker connection of its own -- see
         its docstring.
@@ -566,12 +569,13 @@ class TradingRepository:
             try:
                 real_equity = await broker.get_real_equity_usd()
             except Exception as e:
-                logger.warning(
-                    f"broker.get_real_equity_usd() failed for a risk-critical equity check -- "
-                    f"falling back to the local ledger (may be stale/wrong): {e}"
-                )
+                # Fail closed: a live account's risk checks never run on the
+                # local ledger's guess. (It used to fall back here, which could
+                # also freeze the day's baseline at a wrong value.)
+                raise EquityUnavailableError(f"Couldn't read account equity from the broker: {e}") from e
         if real_equity is not None:
             return real_equity
+        # No broker, or one with no real balance to report (paper mode).
         return await self.get_current_equity(initial_balance, use_live_prices=use_live_prices)
 
     async def get_or_create_daily_baseline(self, current_equity: float) -> float:

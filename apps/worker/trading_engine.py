@@ -677,7 +677,7 @@ class TradingEngine:
                 async with AsyncSessionLocal() as session:
                     result = await session.execute(text(
                         "SELECT key, value FROM system_settings "
-                        "WHERE key IN ('max_concurrent_positions', 'max_aggregate_notional_pct')"
+                        "WHERE key IN ('max_concurrent_positions', 'max_aggregate_notional_pct', 'max_daily_drawdown_pct')"
                     ))
                     rows = {r[0]: r[1] for r in result.fetchall()}
 
@@ -698,6 +698,14 @@ class TradingEngine:
                             f"{limits.max_aggregate_notional_pct:.0%} -> {new_val:.0%}"
                         )
                         limits.max_aggregate_notional_pct = new_val
+                if "max_daily_drawdown_pct" in rows:
+                    new_val = float(rows["max_daily_drawdown_pct"])
+                    if new_val != limits.max_drawdown:
+                        logger.info(
+                            f"[RISK LIMITS] Daily loss limit changed via dashboard: "
+                            f"{limits.max_drawdown:.0%} -> {new_val:.0%}"
+                        )
+                        limits.max_drawdown = new_val
             except Exception as e:
                 logger.error(f"Risk limits poll failed: {e}")
             await asyncio.sleep(5)

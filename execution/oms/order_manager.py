@@ -149,6 +149,15 @@ class OrderManager:
         self._daily_baseline_cache = (today, baseline)
         return baseline
 
+    async def _get_current_equity(self) -> float:
+        """The account's equity right now, for the daily loss check. Live: the
+        broker's real balance (cached ~10 s by the REST client); raises
+        EquityUnavailableError if it can't be read, which blocks the entry."""
+        async with AsyncSessionLocal() as session:
+            return await TradingRepository(session).get_risk_equity(
+                self.broker, settings.INITIAL_PAPER_BALANCE, use_live_prices=True,
+            )
+
     async def _get_bot_leverage(self, bot_id: int, symbol: str) -> float:
         """
         This bot's configured leverage (bot_configs.leverage, default 5x)
@@ -230,6 +239,7 @@ class OrderManager:
 
             try:
                 equity_baseline = await self._get_daily_equity_baseline()
+                current_equity = await self._get_current_equity()
                 leverage = await self._get_bot_leverage(bot_id, symbol)
                 min_notional = await self.broker.get_min_notional(symbol)
 
@@ -247,6 +257,7 @@ class OrderManager:
                         symbol, price, qty, equity_baseline, leverage, min_notional,
                         open_position_count=self.position_store.committed_count(),
                         current_aggregate_notional=self.position_store.committed_notional(self.mark_prices),
+                        current_equity=current_equity,
                     )
 
                     client_order_id = IdempotencyKeyGenerator.generate_client_order_id(

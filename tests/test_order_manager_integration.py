@@ -83,7 +83,11 @@ async def om(db_session, monkeypatch):
         # OrderManager._get_daily_equity_baseline), so a tight percentage
         # here would make these tests flaky against whatever the real
         # account's equity happens to be at test time.
-        limits=RiskEngine(max_notional_per_order_pct=1e6, max_concurrent_positions=4, max_aggregate_notional_pct=1e6),
+        # The daily loss limit is effectively off for the same reason (the
+        # test database's baseline is whatever an earlier test left);
+        # tests/test_daily_loss_limit.py sets its own.
+        limits=RiskEngine(max_notional_per_order_pct=1e6, max_concurrent_positions=4, max_aggregate_notional_pct=1e6,
+                          max_daily_drawdown_pct=1e6),
         kill_switch=kill_switch,
     )
     position_store = PositionStore()

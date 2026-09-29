@@ -42,6 +42,15 @@ class ReduceOnlyRejectedError(ExecutionError):
     """
     pass
 
+class EquityUnavailableError(RiskViolationError):
+    """
+    The account's real equity couldn't be read from the broker in live mode.
+    Every limit that depends on equity (daily loss, position caps, sizing)
+    must fail closed rather than guess from the local ledger, which is
+    known to drift from the real balance by hundreds of dollars.
+    """
+    pass
+
 class OrderRejectedError(ExecutionError):
     """
     Raised only when Binance has positively refused to accept a new order
