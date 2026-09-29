@@ -1,6 +1,7 @@
 import asyncio
 import inspect
 import json
+import os
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -1344,6 +1345,13 @@ class TradingEngine:
         self._singleton_instance_id = await claim_singleton("trading_engine")
 
         self.is_running = True
+        # Straight after claiming the lock, before the (slow) startup work:
+        # warm-up alone takes 30-60 s, longer than the 30 s after which
+        # another instance may claim a lock whose heartbeat went quiet.
+        asyncio.create_task(heartbeat_loop(
+            "trading_engine", self._singleton_instance_id, lambda: self.is_running,
+            on_lost=self._on_lock_lost, on_lapse=self._on_lock_lapse,
+        ))
         logger.info(f"Starting Trading Engine | Mode: {settings.TRADING_MODE} | Testnet: {settings.BINANCE_TESTNET}")
         logger.info(f"Subscribed Symbols: {self.symbols}")
 
@@ -1361,7 +1369,6 @@ class TradingEngine:
         await self._warm_up(self.active_strategies)
         await self._publish_roster()
 
-        asyncio.create_task(heartbeat_loop("trading_engine", self._singleton_instance_id, lambda: self.is_running))
         asyncio.create_task(self._poll_position_reconciliation())
         asyncio.create_task(self.aggregator.run_periodic_flush())
         asyncio.create_task(self._sync_strategy_configs())
@@ -1386,6 +1393,27 @@ class TradingEngine:
         asyncio.create_task(self.signal_recorder.run())       # ← stores signals for Signal Analytics
 
         await self.ws_adapter.connect(self.handle_message)
+
+    async def _on_lock_lapse(self, lapsed: bool) -> None:
+        """The heartbeat couldn't be renewed for a while: another instance may
+        soon claim the lock, so no new entries until renewal succeeds."""
+        if lapsed:
+            self.order_manager.entries_paused_reason = "engine lock lease lapsed"
+            logger.critical("[LOCK] Heartbeat lapsed -- new entries paused until it renews.")
+        elif self.order_manager.entries_paused_reason == "engine lock lease lapsed":
+            self.order_manager.entries_paused_reason = None
+            logger.warning("[LOCK] Heartbeat renewed -- entries allowed again.")
+
+    async def _on_lock_lost(self) -> None:
+        """Another engine owns the account now. Stop trading and exit rather
+        than run two engines against the same positions."""
+        self.order_manager.entries_paused_reason = "another engine instance holds the lock"
+        logger.critical("[LOCK LOST] Another trading engine took over -- this instance stops trading and exits.")
+        try:
+            await asyncio.wait_for(self.stop(), timeout=10)
+        except Exception as e:
+            logger.error(f"Clean shutdown after losing the lock failed: {e}")
+        os._exit(3)
 
     async def _apply_dynamic_sizing(self, strategy, max_concurrent: int, max_aggregate_notional_pct: float, equity_baseline: float) -> None:
         """

@@ -1,6 +1,8 @@
 import asyncio
 import os
+import time
 import uuid
+from typing import Awaitable, Callable, Optional
 
 from sqlalchemy import text
 
@@ -16,6 +18,9 @@ logger = setup_logger("SingletonLock")
 # name out forever).
 STALE_AFTER_SECONDS = 30
 HEARTBEAT_INTERVAL_SECONDS = 10
+# Renewal older than this is treated as a lapse: another instance may claim
+# the lock once it's STALE_AFTER_SECONDS old. See heartbeat_loop.
+LAPSE_AFTER_SECONDS = 20
 
 
 class ProcessAlreadyRunning(Exception):
@@ -120,14 +125,31 @@ async def register_pid(process_name: str) -> None:
     logger.info(f"Registered PID {os.getpid()} for '{process_name}'.")
 
 
-async def heartbeat_loop(process_name: str, instance_id: str, is_running) -> None:
+async def heartbeat_loop(
+    process_name: str,
+    instance_id: str,
+    is_running: Callable[[], bool],
+    on_lost: Optional[Callable[[], Awaitable[None]]] = None,
+    on_lapse: Optional[Callable[[bool], Awaitable[None]]] = None,
+) -> None:
     """
     Refreshes this instance's heartbeat every HEARTBEAT_INTERVAL_SECONDS.
     `is_running` is a zero-arg callable checked each cycle (matches the
     self.is_running attribute pattern used by TradingEngine/SystemMonitor).
-    Logs CRITICAL (but does not self-terminate) if another instance has
-    somehow taken over the lock out from under this one.
+
+    on_lost() runs once, and the loop ends, when another instance has taken
+    the lock over: this process must stop acting as the owner. Previously it
+    only logged CRITICAL and kept going, so two engines could trade the same
+    account.
+
+    on_lapse(True) runs when the heartbeat hasn't been renewed for
+    LAPSE_AFTER_SECONDS (the database is unreachable, say) -- close enough to
+    STALE_AFTER_SECONDS that another instance could claim the lock soon, so
+    the caller should stop doing anything only the owner may do.
+    on_lapse(False) runs once renewal succeeds again.
     """
+    last_renewed = time.monotonic()
+    lapsed = False
     while is_running():
         await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
         try:
@@ -138,13 +160,31 @@ async def heartbeat_loop(process_name: str, instance_id: str, is_running) -> Non
                     RETURNING instance_id
                 """), {"process_name": process_name, "instance_id": instance_id})
                 await session.commit()
-                if result.fetchone() is None:
-                    message = (
-                        f"Singleton lock for '{process_name}' is no longer held by this "
-                        f"instance ({instance_id}) — another instance has taken over. "
-                        f"This process should be stopped."
-                    )
-                    logger.critical(message)
-                    await send_alert(f"'{process_name}' lock taken over", message)
+                held = result.fetchone() is not None
+            if not held:
+                message = (
+                    f"Singleton lock for '{process_name}' is no longer held by this "
+                    f"instance ({instance_id}) -- another instance has taken over. "
+                    f"This instance is stopping."
+                )
+                logger.critical(message)
+                await send_alert(f"'{process_name}' lock taken over", message)
+                if on_lost is not None:
+                    await on_lost()
+                return
+            last_renewed = time.monotonic()
+            if lapsed:
+                lapsed = False
+                logger.warning(f"Heartbeat for '{process_name}' renewed again.")
+                if on_lapse is not None:
+                    await on_lapse(False)
         except Exception as e:
             logger.error(f"Heartbeat refresh failed for '{process_name}': {e}")
+        if not lapsed and time.monotonic() - last_renewed > LAPSE_AFTER_SECONDS:
+            lapsed = True
+            logger.critical(
+                f"Heartbeat for '{process_name}' not renewed for over {LAPSE_AFTER_SECONDS}s -- "
+                f"another instance could claim the lock soon."
+            )
+            if on_lapse is not None:
+                await on_lapse(True)

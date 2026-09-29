@@ -9,7 +9,10 @@ from typing import Dict, Any, List, Optional
 import httpx
 from core.config.settings import settings
 from core.logging import setup_logger
-from core.exceptions import ExecutionError, ConfigurationError, OrderNotFoundError, OrderRejectedError, ReduceOnlyRejectedError
+from core.exceptions import (
+    ExecutionError, ConfigurationError, OrderNotFoundError, OrderRejectedError, OrderWouldTriggerImmediatelyError,
+    ReduceOnlyRejectedError,
+)
 
 logger = setup_logger("BinanceREST")
 
@@ -65,6 +68,12 @@ _ORDER_NOT_FOUND_CODES = {-2013, -2011}
 # match what we believe is open, it is a positive signal the position is
 # already flat on the exchange, not just a generic failure.
 _REDUCE_ONLY_REJECTED_CODES = {-2022}
+
+# "Order would immediately trigger" -- a stop/take-profit whose trigger price
+# is already crossed. Raised as its own OrderRejectedError subclass: for a
+# protective order the caller closes at market instead (see
+# OrderWouldTriggerImmediatelyError).
+_WOULD_TRIGGER_IMMEDIATELY_CODES = {-2021}
 
 # Business codes meaning "this order breaks a rule and was not accepted" --
 # the order never reached the book, so the outcome is certain (see
@@ -289,6 +298,8 @@ class BinanceRestClient:
                         raise OrderNotFoundError(f"API HTTP Error: {e.response.text}")
                     if code in _REDUCE_ONLY_REJECTED_CODES:
                         raise ReduceOnlyRejectedError(f"API HTTP Error: {e.response.text}")
+                    if code in _WOULD_TRIGGER_IMMEDIATELY_CODES:
+                        raise OrderWouldTriggerImmediatelyError(f"API HTTP Error: {e.response.text}")
                     if code in _ORDER_REJECTED_CODES:
                         raise OrderRejectedError(f"API HTTP Error: {e.response.text}")
                     raise ExecutionError(f"API HTTP Error: {e.response.text}")

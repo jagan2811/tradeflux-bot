@@ -56,6 +56,16 @@ class OrderRejectedError(ExecutionError):
     """
     pass
 
+class OrderWouldTriggerImmediatelyError(OrderRejectedError):
+    """
+    Binance refused a stop/take-profit order because price is already past
+    its trigger (-2021). For a protective order that means the level has
+    already been crossed: a stop-loss's loss is already realised on paper, a
+    take-profit's target already reached. The right response is to close at
+    market, not to move the trigger further away and wait.
+    """
+    pass
+
 class DataQualityError(TradingBotException):
     """Raised when incoming market data is malformed, missing, or exhibits severe timestamp drift."""
     pass

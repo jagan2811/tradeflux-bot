@@ -7,7 +7,10 @@ from typing import Dict, List, Optional, Tuple
 from sqlalchemy import text
 
 from core.config.settings import settings
-from core.exceptions import RiskViolationError, ExecutionError, OrderNotFoundError, OrderRejectedError, ReduceOnlyRejectedError
+from core.exceptions import (
+    RiskViolationError, ExecutionError, OrderNotFoundError, OrderRejectedError, OrderWouldTriggerImmediatelyError,
+    ReduceOnlyRejectedError,
+)
 from core.logging import setup_logger, notify
 from core.alerting import send_alert
 from core.time_utils import utcnow, utcfromtimestamp, to_epoch_ms
@@ -43,6 +46,12 @@ def _map_status(raw: Optional[str]) -> Optional[OrderStatus]:
         return None
     return _ACK_STATUS_MAP.get(raw.upper())
 
+
+
+class _BracketClosedAtMarket(Exception):
+    """Raised by _place_bracket_leg_with_retry when price had already passed
+    the leg's trigger and the position was closed at market instead -- callers
+    stop arming the position's other legs."""
 
 
 @dataclass
@@ -110,6 +119,9 @@ class OrderManager:
         self._portfolio_lock = asyncio.Lock()
         # Set by each successful reconcile_broker_state (see engine_health).
         self.last_broker_reconcile_at = None
+        # Set by the engine while it may not be the only instance (its lock
+        # lease lapsed, or another instance took it) -- entries are refused.
+        self.entries_paused_reason: Optional[str] = None
 
     async def _get_daily_equity_baseline(self) -> float:
         """
@@ -273,29 +285,33 @@ class OrderManager:
             # stop commits its flag to the database the moment it's pressed,
             # so this also catches an entry that passed validation just before
             # the engine itself heard about the stop.
-            if await self._entries_blocked():
-                logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): emergency stop is active.")
-                await self.mark_cancelled(client_order_id, "not sent: emergency stop is active")
-                return EntryOutcome(blocked_reason="emergency stop active")
+            block_reason = await self._entry_block_reason()
+            if block_reason:
+                logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): {block_reason}.")
+                await self.mark_cancelled(client_order_id, f"not sent: {block_reason}")
+                return EntryOutcome(blocked_reason=block_reason)
 
             logger.info(f"[SIGNAL] {symbol} {signal.side.value} qty={qty} strategy={signal.strategy_id} client_order_id={client_order_id}")
             await self._place_and_track(client_order_id, symbol, signal.side.value, signal.order_type.value, qty)
             return EntryOutcome(client_order_id=client_order_id)
 
-    async def _entries_blocked(self) -> bool:
-        """The engine's own flag, or the database flag if the engine hasn't
-        caught up yet. An unreadable flag blocks the entry (fail closed)."""
+    async def _entry_block_reason(self) -> Optional[str]:
+        """Why an entry must not be sent now, or None. Checks the engine's own
+        emergency flag, then the database flag in case the engine hasn't caught
+        up yet; an unreadable flag blocks the entry (fail closed)."""
+        if self.entries_paused_reason:
+            return self.entries_paused_reason
         if self.risk_manager.kill_switch.is_active:
-            return True
+            return "emergency stop active"
         try:
             async with AsyncSessionLocal() as session:
                 row = (await session.execute(text(
                     "SELECT value FROM system_flags WHERE key = 'kill_switch_active'"
                 ))).fetchone()
-            return bool(row and row[0])
         except Exception as e:
             logger.error(f"Couldn't read the emergency-stop flag, blocking this entry: {e}")
-            return True
+            return "couldn't read the emergency-stop flag"
+        return "emergency stop active" if row and row[0] else None
 
     async def mark_cancelled(self, client_order_id: str, reason: str) -> None:
         """
@@ -347,8 +363,13 @@ class OrderManager:
         stop_price: Optional[float] = None,
         reduce_only: bool = False,
         oco_group: Optional[str] = None,
+        raise_if_would_trigger: bool = False,
     ) -> bool:
         """
+        raise_if_would_trigger=True (bracket legs) re-raises
+        OrderWouldTriggerImmediatelyError after recording the rejection, so
+        the caller can close the position instead of retrying the leg.
+
         Places one order and durably records the outcome. Returns True
         only if the broker actually accepted the order (still resting, or
         already filled) -- False for a broker-call failure, a reduce-only
@@ -394,6 +415,8 @@ class OrderManager:
                 await repo.update_order(client_order_id, status=OrderStatus.REJECTED, rejection_reason=str(e)[:255])
             if order is not None and order.position_id is None:
                 self.position_store.clear_pending(order.bot_id, symbol, client_order_id)
+            if raise_if_would_trigger and isinstance(e, OrderWouldTriggerImmediatelyError):
+                raise
             return False
         except Exception as e:
             # Ambiguous outcome (timeout / network error / unexpected
@@ -946,9 +969,12 @@ class OrderManager:
                 )
                 continue
 
-            final_trigger = await self._place_bracket_leg_with_retry(
-                position, leg, order_type, exit_side, trigger, oco_group,
-            )
+            try:
+                final_trigger = await self._place_bracket_leg_with_retry(
+                    position, leg, order_type, exit_side, trigger, oco_group,
+                )
+            except _BracketClosedAtMarket:
+                return  # the position is being closed; nothing left to protect
             if final_trigger is None:
                 failed_legs.append(leg)
             else:
@@ -1004,13 +1030,14 @@ class OrderManager:
     # hours because of exactly this.
     _BRACKET_LEG_MAX_ATTEMPTS = 4
 
-    # Fraction of the original entry-to-trigger distance added to the
-    # trigger's distance from entry on each retry (attempt 2 adds 0.5x,
-    # attempt 3 adds 1.0x, attempt 4 adds 1.5x) -- always widening further
-    # AWAY from entry on the same side, which is also further away from
-    # wherever price has already moved to (the actual cause of an
-    # immediate-trigger rejection), without ever flipping the level to the
-    # wrong side of entry.
+    # Fraction of the original entry-to-trigger distance added on each retry
+    # after a failed placement: attempt 2 rests at 1.5x the original distance
+    # from entry, attempt 3 at 2.0x, attempt 4 at 2.5x -- always further AWAY
+    # from entry on the same side, never closer and never flipped. (It used to
+    # compute 0.5x/1.0x/1.5x as the whole distance, so the first retry was
+    # TIGHTER than the original: a retried take-profit took half the target.)
+    # A rejection because price is already past the trigger is not retried at
+    # all -- see _place_bracket_leg_with_retry.
     _BRACKET_LEG_WIDEN_STEP = 0.5
 
     async def _place_bracket_leg_with_retry(
@@ -1026,7 +1053,14 @@ class OrderManager:
         Places one SL/TP bracket leg, retrying up to _BRACKET_LEG_MAX_ATTEMPTS
         times with the trigger progressively widened away from entry if
         the broker rejects it or the call fails outright (see
-        _BRACKET_LEG_WIDEN_STEP). Each attempt places under a fresh id
+        _BRACKET_LEG_WIDEN_STEP).
+
+        If Binance says price is already past the trigger (-2021,
+        OrderWouldTriggerImmediatelyError), the level has been crossed: the
+        position is closed at market right away and _BracketClosedAtMarket is
+        raised. Moving a crossed stop further away would only let the loss
+        grow past the configured stop; a crossed take-profit's target is
+        already there to be taken. Each attempt places under a fresh id
         (base, then _R2, _R3, ...) -- the same numbered-id-family
         convention _update_exit_bracket/_flatten_position already use --
         so a dead prior attempt's DB row never blocks the next one.
@@ -1075,10 +1109,15 @@ class OrderManager:
                     "oco_group_id": oco_group,
                 })
 
-            placed = await self._place_and_track(
-                client_order_id, position.symbol, exit_side.value, order_type.value,
-                position.size, stop_price=current_trigger, reduce_only=True, oco_group=oco_group,
-            )
+            try:
+                placed = await self._place_and_track(
+                    client_order_id, position.symbol, exit_side.value, order_type.value,
+                    position.size, stop_price=current_trigger, reduce_only=True, oco_group=oco_group,
+                    raise_if_would_trigger=True,
+                )
+            except OrderWouldTriggerImmediatelyError:
+                await self._close_instead_of_bracket(position, leg, current_trigger)
+                raise _BracketClosedAtMarket()
             if placed:
                 if attempt > 1:
                     logger.warning(
@@ -1099,17 +1138,31 @@ class OrderManager:
                 return None
 
             if attempt < self._BRACKET_LEG_MAX_ATTEMPTS:
-                step = original_distance * self._BRACKET_LEG_WIDEN_STEP * attempt
+                distance = original_distance * (1 + self._BRACKET_LEG_WIDEN_STEP * attempt)
                 if leg == "SL":
-                    current_trigger = (entry - step) if is_long else (entry + step)
+                    current_trigger = (entry - distance) if is_long else (entry + distance)
                 else:
-                    current_trigger = (entry + step) if is_long else (entry - step)
+                    current_trigger = (entry + distance) if is_long else (entry - distance)
                 logger.warning(
                     f"[BRACKET RETRY] pos={position.id} {position.symbol} {leg} attempt {attempt} "
                     f"failed to rest -- retrying at widened trigger {current_trigger:.6f}"
                 )
 
         return None
+
+    async def _close_instead_of_bracket(self, position: Position, leg: str, trigger: float) -> None:
+        """Price already crossed this leg's trigger -- close the position at
+        market (what the leg would have done), instead of arming it."""
+        what = "stop-loss" if leg == "SL" else "take-profit"
+        message = (
+            f"pos={position.id} {position.symbol} bot={position.bot_id}: price is already past the "
+            f"{what} ({trigger:.6g}), so the order was refused -- closing the position at market instead."
+        )
+        logger.critical(f"[BRACKET WOULD TRIGGER] {message}")
+        await send_alert(f"Position closed: {what} already crossed", message)
+        snap = self.position_store.get(position.bot_id, position.symbol)
+        if snap is not None and snap.id == position.id:
+            await self._flatten_position(snap, ExitReason.STOP_LOSS if leg == "SL" else ExitReason.TAKE_PROFIT)
 
     @staticmethod
     async def _next_free_exit_order_id(position_id: int, leg: str) -> str:
@@ -1218,9 +1271,12 @@ class OrderManager:
                         f"[NAKED POSITION GUARD] pos={snap.id} {snap.symbol} bot={snap.bot_id} "
                         f"missing {leg} -- attempting to re-arm."
                     )
-                    final_trigger = await self._place_bracket_leg_with_retry(
-                        position_row, leg, order_type, exit_side, trigger, oco_group,
-                    )
+                    try:
+                        final_trigger = await self._place_bracket_leg_with_retry(
+                            position_row, leg, order_type, exit_side, trigger, oco_group,
+                        )
+                    except _BracketClosedAtMarket:
+                        break  # closed at market instead; no other leg to re-arm
                     if final_trigger is not None:
                         # A retry may have widened the trigger away from
                         # what was requested -- sync the position row (and

@@ -1,4 +1,5 @@
 import asyncio
+import os
 from datetime import date, datetime, time, timezone
 
 from sqlalchemy import text
@@ -160,7 +161,7 @@ class SystemMonitor:
         instance_id = await claim_singleton("monitor_loop")
         self.is_running = True
         logger.info("Starting System Monitor Loop...")
-        asyncio.create_task(heartbeat_loop("monitor_loop", instance_id, lambda: self.is_running))
+        asyncio.create_task(heartbeat_loop("monitor_loop", instance_id, lambda: self.is_running, on_lost=self._on_lock_lost))
         asyncio.create_task(self._anomaly_scan_loop())
 
         while self.is_running:
@@ -169,6 +170,12 @@ class SystemMonitor:
                 self._check_stale_orders(),
             )
             await asyncio.sleep(settings.MONITOR_LOOP_INTERVAL_SECONDS)
+
+    async def _on_lock_lost(self):
+        """Another monitor took the lock over -- exit instead of running two."""
+        logger.critical("[LOCK LOST] Another monitor loop took over -- this instance exits.")
+        self.stop()
+        os._exit(3)
 
     def stop(self):
         """Gracefully halts the monitor loop."""

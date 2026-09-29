@@ -11,7 +11,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import text
 
-from core.exceptions import ExecutionError, OrderRejectedError, ReduceOnlyRejectedError
+from core.exceptions import ExecutionError, OrderRejectedError, OrderWouldTriggerImmediatelyError, ReduceOnlyRejectedError
 from core.models.enums import OrderSide, OrderType, OrderStatus, ExitReason, PositionSide, PositionStatus
 from core.models.events import SignalEvent, ExecutionReportEvent
 from core.time_utils import utcnow, to_epoch_ms
@@ -2648,4 +2648,92 @@ async def test_rejected_entry_releases_its_reservation(om, monkeypatch):
     second = await om.submit_entry(_entry(EXPOSURE_SYMBOLS[1]))
     assert second.client_order_id
     await _drain(broker)
+
+
+# ---------------------------------------------------------------------------
+# Bracket retries (H1 in the 2026-09-29 safety audit): a retry must move the
+# trigger further from entry, and a leg refused because price is already
+# past it must close the position at market instead of retrying.
+# Entry 100 with the fixture's bot config: SL 95 (5%), TP 110 (10%).
+# ---------------------------------------------------------------------------
+def _capture_alerts(monkeypatch):
+    titles = []
+
+    async def fake_send_alert(title, message, level="critical"):
+        titles.append(title)
+
+    monkeypatch.setattr("execution.oms.order_manager.send_alert", fake_send_alert)
+    return titles
+
+
+async def test_each_bracket_retry_moves_the_trigger_further_from_entry(om, monkeypatch):
+    broker = om.broker
+    real_place = broker.place_order
+    attempts = {"STOP_MARKET": [], "TAKE_PROFIT_MARKET": []}
+
+    async def flaky(*args, **kwargs):
+        kind = kwargs.get("order_type")
+        if kind in attempts:
+            attempts[kind].append(kwargs.get("stop_price"))
+            if len(attempts[kind]) < (4 if kind == "STOP_MARKET" else 3):
+                raise ExecutionError("simulated timeout")
+        return await real_place(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "place_order", flaky)
+    await _open_test_position(om, broker)
+
+    # 1.0x, 1.5x, 2.0x, 2.5x the original distance -- never tighter.
+    assert attempts["STOP_MARKET"] == pytest.approx([95.0, 92.5, 90.0, 87.5])
+    assert attempts["TAKE_PROFIT_MARKET"] == pytest.approx([110.0, 115.0, 120.0])
+
+
+async def test_crossed_stop_loss_closes_the_position_at_market(om, db_session, monkeypatch):
+    broker = om.broker
+    real_place = broker.place_order
+    sl_attempts = []
+    titles = _capture_alerts(monkeypatch)
+
+    async def crossed_stop(*args, **kwargs):
+        if kwargs.get("order_type") == OrderType.STOP_MARKET.value:
+            sl_attempts.append(kwargs.get("stop_price"))
+            raise OrderWouldTriggerImmediatelyError('API HTTP Error: {"code":-2021,"msg":"Order would immediately trigger."}')
+        return await real_place(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "place_order", crossed_stop)
+    await om.submit_entry(_entry("BTCUSDT"))
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+    await _drain(broker)
+
+    assert sl_attempts == [95.0], "a crossed stop must not be retried at a wider level"
+    assert om.position_store.get(999, "BTCUSDT") is None, "the position should be closed at market"
+    orders = {o.leg: o for o in await TradingRepository(db_session).get_recent_orders(limit=20) if o.bot_id == 999}
+    assert orders["SL"].status == OrderStatus.REJECTED
+    assert orders["STOP_LOSS"].order_type == OrderType.MARKET and orders["STOP_LOSS"].status == OrderStatus.FILLED
+    assert "TP" not in orders, "no take-profit is armed for a position that is being closed"
+    assert "Position closed: stop-loss already crossed" in titles
+    assert "Position Missing Stop-Loss/Take-Profit" not in titles
+
+
+async def test_guard_closes_a_position_whose_missing_take_profit_is_already_crossed(om, db_session, monkeypatch):
+    broker = om.broker
+    snap = await _open_test_position(om, broker)
+    tp_id = f"NXS_EXIT_{snap.id}_TP"
+    broker.resting_orders.pop(tp_id, None)
+    await TradingRepository(db_session).update_order(tp_id, status=OrderStatus.CANCELED)
+    titles = _capture_alerts(monkeypatch)
+    real_place = broker.place_order
+
+    async def crossed_target(*args, **kwargs):
+        if kwargs.get("order_type") == OrderType.TAKE_PROFIT_MARKET.value:
+            raise OrderWouldTriggerImmediatelyError('API HTTP Error: {"code":-2021}')
+        return await real_place(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "place_order", crossed_target)
+    await om.guard_naked_positions()
+    await _drain(broker)
+    await asyncio.sleep(0.1)
+
+    assert om.position_store.get(999, "BTCUSDT") is None
+    assert "Position closed: take-profit already crossed" in titles
 

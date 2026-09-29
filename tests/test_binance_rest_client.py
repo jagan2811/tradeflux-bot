@@ -387,3 +387,13 @@ async def test_rule_violations_raise_order_rejected():
         400, json={"code": -4005, "msg": "Quantity greater than max quantity."}))
     with pytest.raises(OrderRejectedError):
         await client._request("POST", "/fapi/v1/order", {"symbol": "AIUSDT"})
+
+
+async def test_would_immediately_trigger_raises_its_own_rejection():
+    from core.exceptions import OrderRejectedError, OrderWouldTriggerImmediatelyError
+    client = _client_with_transport(lambda request: httpx.Response(
+        400, json={"code": -2021, "msg": "Order would immediately trigger."}))
+    with pytest.raises(OrderWouldTriggerImmediatelyError) as exc:
+        await client._request("POST", "/fapi/v1/algoOrder", {"symbol": "BTCUSDT"})
+    assert isinstance(exc.value, OrderRejectedError)  # still a definitive rejection
+
