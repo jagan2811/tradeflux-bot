@@ -55,7 +55,7 @@ def _risk_manager(limit=0.10):
 
 def test_entries_stop_once_todays_loss_reaches_the_limit():
     rm = _risk_manager(limit=0.10)
-    args = dict(symbol="BTCUSDT", price=100.0, quantity=1.0, equity_baseline=10000.0, leverage=5, min_notional=5)
+    args = dict(symbol="BTCUSDT", price=100.0, quantity=1.0, equity_baseline=10000.0, min_notional=5)
 
     assert rm.validate_signal(**args, current_equity=9001.0)           # 9.99% down: allowed
     with pytest.raises(RiskViolationError, match="Today's loss 10.0% has reached your 10% daily limit"):

@@ -17,6 +17,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 TAKER_FEE_PCT = 0.04  # percent, i.e. 0.04% notional per side
 ROUND_TRIP_TAKER_FEE_PCT = TAKER_FEE_PCT * 2  # 0.08%, entry + exit
 
+# Highest leverage a bot may be set to (bot settings are validated against
+# it), and the fixed reference RiskEngine scales its notional caps by -- so
+# the caps never grow when a bot's leverage is raised. See RiskEngine.
+MAX_LEVERAGE = 20
+
 
 class Settings(BaseSettings):
     """

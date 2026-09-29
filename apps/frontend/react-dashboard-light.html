@@ -775,7 +775,9 @@
                         }
                         onClose();
                     } else {
-                        showToast('Failed to save settings');
+                        // The API explains what's wrong (e.g. "Leverage must be at most 20.").
+                        const data = await res.json().catch(() => ({}));
+                        showToast(typeof data.detail === 'string' ? data.detail : 'Failed to save settings');
                     }
                 } catch (err) {
                     console.error("Save error:", err);
@@ -910,7 +912,7 @@
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Leverage</label>
                                         <div className="relative">
-                                            <input type="number" value={form.leverage}
+                                            <input type="number" min="1" max="20" step="1" value={form.leverage}
                                                 onChange={e => setField('leverage', e.target.value)} className={inputCls + " pr-8"} />
                                             <span className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500">x</span>
                                         </div>
@@ -1731,7 +1733,7 @@
                             <div>
                                 <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Leverage</label>
                                 <div className="relative">
-                                    <input type="number" value={form.leverage}
+                                    <input type="number" min="1" max="20" step="1" value={form.leverage}
                                         onChange={e => setField('leverage', e.target.value)} className={inputCls + " pr-8"} />
                                     <span className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500">x</span>
                                 </div>
@@ -4897,7 +4899,7 @@
                                         onCommit={(v) => saveRiskLimits(maxTrades, v, killSwitchPct)}
                                     />
                                 </div>
-                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 text-center">Caps total notional across all open positions, as a % of tradeable capacity (equity × leverage). Green = safe, red = maxed out.</p>
+                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 text-center">Caps the total size of all open positions at this % of your equity × 20 (the maximum leverage), whatever each bot's own leverage. At 10% that's 2× your equity. Green = safe, red = maxed out.</p>
                             </div>
 
                             <div className="flex flex-col items-center gap-3">

@@ -240,7 +240,9 @@ class OrderManager:
             try:
                 equity_baseline = await self._get_daily_equity_baseline()
                 current_equity = await self._get_current_equity()
-                leverage = await self._get_bot_leverage(bot_id, symbol)
+                # Not used by the caps (they use a fixed reference leverage);
+                # called for its once-a-day push of the bot's leverage to Binance.
+                await self._get_bot_leverage(bot_id, symbol)
                 min_notional = await self.broker.get_min_notional(symbol)
 
                 # Check-and-reserve is one step across ALL bots. The lock
@@ -254,7 +256,7 @@ class OrderManager:
                 # holds the slot.
                 async with self._portfolio_lock:
                     self.risk_manager.validate_signal(
-                        symbol, price, qty, equity_baseline, leverage, min_notional,
+                        symbol, price, qty, equity_baseline, min_notional,
                         open_position_count=self.position_store.committed_count(),
                         current_aggregate_notional=self.position_store.committed_notional(self.mark_prices),
                         current_equity=current_equity,

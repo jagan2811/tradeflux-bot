@@ -5,8 +5,10 @@ from typing import Optional
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect, Depends, Query
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import date, datetime, timedelta
@@ -15,7 +17,7 @@ from core.time_utils import utcnow
 
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
-from core.config.settings import Settings, settings
+from core.config.settings import MAX_LEVERAGE, Settings, settings
 from core.logging import setup_logger
 from core.singleton_lock import register_pid, STALE_AFTER_SECONDS
 from analytics.trade_analytics import compute_trade_analytics
@@ -39,6 +41,40 @@ from apps.api.dependencies import get_db_session, get_current_settings, verify_l
 logger = setup_logger("APIServer")
 
 app = FastAPI(title="Quant Nexus API", version="2.6.0")
+
+
+# Readable 422s: a request that fails validation (e.g. a bot saved with 25x
+# leverage) comes back as one sentence the dashboard can show as-is,
+# instead of FastAPI's list of error objects.
+_FIELD_LABELS = {
+    "investment_amount": "Investment amount", "stop_loss_pct": "Stop loss %", "take_profit_pct": "Take profit %",
+    "leverage": "Leverage", "grids": "Grids", "grid_lower": "Grid lower price", "grid_upper": "Grid upper price",
+    "max_hold_minutes": "Max hold (minutes)", "trailing_stop_activation_pct": "Trailing stop activation %",
+    "trailing_stop_distance_pct": "Trailing stop distance %",
+}
+_BOUND_WORDS = {"less_than_equal": ("le", "must be at most"), "greater_than_equal": ("ge", "must be at least"),
+                "greater_than": ("gt", "must be more than"), "less_than": ("lt", "must be less than")}
+
+
+def _readable_validation_error(err: dict) -> str:
+    kind, ctx = err.get("type"), err.get("ctx") or {}
+    if kind == "value_error":
+        text = str(err.get("msg", "")).removeprefix("Value error, ")
+        return text[:1].upper() + text[1:] + "."
+    field = err["loc"][-1] if err.get("loc") else ""
+    label = _FIELD_LABELS.get(field, str(field).replace("_", " ").capitalize())
+    if kind in _BOUND_WORDS:
+        key, words = _BOUND_WORDS[kind]
+        bound = ctx.get(key)
+        if isinstance(bound, float) and bound.is_integer():
+            bound = int(bound)
+        return f"{label} {words} {bound}."
+    return f"{label}: {err.get('msg', 'invalid value')}."
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error_handler(request, exc: RequestValidationError):
+    return JSONResponse(status_code=422, content={"detail": " ".join(_readable_validation_error(e) for e in exc.errors())})
 
 # --- MIDDLEWARE & CORS ---
 ALLOWED_ORIGINS = [
@@ -130,21 +166,28 @@ _STRATEGY_PARAM_FIELDS = {
 }
 
 # --- PYDANTIC MODELS ---
+def _check_grid_range(payload):
+    """Grid bounds, when both are given, must be a real range."""
+    if payload.grid_lower is not None and payload.grid_upper is not None and payload.grid_lower >= payload.grid_upper:
+        raise ValueError("the grid's lower price must be below its upper price")
+    return payload
+
+
 class BotSettingsPayload(BaseModel):
-    investment_amount: float
+    investment_amount: float = Field(gt=0, le=1_000_000)
     # Only GRID_V1 (and the grid-rail strategies) use these; other bots
     # store NULL, so a save must be able to keep it NULL.
-    grid_lower: Optional[float] = None
-    grid_upper: Optional[float] = None
-    grids: int
-    stop_loss_pct: float
-    take_profit_pct: float
+    grid_lower: Optional[float] = Field(default=None, gt=0)
+    grid_upper: Optional[float] = Field(default=None, gt=0)
+    grids: int = Field(ge=2, le=500)
+    stop_loss_pct: float = Field(gt=0, le=50)
+    take_profit_pct: float = Field(gt=0, le=100)
     auto_compound: bool
-    leverage: float
+    leverage: float = Field(ge=1, le=MAX_LEVERAGE)
     # None = no deadline (the default) -- a position can sit open until its
     # own SL/TP closes it. A value force-closes it at market once it's been
     # open this many minutes, regardless of whether either has triggered.
-    max_hold_minutes: Optional[int] = None
+    max_hold_minutes: Optional[int] = Field(default=None, ge=1, le=10_080)
     # Off by default -- every position keeps its bracket at the original
     # fixed stop_loss_pct distance for its entire life. Once enabled, the
     # stop-loss ratchets tighter behind price once it's moved
@@ -153,8 +196,10 @@ class BotSettingsPayload(BaseModel):
     # TradingEngine._poll_trailing_stops. Ignored when stop_loss_enabled
     # is False (that's a Create-Bot-only setting, not editable here).
     trailing_stop_enabled: bool = False
-    trailing_stop_activation_pct: float = 1.0
-    trailing_stop_distance_pct: float = 0.5
+    trailing_stop_activation_pct: float = Field(default=1.0, gt=0, le=100)
+    trailing_stop_distance_pct: float = Field(default=0.5, gt=0, le=50)
+
+    _grid_range = model_validator(mode="after")(lambda self: _check_grid_range(self))
 
 # In-memory only (not DB-backed) -- reset to empty on every api_server.py
 # restart. Rolling window of the most recent signals across all bots, for
@@ -234,26 +279,28 @@ class CreateBotPayload(BaseModel):
     name:              Optional[str] = None
     symbol:            str
     strategy:          str
-    investment_amount: float = 250.0
-    stop_loss_pct:     float = 0.5
+    investment_amount: float = Field(default=250.0, gt=0, le=1_000_000)
+    stop_loss_pct:     float = Field(default=0.5, gt=0, le=50)
     stop_loss_enabled: bool  = True
-    take_profit_pct:   float = 1.0
-    leverage:           float = 5.0
+    take_profit_pct:   float = Field(default=1.0, gt=0, le=100)
+    leverage:           float = Field(default=5.0, ge=1, le=MAX_LEVERAGE)
     auto_compound:     bool  = True
-    max_hold_minutes:  Optional[int] = None
+    max_hold_minutes:  Optional[int] = Field(default=None, ge=1, le=10_080)
     # Only meaningful (and only editable from the Create Bot form) for
     # GRID_V1, where the grid range *is* the strategy; for SCALPER_PRO_V1
     # and BOLLINGER_V1, which also read grid_lower/upper as a trade-zone
     # safety gate, both are auto-sized from the live price instead if left
     # unset. Ignored entirely for EMA_CROSS_V1, which never reads them.
-    grid_lower: Optional[float] = None
-    grid_upper: Optional[float] = None
-    grids:      int = 20
+    grid_lower: Optional[float] = Field(default=None, gt=0)
+    grid_upper: Optional[float] = Field(default=None, gt=0)
+    grids:      int = Field(default=20, ge=2, le=500)
     # Strategy-specific constructor overrides -- whitelisted per strategy
     # in _STRATEGY_PARAM_FIELDS above (e.g. fast_period/slow_period for
     # EMA_CROSS_V1). Unknown keys for the chosen strategy are dropped
     # rather than rejected, so a stray field never fails bot creation.
     strategy_params: dict = Field(default_factory=dict)
+
+    _grid_range = model_validator(mode="after")(lambda self: _check_grid_range(self))
 
 # --- WEBSOCKET MANAGER (dashboard log console) ---
 class LogConnectionManager:
