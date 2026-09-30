@@ -12,10 +12,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import bindparam, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import date, datetime, timedelta
 
-from core.time_utils import utcnow
+from core.time_utils import trading_day, utcnow
 
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
@@ -784,11 +785,17 @@ async def create_bot(
     icon_str = symbol_base[:1] or "?"
     badge_color = _BADGE_PALETTE[hash(symbol) % len(_BADGE_PALETTE)]
 
-    bot = await repo.create_bot(
-        name=name, symbol=symbol, strategy_id=strategy_id,
-        icon_str=icon_str, badge_color=badge_color,
-        strategy_params=strategy_params or None,
-    )
+    try:
+        bot = await repo.create_bot(
+            name=name, symbol=symbol, strategy_id=strategy_id,
+            icon_str=icon_str, badge_color=badge_color,
+            strategy_params=strategy_params or None,
+        )
+    except IntegrityError:
+        # Another request created a bot on this coin a moment ago (the
+        # database's one-bot-per-coin index caught it).
+        await session.rollback()
+        raise HTTPException(status_code=409, detail=f"{symbol} already has a bot.")
 
     # GOAL_HUNTER_TRAILING_V1's whole design point is letting a winner run
     # via a ratcheting stop-loss instead of GoalHunterStrategy's fixed ROI
@@ -2751,7 +2758,7 @@ async def _resume_checks(session: AsyncSession) -> list[dict]:
 
     baseline = (await session.execute(text(
         "SELECT starting_equity FROM daily_equity_snapshots WHERE trading_day = :day"
-    ), {"day": date.today()})).scalar()
+    ), {"day": trading_day()})).scalar()
     if baseline:
         limit = (await session.execute(text(
             "SELECT value FROM system_settings WHERE key = 'max_daily_drawdown_pct'"

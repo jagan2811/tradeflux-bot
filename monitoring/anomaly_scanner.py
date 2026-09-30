@@ -16,7 +16,7 @@ from typing import Dict, Optional
 from sqlalchemy import text
 
 from core.logging import setup_logger, notify
-from core.time_utils import utcnow
+from core.time_utils import utcnow, trading_day
 from core.config.settings import settings
 from database.connection import AsyncSessionLocal, engine
 from database.repository import TradingRepository
@@ -174,7 +174,7 @@ async def collect_context(session, rest_client) -> ScanContext:
     # Same day key get_or_create_daily_baseline uses -- read only, never create.
     ctx.baseline = (await session.execute(text(
         "SELECT starting_equity FROM daily_equity_snapshots WHERE trading_day = :d"
-    ), {"d": date.today()})).scalar()
+    ), {"d": trading_day()})).scalar()
 
     if live:
         try:

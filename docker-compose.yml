@@ -4,10 +4,12 @@ services:
     container_name: trading_db
     environment:
       POSTGRES_USER: ${DB_USER:-postgres}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      # Required -- no default password for a database holding live trading data.
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
       POSTGRES_DB: ${DB_NAME:-trading_db}
     ports:
-      - "${DB_HOST_PORT:-5432}:5432"
+      # Reachable from this machine only, not the local network.
+      - "127.0.0.1:${DB_HOST_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:

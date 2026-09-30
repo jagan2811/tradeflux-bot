@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 
 
 def utcnow() -> datetime:
@@ -34,3 +34,18 @@ def to_epoch_ms(dt: datetime) -> int:
     this). Explicitly attaching tzinfo=utc first is what makes this safe.
     """
     return int(dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def trading_day() -> date:
+    """
+    Today's trading day: the UTC date, matching Binance's own daily
+    boundary. The daily loss limit and its starting-equity baseline roll
+    over at 00:00 UTC. (They used date.today() -- the host's local date --
+    which on this UTC+5:30 machine rolled over at local midnight.)
+    """
+    return utcnow().date()
+
+
+def trading_day_start() -> datetime:
+    """Start of today's trading day as naive UTC (see trading_day)."""
+    return datetime.combine(trading_day(), time.min)

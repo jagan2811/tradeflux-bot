@@ -75,6 +75,15 @@ _REDUCE_ONLY_REJECTED_CODES = {-2022}
 # OrderWouldTriggerImmediatelyError).
 _WOULD_TRIGGER_IMMEDIATELY_CODES = {-2021}
 
+# "Timestamp for this request is outside of the recvWindow" -- the request
+# was refused before Binance processed it, so re-syncing the clock and
+# retrying once is safe even for an order.
+_TIMESTAMP_REJECTED_CODES = {-1021}
+
+# How often the offset between this machine's clock and Binance's is
+# re-measured (see BinanceRestClient._sync_time).
+_TIME_SYNC_EVERY_SECONDS = 30 * 60
+
 # Business codes meaning "this order breaks a rule and was not accepted" --
 # the order never reached the book, so the outcome is certain (see
 # OrderRejectedError). Deliberately a short, explicit list: anything not
@@ -153,6 +162,12 @@ class BinanceRestClient:
         # TTL cache. None until the first successful call.
         self._equity_cache: Optional[tuple] = None
 
+        # Binance's clock minus this machine's, in ms, added to every signed
+        # request's timestamp (see _sync_time). A drifting local clock
+        # otherwise gets requests refused with -1021.
+        self._time_offset_ms = 0
+        self._time_synced_at: Optional[float] = None
+
         if not self.api_key:
             logger.warning(
                 "BINANCE_API_KEY is not set. All signed requests will be rejected "
@@ -196,8 +211,25 @@ class BinanceRestClient:
             hashlib.sha256,
         ).hexdigest()
 
+    async def _sync_time(self) -> None:
+        """Measures Binance's clock against this machine's (GET /fapi/v1/time,
+        corrected for half the round trip). Best-effort: on failure the last
+        offset stays in use."""
+        try:
+            started = time.time()
+            server = await self._request("GET", "/fapi/v1/time", {}, signed=False, retryable=True)
+            finished = time.time()
+            local_mid_ms = (started + finished) / 2 * 1000
+            self._time_offset_ms = int(server["serverTime"] - local_mid_ms)
+            if abs(self._time_offset_ms) > 1000:
+                logger.warning(f"This machine's clock is {self._time_offset_ms / 1000:+.1f}s off Binance's; correcting requests for it.")
+        except Exception as e:
+            logger.warning(f"Couldn't sync the clock with Binance (keeping offset {self._time_offset_ms} ms): {e}")
+        finally:
+            self._time_synced_at = time.monotonic()
+
     def _build_signed_params(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        params["timestamp"] = int(time.time() * 1000)
+        params["timestamp"] = int(time.time() * 1000) + self._time_offset_ms
         params["recvWindow"] = self.recv_window
         params = {k: v for k, v in params.items() if v is not None}
         query_string = urlencode(params, doseq=True)
@@ -253,9 +285,12 @@ class BinanceRestClient:
 
         client = self._client_or_raise()
         attempts = _READ_RETRY_ATTEMPTS if retryable else 1
+        if signed and (self._time_synced_at is None or time.monotonic() - self._time_synced_at > _TIME_SYNC_EVERY_SECONDS):
+            await self._sync_time()
 
         last_error: Optional[Exception] = None
         rate_limit_attempt = 0
+        clock_resynced = False
         attempt = 1
         while attempt <= attempts:
             # Signed fresh on EVERY attempt (from a clean copy -- the signer
@@ -294,6 +329,11 @@ class BinanceRestClient:
                 # (rate-limit codes never reach here; handled above).
                 if e.response.status_code < 500:
                     code = _error_code(e.response)
+                    if code in _TIMESTAMP_REJECTED_CODES and signed and not clock_resynced:
+                        # Refused before processing (clock drift): re-sync and retry once.
+                        clock_resynced = True
+                        await self._sync_time()
+                        continue
                     if code in _ORDER_NOT_FOUND_CODES:
                         raise OrderNotFoundError(f"API HTTP Error: {e.response.text}")
                     if code in _REDUCE_ONLY_REJECTED_CODES:

@@ -1,3 +1,4 @@
+import time
 """
 Unit tests for execution/brokers/binance_rest.py's error/retry handling —
 no real network involved (httpx.MockTransport stands in for Binance).
@@ -20,6 +21,7 @@ def _client_with_transport(handler) -> BinanceRestClient:
     client.api_key = "test-key"
     client.api_secret = "test-secret"
     client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client._time_synced_at = time.monotonic()   # skip the clock sync; test_time_sync.py covers it
     return client
 
 

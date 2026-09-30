@@ -17,7 +17,7 @@ from database.models.daily_equity import DailyEquitySnapshot
 from core.models.events import CandleEvent
 from core.models.enums import OrderStatus, OrderType, PositionStatus
 from core.logging import setup_logger
-from core.time_utils import utcnow, utcfromtimestamp
+from core.time_utils import trading_day, utcnow, utcfromtimestamp
 from core.exceptions import EquityUnavailableError
 
 _DEFAULT_BOT_CONFIG = {
@@ -614,7 +614,7 @@ class TradingRepository:
         duplicated per-process) so both processes can never disagree on
         when the day rolled over or what today's baseline actually is.
         """
-        today = date.today()
+        today = trading_day()
         snapshot = await self.session.get(DailyEquitySnapshot, today)
         if snapshot is None:
             snapshot = DailyEquitySnapshot(trading_day=today, starting_equity=current_equity)
@@ -633,7 +633,7 @@ class TradingRepository:
         deliberate: re-basing after a real drawdown would let the kill
         switch's daily limit be spent twice in one day.
         """
-        today = date.today()
+        today = trading_day()
         snapshot = await self.session.get(DailyEquitySnapshot, today)
         if snapshot is None:
             self.session.add(DailyEquitySnapshot(trading_day=today, starting_equity=current_equity))

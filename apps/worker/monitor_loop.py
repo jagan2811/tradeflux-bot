@@ -1,10 +1,11 @@
 import asyncio
 import os
-from datetime import date, datetime, time, timezone
+from datetime import datetime
 
 from sqlalchemy import text
 
 from core.logging import setup_logger, enable_dashboard_notifications
+from core.time_utils import trading_day_start
 from core.config.settings import settings
 from core.alerting import require_alerts_in_live_mode, send_alert
 from core.exceptions import ConfigurationError, EquityUnavailableError
@@ -66,9 +67,9 @@ class SystemMonitor:
 
     @staticmethod
     def _trading_day_start_utc() -> datetime:
-        """Start of today's trading day (the same local date daily_equity_snapshots
+        """Start of today's trading day (the same UTC day daily_equity_snapshots
         uses), as naive UTC to compare with emergency_events.created_at."""
-        return datetime.combine(date.today(), time.min).astimezone(timezone.utc).replace(tzinfo=None)
+        return trading_day_start()
 
     # Checks in a row (MONITOR_LOOP_INTERVAL_SECONDS apart, ~15 s) that
     # couldn't read equity before alerting that the daily loss limit isn't

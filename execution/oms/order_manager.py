@@ -14,7 +14,7 @@ from core.exceptions import (
 )
 from core.logging import setup_logger, notify
 from core.alerting import send_alert
-from core.time_utils import utcnow, utcfromtimestamp, to_epoch_ms
+from core.time_utils import trading_day, utcnow, utcfromtimestamp, to_epoch_ms
 from core.models.enums import OrderSide, OrderType, OrderStatus, PositionSide, PositionStatus, ExitReason
 from core.models.events import SignalEvent, ExecutionReportEvent
 
@@ -148,7 +148,7 @@ class OrderManager:
         in-memory and only refreshed once per calendar day, so this
         doesn't cost a DB round-trip on every single signal.
         """
-        today = date.today()
+        today = trading_day()
         if self._daily_baseline_cache is not None and self._daily_baseline_cache[0] == today:
             return self._daily_baseline_cache[1]
 
@@ -194,7 +194,7 @@ class OrderManager:
         signal) closes that gap for every bot automatically instead of
         needing a one-off fix each time a new one hits it.
         """
-        today = date.today()
+        today = trading_day()
         cached = self._bot_leverage_cache.get(bot_id)
         if cached is not None and cached[0] == today:
             return cached[1]
@@ -748,11 +748,18 @@ class OrderManager:
                         commission_asset=event.commission_asset or order.commission_asset,
                         avg_fill_price=event.average_price or order.avg_fill_price,
                     )
-                    # An entry's fee also lives on its position (exit fees
-                    # are netted into realized_pnl instead).
-                    if order.position_id is not None and (order.leg or "ENTRY") == "ENTRY"                             and not (order.client_order_id or "").startswith("NXS_EXIT_"):
+                    # An entry's fee lives on its position; an exit's is
+                    # netted into the position's realized_pnl (it was booked
+                    # before the fee was known, so take it off now).
+                    is_entry_order = (order.leg or "ENTRY") == "ENTRY" and not (order.client_order_id or "").startswith("NXS_EXIT_")
+                    if order.position_id is not None and is_entry_order:
                         await session.execute(text(
                             "UPDATE positions SET commission_paid = COALESCE(commission_paid, 0) + :fee WHERE id = :id"
+                        ), {"fee": event.commission_paid, "id": order.position_id})
+                        await session.commit()
+                    elif order.position_id is not None and current_status == OrderStatus.FILLED:
+                        await session.execute(text(
+                            "UPDATE positions SET realized_pnl = COALESCE(realized_pnl, 0) - :fee WHERE id = :id"
                         ), {"fee": event.commission_paid, "id": order.position_id})
                         await session.commit()
                     logger.info(
