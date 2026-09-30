@@ -50,6 +50,9 @@ PROCESSES = {
     "api_server":     [_PYTHON, "-m", "uvicorn", "apps.api.api_server:app", "--host", "0.0.0.0", "--port", "8000"],
     "monitor_loop":   [_PYTHON, "-m", "apps.worker.monitor_loop"],
     "trading_engine": [_PYTHON, "-m", "apps.worker.trading_engine"],
+    # Backtests and history downloads for the Backtesting screen; it runs at
+    # below-normal priority and never touches live trading.
+    "backtest_worker": [_PYTHON, "-m", "backtest.worker"],
 }
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)

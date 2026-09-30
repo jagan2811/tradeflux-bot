@@ -245,7 +245,8 @@ def test_runs_record_what_produced_them():
 
 
 def test_the_backtester_never_loads_the_live_broker_or_engine():
-    code = ("import sys, backtest.simulator, backtest.run, backtest.strategies, backtest.version, backtest.report; "
+    code = ("import sys, backtest.simulator, backtest.run, backtest.strategies, backtest.version, backtest.report, "
+            "backtest.service, backtest.worker; "
             "bad = [m for m in sys.modules if m.startswith(('execution.brokers', 'apps.worker', 'execution.oms'))]; "
             "print(bad); sys.exit(1 if bad else 0)")
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=str(FIXTURE.parents[2]))

@@ -71,6 +71,50 @@ def _daily_returns(result: BacktestResult) -> List[Dict]:
     return out
 
 
+def _drawdown_periods(times: np.ndarray, equity: np.ndarray) -> Dict:
+    """Max drawdown's timing, how long it took to recover, and the average
+    depth of every drawdown (each dip below a previous peak)."""
+    if len(equity) == 0:
+        return {"max_start": None, "max_bottom": None, "max_recovered": None,
+                "max_duration_days": None, "recovery_days": None, "avg_pct": 0.0}
+    peaks = np.maximum.accumulate(equity)
+    dd = (equity - peaks) / np.where(peaks > 0, peaks, 1.0)
+    bottom = int(np.argmin(dd))
+    start = int(np.nonzero(equity[:bottom + 1] == peaks[bottom])[0][-1]) if bottom else 0
+    later = np.nonzero(equity[bottom:] >= peaks[bottom])[0]
+    recovered = bottom + int(later[0]) if len(later) else None
+    # Average depth over separate drawdown episodes.
+    depths, current = [], 0.0
+    for v in dd:
+        if v < 0:
+            current = min(current, v)
+        elif current < 0:
+            depths.append(current)
+            current = 0.0
+    if current < 0:
+        depths.append(current)
+    day = 86_400_000
+    return {
+        "max_start": _iso(times[start]),
+        "max_bottom": _iso(times[bottom]),
+        "max_recovered": _iso(times[recovered]) if recovered is not None else None,
+        "max_duration_days": float((times[recovered if recovered is not None else -1] - times[start]) / day),
+        "recovery_days": float((times[recovered] - times[bottom]) / day) if recovered is not None else None,
+        "avg_pct": float(np.mean(depths) * 100.0) if depths else 0.0,
+    }
+
+
+def _streaks(values: List[float]) -> Dict:
+    best = worst = cur_w = cur_l = 0
+    for v in values:
+        if v > 0:
+            cur_w, cur_l = cur_w + 1, 0
+        else:
+            cur_w, cur_l = 0, cur_l + 1
+        best, worst = max(best, cur_w), max(worst, cur_l)
+    return {"max_wins": best, "max_losses": worst}
+
+
 def summarize(result: BacktestResult, seed: int = 0) -> Dict:
     rng = np.random.default_rng(seed)
     trades = [t for t in result.trades if not t.seeded]
@@ -86,7 +130,29 @@ def summarize(result: BacktestResult, seed: int = 0) -> Dict:
 
     daily = _daily_returns(result)
     final_equity = float(result.equity[-1]) if len(result.equity) else result.initial_equity
+    losers = [t for t in closed if t.pnl <= 0]
+    gross_win = sum(t.pnl for t in wins)
+    gross_loss = sum(t.pnl for t in losers)
+    days = len(result.times) / 1440 if len(result.times) else 0.0
+    growth = final_equity / result.initial_equity if result.initial_equity else 0.0
+    by_exit = sorted(closed, key=lambda t: t.exit_time)
     return {
+        "initial_equity": result.initial_equity,
+        "final_equity": final_equity,
+        "status": result.status,
+        # Compounded yearly rate; only meaningful over a month or more.
+        "cagr_pct": (growth ** (365.0 / days) - 1) * 100.0 if days >= 30 and growth > 0 else None,
+        "winning_trades": len(wins),
+        "losing_trades": len(losers),
+        "profit_factor": gross_win / abs(gross_loss) if gross_loss < 0 else None,
+        "avg_win": gross_win / len(wins) if wins else None,
+        "avg_loss": gross_loss / len(losers) if losers else None,
+        "largest_win": max((t.pnl for t in closed), default=None),
+        "largest_loss": min((t.pnl for t in closed), default=None),
+        "avg_hold_minutes": float(np.mean([(t.exit_time - t.entry_time) / 60_000 for t in trades])) if trades else None,
+        "streaks": _streaks([t.pnl for t in by_exit]),
+        "drawdown": _drawdown_periods(result.times, result.equity),
+        "risk_events": len(result.events),
         "period": {
             "start": _iso(result.times[0]) if len(result.times) else None,
             "end": _iso(result.times[-1]) if len(result.times) else None,

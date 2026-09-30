@@ -54,6 +54,53 @@ def _funding_path(source: str, symbol: str) -> Path:
     return DATA_DIR / "funding" / source / f"{symbol}.npz"
 
 
+def _index_path(source: str) -> Path:
+    return DATA_DIR / "klines" / source / "index.json"
+
+
+def load_index(source: str) -> Dict[str, Dict]:
+    """{symbol: {"first": ms, "last": ms, "months": {"2025-09": candles}}} --
+    what each cached file holds, readable without opening the files (a
+    year of one coin is ~25 MB)."""
+    import json
+    path = _index_path(source)
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _month_counts(open_times: np.ndarray) -> Dict[str, int]:
+    months = open_times.astype("datetime64[ms]").astype("datetime64[M]")
+    values, counts = np.unique(months, return_counts=True)
+    return {str(v)[:7]: int(c) for v, c in zip(values, counts)}
+
+
+def _write_index_entry(source: str, symbol: str, open_times: np.ndarray) -> Dict:
+    import json
+    index = load_index(source)
+    entry = {"first": int(open_times[0]), "last": int(open_times[-1]), "months": _month_counts(open_times)} \
+        if len(open_times) else {"first": None, "last": None, "months": {}}
+    index[symbol] = entry
+    path = _index_path(source)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(index), encoding="utf-8")
+    return entry
+
+
+def index_entry(source: str, symbol: str) -> Optional[Dict]:
+    """The coin's index entry, building it from the file the first time."""
+    entry = load_index(source).get(symbol)
+    if entry is None:
+        k = load_cached_klines(source, symbol)
+        if k is None:
+            return None
+        entry = _write_index_entry(source, symbol, k["open_time"])
+    return entry
+
+
 def load_cached_klines(source: str, symbol: str) -> Optional[Dict[str, np.ndarray]]:
     path = _kline_path(source, symbol)
     if not path.exists():
@@ -75,6 +122,7 @@ def save_klines(source: str, symbol: str, rows: Dict[str, np.ndarray]) -> None:
     path = _kline_path(source, symbol)
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(path, **{k: v[order][keep] for k, v in rows.items()})
+    _write_index_entry(source, symbol, times[keep])
 
 
 def load_cached_funding(source: str, symbol: str) -> Optional[Dict[str, np.ndarray]]:
@@ -372,14 +420,24 @@ def availability(symbols: Iterable[str], start_ms: int, end_ms: int, source: str
     expected = max(1, (end_ms - start_ms) // MINUTE_MS)
     out = []
     for symbol in symbols:
-        k = load_cached_klines(source, symbol)
-        t = k["open_time"] if k is not None else np.array([], dtype=np.int64)
-        inside = t[(t >= start_ms) & (t < end_ms)]
+        entry = index_entry(source, symbol) or {"first": None, "last": None, "months": {}}
+        counts = entry["months"]
+        # Candles inside the period: each month's count, prorated over the
+        # part of that month the data actually spans (first to last candle).
+        inside = 0.0
+        if entry["first"] is not None:
+            first, last = entry["first"], entry["last"] + MINUTE_MS
+            for m, a, b in months:
+                span_a, span_b = max(a, first), min(b, last)
+                if span_b <= span_a or not counts.get(m):
+                    continue
+                overlap = max(0, min(span_b, end_ms) - max(span_a, start_ms)) / (span_b - span_a)
+                inside += counts[m] * overlap
         out.append({
             "symbol": symbol,
-            "coverage": len(inside) / expected,
-            "first": int(t[0]) if len(t) else None,
-            "last": int(t[-1]) if len(t) else None,
-            "missing_months": [m for m, a, b in months if not ((t >= a) & (t < b)).any()],
+            "coverage": min(1.0, inside / expected),
+            "first": entry["first"],
+            "last": entry["last"],
+            "missing_months": [m for m, a, b in months if not counts.get(m)],
         })
     return out

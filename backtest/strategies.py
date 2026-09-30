@@ -139,8 +139,11 @@ class GoalHunterFastSource:
         self.leverage = leverage
         self.by_row: Dict[int, List[Candidate]] = {}
 
-    def prepare(self, bars: BarView, min_confidence: float, allow_shorts: bool, first_row: int) -> None:
+    def prepare(self, bars: BarView, min_confidence: float, allow_shorts: bool, first_row: int,
+                on_coin: Optional[Callable[[int], None]] = None) -> None:
         for j in range(bars.close.shape[1]):
+            if on_coin is not None:
+                on_coin(j)
             sig = compute_signals(bars.high[:, j], bars.low[:, j], bars.close[:, j], self.params, self.leverage)
             wanted = (sig.side != 0) & (sig.confidence >= min_confidence)
             if not allow_shorts:
@@ -201,7 +204,8 @@ class StrategyCodeSource:
         self.min_confidence, self.allow_shorts = 0.0, True
         self.bars: Optional[BarView] = None
 
-    def prepare(self, bars: BarView, min_confidence: float, allow_shorts: bool, first_row: int) -> None:
+    def prepare(self, bars: BarView, min_confidence: float, allow_shorts: bool, first_row: int,
+                on_coin: Optional[Callable[[int], None]] = None) -> None:
         self.bars, self.min_confidence, self.allow_shorts = bars, min_confidence, allow_shorts
 
     def candidates(self, row: int, bar_index: Optional[int], is_flat: Callable[[int], bool]) -> List[Candidate]:

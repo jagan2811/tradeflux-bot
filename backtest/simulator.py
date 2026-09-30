@@ -259,6 +259,7 @@ def simulate(
     initial_positions: Sequence[Trade] = (),
     progress: Optional[Callable[[int, int, int], None]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
+    on_stage: Optional[Callable[[str, Dict], None]] = None,
 ) -> BacktestResult:
     """
     Runs the portfolio from `start_ms` (earlier rows only warm up the
@@ -267,6 +268,9 @@ def simulate(
     start (live's book in a validation). `progress(done, total, trades)` is
     called every ~1% of the way; when `should_cancel()` turns true the run
     stops there, with status "cancelled" and open positions marked.
+    `on_stage(stage, detail)` reports the phases before that: "signals"
+    once per coin while a fast-path strategy's signals are computed, then
+    "simulating".
     """
     problems = config.validate()
     if problems:
@@ -291,7 +295,8 @@ def simulate(
     else:
         source = make_source(config.strategy_id, config.strategy_params, config.leverage, symbols, bot_config,
                              force_strategy_code=config.use_strategy_code)
-        source.prepare(bars, config.min_confidence, config.allow_shorts, first)
+        on_coin = (lambda j: on_stage("signals", {"coin": symbols[j], "index": j, "count": len(symbols)})) if on_stage else None
+        source.prepare(bars, config.min_confidence, config.allow_shorts, first, on_coin)
     code_driven = signals is None and not hasattr(source, "by_row")
 
     funding_at: Dict[int, List[Tuple[int, float]]] = {}
@@ -344,6 +349,8 @@ def simulate(
     def flat(j: int) -> bool:
         return j not in open_pos
 
+    if on_stage is not None:
+        on_stage("simulating", {"count": len(symbols)})
     last_row = first - 1
     # Warm-up rows feed a strategy's own code (its candle buffers) without trading.
     if code_driven:

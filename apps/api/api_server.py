@@ -42,10 +42,12 @@ from execution.brokers.binance_rest import BinanceRestClient
 from market_data.adapters.binance_symbol_validator import is_well_formed_symbol, symbol_exists_on_binance, get_live_price
 from core.ws_manager import manager
 from apps.api.dependencies import get_db_session, get_current_settings, verify_local_access, verify_api_key
+from apps.api.backtest_api import router as backtest_router
 
 logger = setup_logger("APIServer")
 
 app = FastAPI(title="Quant Nexus API", version="2.6.0")
+app.include_router(backtest_router)
 
 
 # Readable 422s: a request that fails validation (e.g. a bot saved with 25x
@@ -621,6 +623,19 @@ async def health_check(
                 last = f" (last heartbeat {_ago(age)} ago)" if age is not None else ""
                 problems.append({"key": name, "text": f"{label} isn't running{last}. {consequence}"})
 
+        # The backtest worker only matters when a backtest is waiting for it.
+        worker_age = heartbeat_ages.get("backtest_worker")
+        if worker_age is None or worker_age > _ENGINE_STALE_SECONDS:
+            try:
+                waiting = (await session.execute(text(
+                    "SELECT COUNT(*) FROM backtest_runs WHERE status IN ('queued', 'running')"
+                ))).scalar()
+            except Exception:
+                waiting = 0
+            if waiting:
+                problems.append({"key": "backtest_worker", "text": f"The backtest worker isn't running, so {waiting} "
+                                 f"backtest{'s are' if waiting != 1 else ' is'} waiting. Trading isn't affected."})
+
         engine_up = heartbeat_ages.get("trading_engine", 1e9) <= _ENGINE_STALE_SECONDS
         if engine_up and health is not None and (_age_seconds(health["updated_at"]) or 1e9) <= _ENGINE_STALE_SECONDS:
             stream_connected = health["user_stream_connected"]
@@ -646,6 +661,7 @@ async def health_check(
         "db_ok":                    db_ok,
         "engine_heartbeat_age":     heartbeat_ages.get("trading_engine"),
         "monitor_heartbeat_age":    heartbeat_ages.get("monitor_loop"),
+        "backtest_worker_heartbeat_age": heartbeat_ages.get("backtest_worker"),
         "user_stream_connected":    stream_connected,
         "reconcile_age_seconds":    reconcile_age,
         "problems":                 problems,
