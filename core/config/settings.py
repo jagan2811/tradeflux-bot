@@ -87,6 +87,12 @@ class Settings(BaseSettings):
     # after most open positions were sitting at a loss simultaneously.
     MIN_SIGNAL_CONFIDENCE: float = 0.80
 
+    # A signal whose candle closed longer ago than this is dropped instead of
+    # traded: prices have moved on since. Normally a signal is handled within
+    # a second or two of its candle closing; this only bites when signals
+    # back up (slow broker calls, a reconnect replaying messages).
+    STALE_SIGNAL_SECONDS: float = 20.0
+
     # --- Database Configuration (TimescaleDB / PostgreSQL) ------------------
     DB_HOST: str = "localhost"
     DB_PORT: int = 5432

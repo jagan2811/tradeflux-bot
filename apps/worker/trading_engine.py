@@ -374,6 +374,9 @@ class TradingEngine:
         # Every evaluated signal, batched into the `signals` table for the
         # Signal Analytics tab (database/signal_store.py).
         self.signal_recorder = SignalRecorder()
+        # Signals waiting for _signal_worker (see handle_message). Bounded so a
+        # stuck worker can't grow it without limit; a full queue drops with a reason.
+        self._signal_queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
 
         self._http_client: Optional[httpx.AsyncClient] = None
         self._last_tick_broadcast: Dict[str, float] = {}
@@ -1404,44 +1407,79 @@ class TradingEngine:
 
                     await self.aggregator.add_candle(candle_event)
                     signals = await self.feature_engine.process_candle(candle_event)
+                    # Handled by _signal_worker, not here: acting on a signal
+                    # awaits broker calls (up to a 10 s timeout), and this
+                    # handler is the market-data socket's only reader -- one
+                    # slow order used to hold up ticks and candles for every
+                    # coin.
                     for signal in signals:
-                        # Only risk capital on the signals the strategy is
-                        # most sure about -- low-confidence signals still
-                        # show up in the dashboard's signal feed (for
-                        # judging strategy hit-rate) but are not traded.
-                        # Raised after most concurrently-open positions
-                        # were sitting at a loss at once. Threshold is
-                        # live-adjustable from the dashboard's Risk tab --
-                        # see _poll_min_signal_confidence.
-                        traded = signal.confidence >= self.min_signal_confidence
-                        skip_reason = None
-                        if traded and signal.side == OrderSide.SELL and not self.allow_short_positions:
-                            # A SELL signal here always means "open a short"
-                            # -- submit_entry is only ever called for new
-                            # entries (gated on is_flat), never for closing
-                            # an existing long. Long-only until the Risk
-                            # tab's toggle turns shorts on.
-                            traded = False
-                            skip_reason = "short positions disabled"
-                        if traded:
-                            outcome = await self.order_manager.submit_entry(signal)
-                            if outcome is not None and outcome.client_order_id:
-                                self.signal_recorder.record(signal, "submitted", client_order_id=outcome.client_order_id)
-                            else:
-                                self.signal_recorder.record(signal, "blocked", skip_reason=outcome.blocked_reason if outcome else None)
-                        else:
-                            skip_reason = skip_reason or (
-                                f"confidence {signal.confidence:.0%} < "
-                                f"{self.min_signal_confidence:.0%} threshold"
-                            )
-                            logger.info(f"[SIGNAL SKIPPED] {signal.symbol} {signal.side.value} {skip_reason}")
-                            self.signal_recorder.record(signal, "skipped", skip_reason=skip_reason)
-                        await self._notify_signal(signal, traded)
+                        self._enqueue_signal(signal, candle_event.timestamp)
 
         except DataQualityError as e:
             logger.warning(f"Data quality check failed, message dropped: {e}")
         except Exception as e:
             logger.error(f"Error processing WS message: {e}")
+
+    # ------------------------------------------------------------------
+    # SIGNALS  (off the market-data socket -- see handle_message)
+    # ------------------------------------------------------------------
+    def _enqueue_signal(self, signal: SignalEvent, candle_closed_at) -> None:
+        try:
+            self._signal_queue.put_nowait((signal, candle_closed_at))
+        except asyncio.QueueFull:
+            logger.error(f"[SIGNAL DROPPED] {signal.symbol} ({signal.strategy_id}): signal queue full.")
+            self.signal_recorder.record(signal, "skipped", skip_reason="signal queue full")
+
+    async def _signal_worker(self) -> None:
+        """Acts on queued signals one at a time, in the order they arrived."""
+        while self.is_running:
+            signal, candle_closed_at = await self._signal_queue.get()
+            try:
+                await self._process_signal(signal, candle_closed_at)
+            except Exception as e:
+                logger.error(f"Signal handling failed for {signal.symbol} ({signal.strategy_id}): {e}")
+            finally:
+                self._signal_queue.task_done()
+
+    async def _process_signal(self, signal: SignalEvent, candle_closed_at) -> None:
+        # A signal from a candle that closed a while ago describes prices
+        # that have moved on -- drop it rather than enter at a stale level.
+        age = (utcnow() - candle_closed_at).total_seconds()
+        if age > settings.STALE_SIGNAL_SECONDS:
+            reason = f"stale: its candle closed {age:.0f}s ago"
+            logger.warning(f"[SIGNAL DROPPED] {signal.symbol} {signal.side.value} {reason}")
+            self.signal_recorder.record(signal, "skipped", skip_reason=reason)
+            return
+
+        # Only risk capital on the signals the strategy is most sure about --
+        # low-confidence signals still show up in the dashboard's signal feed
+        # (for judging strategy hit-rate) but are not traded. Raised after
+        # most concurrently-open positions were sitting at a loss at once.
+        # Threshold is live-adjustable from the dashboard's Risk tab -- see
+        # _poll_min_signal_confidence.
+        traded = signal.confidence >= self.min_signal_confidence
+        skip_reason = None
+        if traded and signal.side == OrderSide.SELL and not self.allow_short_positions:
+            # A SELL signal here always means "open a short" -- submit_entry
+            # is only ever called for new entries (gated on is_flat), never
+            # for closing an existing long. Long-only until the Risk tab's
+            # toggle turns shorts on.
+            traded = False
+            skip_reason = "short positions disabled"
+        if traded:
+            outcome = await self.order_manager.submit_entry(signal)
+            if outcome is not None and outcome.client_order_id:
+                self.signal_recorder.record(signal, "submitted", client_order_id=outcome.client_order_id)
+            else:
+                self.signal_recorder.record(signal, "blocked", skip_reason=outcome.blocked_reason if outcome else None)
+        else:
+            skip_reason = skip_reason or (
+                f"confidence {signal.confidence:.0%} < "
+                f"{self.min_signal_confidence:.0%} threshold"
+            )
+            logger.info(f"[SIGNAL SKIPPED] {signal.symbol} {signal.side.value} {skip_reason}")
+            self.signal_recorder.record(signal, "skipped", skip_reason=skip_reason)
+        await self._notify_signal(signal, traded)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -1507,6 +1545,7 @@ class TradingEngine:
         asyncio.create_task(self._periodic_naked_position_guard())  # ← re-arms a missing SL/TP leg (D11)
         asyncio.create_task(self._poll_custom_watchlist())   # ← bridges dashboard-added watchlist coins
         asyncio.create_task(self.signal_recorder.run())       # ← stores signals for Signal Analytics
+        asyncio.create_task(self._signal_worker())            # ← acts on signals off the market-data socket
 
         await self.ws_adapter.connect(self.handle_message)
 
