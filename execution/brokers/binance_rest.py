@@ -643,6 +643,13 @@ class BinanceRestClient:
         trades = await self._request("GET", "/fapi/v1/userTrades", params, retryable=True)
         return sorted(trades, key=lambda t: t["time"])
 
+    async def get_order_trades(self, symbol: str, order_id: str) -> List[dict]:
+        """This account's fills for one order (each with qty, price and
+        commission) -- how a fee is recovered for a fill the user-data
+        stream never delivered."""
+        params = {"symbol": symbol.upper(), "orderId": str(order_id), "limit": 1000}
+        return await self._request("GET", "/fapi/v1/userTrades", params, retryable=True)
+
     async def get_account_balance(self) -> list:
         return await self._request("GET", "/fapi/v2/balance", {}, retryable=True)
 

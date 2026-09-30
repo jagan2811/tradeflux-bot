@@ -2,6 +2,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -16,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import date, datetime, timedelta
 
-from core.time_utils import trading_day, utcnow
+from core.time_utils import to_epoch_ms, trading_day, utcnow
 
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
@@ -24,6 +25,7 @@ from core.config.settings import MAX_LEVERAGE, Settings, settings
 from core.logging import setup_logger
 from core.singleton_lock import register_pid, STALE_AFTER_SECONDS
 from analytics.trade_analytics import compute_trade_analytics
+from analytics.strategy_scorecard import compare_with_binance, compute_scorecard
 from analytics.portfolio_analytics import build_daily_series, compute_portfolio_analytics, ledger_value_at, mark_to_market
 from analytics.dashboard import summarize_holdings, summarize_monthly_pnl, summarize_pnl_composition
 from analytics.trade_history import fill_realized_pnl, summarize_fills
@@ -1767,6 +1769,137 @@ async def get_trade_analytics(
         "since": first_activity.isoformat() + "Z" if first_activity else None,
         "open_positions": open_count,
     }
+    return result
+
+@app.get("/api/strategy-scorecard")
+async def get_strategy_scorecard(
+    session: AsyncSession = Depends(get_db_session),
+    days: int | None = None,
+):
+    """
+    What each strategy has really made: trades closed in the last `days`
+    (omitted: since the first trade) plus every open position counted at
+    the last price as if closed now, and funding. How far each trade went
+    against its entry comes from the stored 1-minute candles. The numbers
+    are computed in analytics/strategy_scorecard.py.
+    """
+    cutoff = utcnow() - timedelta(days=days) if days else None
+    rows = (await session.execute(text("""
+        WITH p AS (
+            SELECT p.id, p.strategy_id, p.symbol, p.side::text AS side, p.size, p.avg_entry_price,
+                   p.status::text AS status, p.realized_pnl, p.commission_paid, p.opened_at, p.closed_at,
+                   COALESCE(bc.leverage, 5.0) AS leverage, lp.price AS mark
+            FROM positions p
+            LEFT JOIN bot_configs bc ON bc.bot_id = p.bot_id
+            LEFT JOIN live_prices lp ON lp.symbol = p.symbol
+            WHERE p.status = 'OPEN'
+               OR (p.status = 'CLOSED' AND (CAST(:cutoff AS TIMESTAMP) IS NULL OR p.closed_at >= :cutoff))
+        )
+        SELECT p.*, (
+            SELECT MIN(CASE WHEN p.side = 'LONG' THEN c.low / p.avg_entry_price - 1
+                            ELSE 1 - c.high / p.avg_entry_price END) * 100
+            FROM candlesticks c
+            WHERE c.symbol = p.symbol AND c.interval = '1m' AND p.avg_entry_price > 0
+              AND c.timestamp >= p.opened_at
+              AND c.timestamp <= COALESCE(p.closed_at, NOW() AT TIME ZONE 'UTC')
+        ) AS adverse_pct
+        FROM p
+    """), {"cutoff": cutoff})).mappings().fetchall()
+
+    funding_rows = (await session.execute(text("""
+        SELECT symbol, SUM(income) FROM funding_fee_events
+        WHERE income_time >= COALESCE(CAST(:cutoff AS TIMESTAMP), (SELECT MIN(opened_at) FROM positions))
+        GROUP BY symbol
+    """), {"cutoff": cutoff})).fetchall()
+
+    positions = [{
+        "strategy_id":     r["strategy_id"],
+        "symbol":          r["symbol"],
+        "side":            r["side"],
+        "size":            float(r["size"] or 0.0),
+        "entry":           float(r["avg_entry_price"] or 0.0),
+        "leverage":        float(r["leverage"]),
+        "status":          r["status"],
+        "realized_pnl":    float(r["realized_pnl"] or 0.0),
+        "commission_paid": float(r["commission_paid"] or 0.0),
+        "opened_at":       r["opened_at"],
+        "closed_at":       r["closed_at"],
+        "mark":            float(r["mark"]) if r["mark"] is not None else None,
+        "adverse_pct":     float(r["adverse_pct"]) if r["adverse_pct"] is not None else None,
+    } for r in rows]
+    result = compute_scorecard(positions, {sym: float(amount or 0.0) for sym, amount in funding_rows}, utcnow())
+    first = (await session.execute(text("SELECT MIN(opened_at) FROM positions"))).scalar()
+    result["meta"] = {"days": days, "since": first.isoformat() + "Z" if first else None}
+    return result
+
+
+# (monotonic time, result) of the last Binance comparison -- it costs ~100
+# request weight, so it's reused for this long by every caller.
+_BINANCE_CHECK_TTL_SECONDS = 120.0
+_binance_check_cache: Optional[tuple] = None
+
+
+async def _binance_income_total(income_type: str, start_ms: int) -> float:
+    total, start = 0.0, start_ms
+    while True:
+        page = await _rest_client.get_income_history(income_type=income_type, start_time_ms=start, limit=1000)
+        total += sum(float(r["income"]) for r in page)
+        if len(page) < 1000:
+            return total
+        start = int(page[-1]["time"]) + 1
+
+
+@app.get("/api/strategy-scorecard/binance-check")
+async def get_strategy_scorecard_binance_check(session: AsyncSession = Depends(get_db_session)):
+    """
+    Does the ledger match Binance? Since the first trade: realized P&L net
+    of every fee against Binance's REALIZED_PNL + COMMISSION income, and
+    funding against its FUNDING_FEE income -- the wallet balance's own
+    movements. Unrealized P&L is shown side by side (the ledger prices at
+    the last trade, Binance at the mark price, so it isn't judged).
+    """
+    global _binance_check_cache
+    if get_current_settings().TRADING_MODE != "live":
+        return {"available": False, "reason": "Paper mode has no Binance account to compare with."}
+    if _binance_check_cache and time.monotonic() - _binance_check_cache[0] < _BINANCE_CHECK_TTL_SECONDS:
+        return _binance_check_cache[1]
+
+    first = (await session.execute(text("SELECT MIN(opened_at) FROM positions"))).scalar()
+    if first is None:
+        return {"available": False, "reason": "No trades yet."}
+    # A minute early: an entry's fill is stamped a few ms before its position row.
+    start = first - timedelta(minutes=1)
+    ledger_row = (await session.execute(text("""
+        SELECT COALESCE(SUM(realized_pnl), 0) - COALESCE(SUM(commission_paid), 0) FROM positions WHERE opened_at >= :start
+    """), {"start": start})).scalar()
+    ledger_funding = (await session.execute(text(
+        "SELECT COALESCE(SUM(income), 0) FROM funding_fee_events WHERE income_time >= :start"
+    ), {"start": start})).scalar()
+    ledger_unrealized = (await session.execute(text("""
+        SELECT COALESCE(SUM((lp.price - p.avg_entry_price) * p.size * CASE WHEN p.side = 'LONG' THEN 1 ELSE -1 END), 0)
+        FROM positions p JOIN live_prices lp ON lp.symbol = p.symbol WHERE p.status = 'OPEN'
+    """))).scalar()
+
+    try:
+        start_ms = to_epoch_ms(start)
+        realized = await _binance_income_total("REALIZED_PNL", start_ms)
+        commission = await _binance_income_total("COMMISSION", start_ms)
+        funding = await _binance_income_total("FUNDING_FEE", start_ms)
+        unrealized = sum(float(p.get("unRealizedProfit", 0) or 0) for p in await _rest_client.get_positions())
+    except Exception as e:
+        logger.warning(f"Scorecard Binance check failed: {e}")
+        return {"available": False, "reason": "Binance couldn't be reached; try again in a minute."}
+
+    result = {
+        "available": True,
+        "since": start.isoformat() + "Z",
+        "checked_at": utcnow().isoformat() + "Z",
+        **compare_with_binance(
+            {"wallet": float(ledger_row), "funding": float(ledger_funding), "unrealized": float(ledger_unrealized)},
+            {"wallet": realized + commission, "funding": funding, "unrealized": unrealized},
+        ),
+    }
+    _binance_check_cache = (time.monotonic(), result)
     return result
 
 async def _load_ledger_events(session: AsyncSession) -> Optional[dict]:

@@ -900,6 +900,32 @@ class OrderManager:
         logger.warning(f"[FILL PRICE] {event.client_order_id} was reported without a price; using {price:g} from its trades.")
         return event.model_copy(update={"average_price": price})
 
+    async def _with_trade_fees(self, event: ExecutionReportEvent, order) -> ExecutionReportEvent:
+        """
+        The event with the fee Binance charged for this order (from its
+        trades) that isn't recorded yet, for a fill settled from the order's
+        status -- which carries no fee. Without this, every exit that filled
+        while the engine was down was booked fee-free (confirmed live: 53
+        take-profits, $7.62 of fees missing from the ledger). Unchanged if
+        the trades can't be fetched.
+        """
+        order_ids = {str(i) for i in (event.order_id, order.exchange_order_id) if i}
+        trades = []
+        for order_id in order_ids:
+            try:
+                trades = await self.broker.get_order_trades(event.symbol, order_id)
+            except Exception as e:
+                logger.warning(f"Couldn't look up the fee of {event.client_order_id} (order {order_id}): {e}")
+                continue
+            if trades:
+                break
+        fee = sum(float(t.get("commission", 0) or 0) for t in trades) - (order.commission_paid or 0.0)
+        update = {"commission_paid": round(fee, 10)} if fee > 0 else {}
+        qty = sum(float(t["qty"]) for t in trades)
+        if qty > 0 and not event.average_price:
+            update["average_price"] = sum(float(t["qty"]) * float(t["price"]) for t in trades) / qty
+        return event.model_copy(update=update) if update else event
+
     async def _book_entry_fill(self, session, order, event: ExecutionReportEvent, entry_fee: float):
         """
         Opens the position for a filled entry inside the caller's transaction
@@ -2307,6 +2333,8 @@ class OrderManager:
                 filled_quantity=float(broker_state.get("executedQty", 0) or 0),
                 average_price=float(broker_state.get("avgPrice", 0) or 0),
             )
+            if mapped_status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) and event.filled_quantity > 0:
+                event = await self._with_trade_fees(event, order)
             # allow_reconcile_reopen=True: this call has just positively
             # confirmed the broker's real state via get_order() above, so
             # if `order.status` was already terminal (a wrongly-EXPIRED/

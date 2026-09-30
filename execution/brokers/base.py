@@ -146,6 +146,16 @@ class BrokerClient(ABC):
         """
         return []
 
+    async def get_order_trades(self, symbol: str, order_id: str) -> List[Dict[str, Any]]:
+        """
+        This account's fills for one order, each carrying qty, price and
+        commission. OrderManager uses them to recover the fee of a fill it
+        settled from the order's status alone (the status carries no fee),
+        e.g. a take-profit that filled while the engine was down. Returns
+        [] here: paper fills always arrive with their fee.
+        """
+        return []
+
     async def get_min_notional(self, symbol: str) -> float:
         """
         The minimum tradable order notional for this symbol. Not abstract:

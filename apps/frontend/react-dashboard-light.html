@@ -7423,6 +7423,231 @@
             );
         };
 
+        // --- STRATEGY SCORECARD (Phase 4, batch 17) ---
+        // /api/strategy-scorecard counts every trade -- closed at its booked
+        // result, open at today's price as if closed now -- plus funding, so a
+        // take-profit-only strategy's losers can't hide in open positions.
+        // /api/strategy-scorecard/binance-check says whether the ledger's
+        // wallet movements match Binance's own income history.
+        const strategyLabel = (id) => (id || 'unknown').replace(/_V\d+$/, '').toLowerCase().split('_')
+            .map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+
+        const ScorecardBinanceCheck = ({ check }) => {
+            if (!check) return null;
+            if (!check.available) {
+                return <span className="text-[11px] text-slate-400 dark:text-zinc-500 shrink-0">{check.reason}</span>;
+            }
+            const detail = `Wallet: ledger ${fmtSignedUsd(check.ledger.wallet)} · Binance ${fmtSignedUsd(check.binance.wallet)}. `
+                + `Funding: ledger ${fmtSignedUsd(check.ledger.funding)} · Binance ${fmtSignedUsd(check.binance.funding)}.`;
+            if (check.matches) {
+                return (
+                    <span title={detail} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/20 text-[11px] font-bold text-emerald-700 dark:text-emerald-400 shrink-0">
+                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 13l4 4L19 7"/></svg>
+                        Matches Binance
+                    </span>
+                );
+            }
+            const gap = Math.abs(check.wallet_gap) > 0.5 ? check.wallet_gap : check.funding_gap;
+            return (
+                <span title={detail} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/20 text-[11px] font-bold text-amber-700 dark:text-amber-400 shrink-0">
+                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/></svg>
+                    Ledger is {fmtUsd2(Math.abs(gap))} off Binance
+                </span>
+            );
+        };
+
+        // Adverse-move bands' edges in % of price, matching ADVERSE_BANDS in
+        // analytics/strategy_scorecard.py.
+        const _ADVERSE_EDGES = [[0, 1], [1, 2], [2, 3], [3, 5], [5, null]];
+        const _SCORECARD_MIN_TRADES = 200;
+
+        const StrategyScorecard = ({ period }) => {
+            const [card, setCard] = useState(null);
+            const [check, setCheck] = useState(null);
+
+            useEffect(() => {
+                let cancelled = false;
+                const load = async () => {
+                    try {
+                        const qs = period === 'all' ? '' : `?days=${period}`;
+                        const res = await fetch(`http://localhost:8000/api/strategy-scorecard${qs}`);
+                        if (res.ok && !cancelled) setCard(await res.json());
+                    } catch (err) {
+                        console.error('Scorecard fetch error:', err);
+                    }
+                };
+                load();
+                const interval = setInterval(load, 30000);
+                return () => { cancelled = true; clearInterval(interval); };
+            }, [period]);
+
+            useEffect(() => {
+                let cancelled = false;
+                const load = async () => {
+                    try {
+                        const res = await fetch('http://localhost:8000/api/strategy-scorecard/binance-check');
+                        if (res.ok && !cancelled) setCheck(await res.json());
+                    } catch (err) {
+                        console.error('Scorecard Binance check error:', err);
+                    }
+                };
+                load();
+                const interval = setInterval(load, 120000);
+                return () => { cancelled = true; clearInterval(interval); };
+            }, []);
+
+            if (!card) return null;
+            const t = card.total;
+            if (!t.trades_counted && !t.open_trades) return null;
+
+            const since = card.meta.since && period === 'all'
+                ? new Date(card.meta.since).toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' })
+                : null;
+            const parts = [
+                { key: 'closed', label: 'Closed', value: t.closed_net, color: '#10b981' },
+                { key: 'open', label: "Open, at today's price", value: t.open_net, color: t.open_net >= 0 ? '#6ee7b7' : '#ef4444' },
+                { key: 'funding', label: 'Funding', value: t.funding, color: '#f59e0b' },
+            ];
+            const partsTotal = parts.reduce((sum, p) => sum + Math.abs(p.value), 0) || 1;
+
+            // Phase 4's bar for calling an edge: 200+ trades. Fewer, taken
+            // together in one market move, can show a range clear of zero by
+            // luck (the trades aren't independent -- the coins move together).
+            const ci = t.expectancy_ci;
+            const enoughTrades = t.trades_counted >= _SCORECARD_MIN_TRADES;
+            const ciRange = ci ? `95% range ${fmtSignedUsd(ci[0])} to ${fmtSignedUsd(ci[1])}` : null;
+            const ciNote = !ci ? 'needs 2+ trades'
+                : !enoughTrades ? `${ciRange} · ${t.trades_counted} of ${_SCORECARD_MIN_TRADES} trades needed to judge`
+                : ci[0] > 0 ? `${ciRange}: a real edge`
+                : ci[1] < 0 ? `${ciRange}: losing money`
+                : `${ciRange}: no proven edge yet`;
+            const ciTone = !ci || !enoughTrades ? 'text-slate-400 dark:text-zinc-600'
+                : ci[0] > 0 ? 'text-emerald-600 dark:text-emerald-400'
+                : ci[1] < 0 ? 'text-red-600 dark:text-red-400'
+                : 'text-amber-600 dark:text-amber-400';
+
+            const lev = t.leverage ? Math.round(t.leverage) : null;
+            const bandMax = Math.max(1, ...t.adverse.bands.map(b => b.closed + b.open));
+            const marginShare = ([lo, hi]) => {
+                if (!lev || hi == null) return '';
+                const a = Math.min(100, Math.round(lo * lev)), b = Math.min(100, Math.round(hi * lev));
+                return a === 0 ? `(<${b}%)` : `(${a}–${b}%)`;
+            };
+            const fmtDepth = (n) => n == null ? '—' : `${n.toFixed(1)}%`;
+
+            const tile = (label, value, note, noteClass = 'text-slate-400 dark:text-zinc-600') => (
+                <div className="rounded-xl bg-slate-50 dark:bg-zinc-800/50 p-4 min-w-0">
+                    <div className="text-[11px] font-bold text-slate-500 dark:text-zinc-400">{label}</div>
+                    <div className="text-xl font-black text-slate-900 dark:text-white number mt-1">{value}</div>
+                    <div className={`text-[11px] mt-1 ${noteClass}`}>{note}</div>
+                </div>
+            );
+
+            return (
+                <div className="panel rounded-2xl p-5">
+                    <AnalyticsPanelHeader
+                        icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 6l9-3 9 3M3 6l3 9a3 3 0 006 0L9 6M21 6l-3 9a3 3 0 01-6 0l3-9M12 3v18m-4 0h8"/>}
+                        title="Strategy Scorecard"
+                        subtitle="Every trade counted: open positions at today's price, plus funding"
+                        right={<ScorecardBinanceCheck check={check} />}
+                    />
+
+                    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                        <span className="text-xs font-bold text-slate-500 dark:text-zinc-400">Real net P&amp;L</span>
+                        <span className={`text-3xl font-black number ${pnlTone(t.net_total)}`}>{fmtSignedUsd(t.net_total)}</span>
+                        <span className="text-xs text-slate-400 dark:text-zinc-500">
+                            {since ? `since ${since} · ` : ''}{t.closed_trades} closed + {t.open_trades} open
+                            {t.open_unpriced ? ` · ${t.open_unpriced} open without a price, not counted` : ''}
+                        </span>
+                    </div>
+                    <div className="flex h-2.5 rounded-full overflow-hidden mt-3 bg-slate-100 dark:bg-zinc-800">
+                        {parts.map(p => <div key={p.key} style={{ width: `${Math.abs(p.value) / partsTotal * 100}%`, backgroundColor: p.color }}></div>)}
+                    </div>
+                    <div className="flex flex-wrap gap-x-5 gap-y-1 mt-2 text-xs">
+                        {parts.map(p => (
+                            <span key={p.key} className="flex items-center gap-1.5 text-slate-500 dark:text-zinc-400">
+                                <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: p.color }}></span>
+                                {p.label} <strong className={`number ${pnlTone(p.value)}`}>{fmtSignedUsd(p.value)}</strong>
+                            </span>
+                        ))}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 mt-5">
+                        {tile('Win rate',
+                            t.win_rate_now != null ? `${t.win_rate_now.toFixed(1)}%` : '—',
+                            `all trades now · closed only ${t.closed_win_rate != null ? `${t.closed_win_rate.toFixed(1)}%` : '—'}`)}
+                        {tile('Expectancy',
+                            <span className={pnlTone(t.expectancy)}>{fmtSignedUsd(t.expectancy)}<span className="text-xs font-bold text-slate-400 dark:text-zinc-500"> / trade</span></span>,
+                            ciNote, ciTone)}
+                        {tile('Time to target',
+                            fmtHoldTime(t.time_to_target.median_seconds),
+                            t.time_to_target.p90_seconds != null ? `median · 9 in 10 within ${fmtHoldTime(t.time_to_target.p90_seconds)}` : 'median, winning trades')}
+                        {tile('Margin in losers',
+                            <>{fmtUsdPlain(t.margin_in_losers)}<span className="text-xs font-bold text-slate-400 dark:text-zinc-500"> of {fmtUsdPlain(t.margin_open)}</span></>,
+                            `${t.open_over_24h} position${t.open_over_24h === 1 ? '' : 's'} open over 24h`)}
+                    </div>
+
+                    <div className="mt-6">
+                        <div className="text-xs font-bold text-slate-900 dark:text-white">How far trades went against you</div>
+                        <div className="text-[11px] text-slate-400 dark:text-zinc-500 mt-0.5 mb-3">
+                            Worst move below entry while held, from 1-minute candles
+                            {lev ? ` · in brackets, share of margin at ${lev}x (${+(100 / lev).toFixed(1)}% of price is the whole margin)` : ''}
+                        </div>
+                        <div className="grid gap-x-3 gap-y-2 items-center text-xs" style={{ gridTemplateColumns: 'minmax(0, 9rem) minmax(0, 1fr) 4.5rem' }}>
+                            {t.adverse.bands.map((b, i) => (
+                                <React.Fragment key={b.label}>
+                                    <span className="text-slate-500 dark:text-zinc-400 truncate">
+                                        {b.label} <span className="text-slate-400 dark:text-zinc-600">{marginShare(_ADVERSE_EDGES[i])}</span>
+                                    </span>
+                                    <div className="flex h-3.5 rounded overflow-hidden">
+                                        {b.closed > 0 && <div className="bg-emerald-400/80 dark:bg-emerald-500/70" style={{ width: `${b.closed / bandMax * 100}%` }}></div>}
+                                        {b.open > 0 && <div className="bg-red-400/80 dark:bg-red-500/70" style={{ width: `${b.open / bandMax * 100}%` }}></div>}
+                                    </div>
+                                    <span className="text-right number text-slate-600 dark:text-zinc-300">{b.closed} · {b.open}</span>
+                                </React.Fragment>
+                            ))}
+                        </div>
+                        <div className="flex flex-wrap gap-x-5 gap-y-1 mt-3 text-[11px] text-slate-500 dark:text-zinc-400">
+                            <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-emerald-400/80"></span>
+                                closed (avg {fmtDepth(t.adverse.avg_closed_pct)}, worst {fmtDepth(t.adverse.worst_closed_pct)})</span>
+                            <span className="flex items-center gap-1.5"><span className="w-2.5 h-2.5 rounded-sm bg-red-400/80"></span>
+                                still open (worst {fmtDepth(t.adverse.worst_open_pct)})</span>
+                        </div>
+                    </div>
+
+                    <div className="overflow-x-auto no-scrollbar mt-6">
+                        <table className="w-full min-w-[560px] text-xs">
+                            <thead>
+                                <tr className="text-slate-400 dark:text-zinc-500 text-left">
+                                    <th className="font-bold py-2">Strategy</th>
+                                    <th className="font-bold py-2 text-right">Trades</th>
+                                    <th className="font-bold py-2 text-right">Closed</th>
+                                    <th className="font-bold py-2 text-right">Open</th>
+                                    <th className="font-bold py-2 text-right">Funding</th>
+                                    <th className="font-bold py-2 text-right">Net</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {card.strategies.map(s => (
+                                    <tr key={s.strategy_id} className="border-t border-slate-100 dark:border-zinc-800/80">
+                                        <td className="py-2.5 font-bold text-slate-900 dark:text-white">
+                                            {strategyLabel(s.strategy_id)}
+                                            {s.leverage ? <span className="text-slate-400 dark:text-zinc-500 font-normal"> · {Math.round(s.leverage)}x</span> : null}
+                                        </td>
+                                        <td className="py-2.5 text-right number text-slate-600 dark:text-zinc-300">{s.closed_trades} + {s.open_trades}</td>
+                                        <td className={`py-2.5 text-right number ${pnlTone(s.closed_net)}`}>{fmtSignedUsd(s.closed_net)}</td>
+                                        <td className={`py-2.5 text-right number ${pnlTone(s.open_net)}`}>{fmtSignedUsd(s.open_net)}</td>
+                                        <td className={`py-2.5 text-right number ${pnlTone(s.funding)}`}>{fmtSignedUsd(s.funding)}</td>
+                                        <td className={`py-2.5 text-right number font-bold ${pnlTone(s.net_total)}`}>{fmtSignedUsd(s.net_total)}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            );
+        };
+
         const TabAnalytics = ({ showToast }) => {
             const { BarChart, Bar, Cell, LabelList, ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine } = window.Recharts;
             const [period, setPeriod] = useState('all');
@@ -7556,12 +7781,14 @@
                         </div>
                     </div>
 
+                    <StrategyScorecard period={period} />
+
                     <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-5">
                         {kpiCard('Win Rate',
                             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 21a9 9 0 100-18 9 9 0 000 18zm0-4a5 5 0 100-10 5 5 0 000 10zm0-4a1 1 0 100-2 1 1 0 000 2z"/>,
                             s.win_rate != null ? `${s.win_rate.toFixed(1)}%` : '—',
                             `${s.wins} wins · ${s.losses} losses`,
-                            meta.open_positions ? `${meta.open_positions} positions still open, not counted` : 'Closed positions only',
+                            meta.open_positions ? `Closed trades only · ${meta.open_positions} open ones are in the scorecard above` : 'Closed positions only',
                             <div className="h-1.5 rounded-full bg-red-500/80 overflow-hidden mt-3">
                                 <div className="h-full bg-emerald-500 rounded-full" style={{ width: `${s.win_rate ?? 0}%` }}></div>
                             </div>
