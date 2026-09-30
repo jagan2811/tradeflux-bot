@@ -547,7 +547,7 @@
         };
 
         // --- HEADER W/ THEME TOGGLE ---
-        const Header = ({ onKillModalOpen, onOpenMobileMenu, theme, toggleTheme, logs, unreadAlerts, onClearUnread, onViewAllLogs, killSwitchActive, tradingMode, marketDataAgeSeconds, latencyMs }) => {
+        const Header = ({ onKillModalOpen, onOpenMobileMenu, theme, toggleTheme, logs, unreadAlerts, onClearUnread, onViewAllLogs, killSwitchActive, tradingMode, marketDataAgeSeconds, latencyMs, healthProblems, apiReachable, healthCheckedAt }) => {
             // Past this many seconds since the last tick, treat market
             // data as stale enough to call out -- comfortably above the
             // WS adapters' own 5s reconnect-retry cadence, so a single
@@ -558,6 +558,25 @@
                 const timer = setInterval(() => setTime(new Date().toLocaleTimeString('en-GB', { hour12: false, timeZone: 'UTC' })), 1000);
                 return () => clearInterval(timer);
             }, []);
+
+            // System health (/api/health "problems"). The list opens as a fixed
+            // panel under the pill: the header's left group clips overflow.
+            const [healthOpenAt, setHealthOpenAt] = useState(null);
+            useEffect(() => {
+                if (!healthOpenAt) return;
+                const close = (e) => { if (e.type === 'click' || e.key === 'Escape') setHealthOpenAt(null); };
+                window.addEventListener('click', close);
+                window.addEventListener('keydown', close);
+                return () => { window.removeEventListener('click', close); window.removeEventListener('keydown', close); };
+            }, [healthOpenAt]);
+            const problems = healthProblems || [];
+            const toggleHealth = (e) => {
+                e.stopPropagation();
+                if (healthOpenAt) { setHealthOpenAt(null); return; }
+                const rect = e.currentTarget.getBoundingClientRect();
+                setHealthOpenAt({ left: Math.max(8, Math.min(rect.left, window.innerWidth - 420)), top: rect.bottom + 8 });
+            };
+            const checkedAgo = healthCheckedAt ? Math.max(0, Math.round((Date.now() - healthCheckedAt) / 1000)) : null;
 
             return (
                 <header className="sticky top-0 z-10 border-b border-slate-200 dark:border-zinc-800/60 bg-white/80 dark:bg-zinc-950/50 backdrop-blur-xl h-16 flex items-center shrink-0">
@@ -572,7 +591,33 @@
                                 <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h16M4 12h16M4 18h16" /></svg>
                             </button>
                             <span className={`hidden sm:inline-block status-badge border whitespace-nowrap shrink-0 ${tradingMode === 'live' ? 'bg-red-100 dark:bg-red-500/10 text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/25' : 'bg-blue-100 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-200 dark:border-blue-500/25'}`}>{tradingMode === 'live' ? 'LIVE TRADING' : 'PAPER TRADING'}</span>
-                            <span className="status-badge bg-emerald-100 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/25 sm:ml-2 flex items-center gap-1.5 shrink-0 whitespace-nowrap"><span className="w-1.5 h-1.5 rounded-full bg-emerald-500 live-dot" title="API connected"></span> <span className="hidden lg:inline">API CONNECTED</span></span>
+                            {!apiReachable ? (
+                                <span title="The dashboard can't reach the bot's API" className="status-badge bg-red-100 dark:bg-red-500/10 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-500/25 sm:ml-2 flex items-center gap-1.5 shrink-0 whitespace-nowrap">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-red-500"></span> <span className="hidden lg:inline">API OFFLINE</span>
+                                </span>
+                            ) : problems.length > 0 ? (
+                                <button type="button" onClick={toggleHealth} aria-expanded={!!healthOpenAt} title="Show what's wrong"
+                                    className="status-badge bg-red-100 dark:bg-red-500/10 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-500/25 hover:bg-red-200 dark:hover:bg-red-500/20 sm:ml-2 flex items-center gap-1.5 shrink-0 whitespace-nowrap cursor-pointer">
+                                    <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+                                    <span>{problems.length} PROBLEM{problems.length === 1 ? '' : 'S'}</span>
+                                </button>
+                            ) : (
+                                <span title="Database, engine, monitor, Binance fill stream and reconciliation are all healthy" className="status-badge bg-emerald-100 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/25 sm:ml-2 flex items-center gap-1.5 shrink-0 whitespace-nowrap">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 live-dot"></span> <span className="hidden lg:inline">ALL SYSTEMS OK</span>
+                                </span>
+                            )}
+                            {healthOpenAt && problems.length > 0 && (
+                                <div role="dialog" aria-label="System health" onClick={e => e.stopPropagation()} style={{ left: healthOpenAt.left, top: healthOpenAt.top }}
+                                    className="fixed z-[60] w-[min(400px,calc(100vw-16px))] rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-2xl p-3">
+                                    <p className="text-xs font-bold text-slate-900 dark:text-white mb-1">System health</p>
+                                    {problems.map(pr => (
+                                        <div key={pr.key} className="flex items-start gap-2 py-2 border-t border-slate-100 dark:border-zinc-800 text-xs text-slate-700 dark:text-zinc-300 whitespace-normal">
+                                            <EmergencyStepIcon state="fail" /><span>{pr.text}</span>
+                                        </div>
+                                    ))}
+                                    <p className="text-[11px] text-slate-400 dark:text-zinc-500 mt-1">{checkedAgo !== null ? `Checked ${checkedAgo}s ago · ` : ''}refreshes every 10s</p>
+                                </div>
+                            )}
                             {isMarketDataStale && (
                                 <span
                                     title={marketDataAgeSeconds === null ? 'No market-data tick has arrived yet' : `Last price tick was ${Math.round(marketDataAgeSeconds)}s ago`}
@@ -8835,6 +8880,29 @@
             );
         };
 
+        // --- SYSTEM HEALTH BANNER ---
+        // Shown on every page while the bot can't trade at all: the API is
+        // unreachable, or /api/health reports the database or the trading
+        // engine down. Lesser problems only turn the header pill red.
+        const SystemHealthBanner = ({ problems, apiReachable }) => {
+            const blocking = (problems || []).filter(p => p.key === 'database' || p.key === 'trading_engine');
+            if (apiReachable && blocking.length === 0) return null;
+            const lines = apiReachable ? blocking.map(p => p.text)
+                : ["The dashboard can't reach the bot's API, so it can't tell whether the bot is running. Check that the Nexus Trading Bot supervisor is running."];
+            return (
+                <div className="px-4 lg:px-6 pt-4">
+                    <div className="max-w-[1600px] mx-auto rounded-xl border border-red-200 dark:border-red-500/30 bg-white dark:bg-zinc-950 px-4 py-3">
+                        <p className="flex items-center gap-2 text-sm font-bold text-red-600 dark:text-red-400">
+                            <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 10h6v4H9z"/></svg>
+                            The bot isn't trading right now
+                        </p>
+                        {lines.map((line, i) => <p key={i} className="text-sm text-slate-700 dark:text-zinc-300 mt-1">{line}</p>)}
+                        <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1.5">Your open positions keep their take-profits on Binance meanwhile.</p>
+                    </div>
+                </div>
+            );
+        };
+
         const App = () => {
             const [activeTab, setActiveTab] = useState('Dashboard');
             // null | 'stop' | 'close' | 'resume' -- see EmergencyDialog.
@@ -8882,6 +8950,10 @@
             // reuses the SAME poll those already-live indicators come from
             // rather than adding a second one just to measure timing.
             const [latencyMs, setLatencyMs] = useState(null);
+            // System health from the same poll (see /api/health's "problems").
+            const [healthProblems, setHealthProblems] = useState([]);
+            const [apiReachable, setApiReachable] = useState(true);
+            const [healthCheckedAt, setHealthCheckedAt] = useState(null);
             const refreshKillSwitchState = async () => {
                 const startedAt = performance.now();
                 try {
@@ -8894,9 +8966,15 @@
                         setMarketDataAgeSeconds(
                             typeof data.market_data_age_seconds === 'number' ? data.market_data_age_seconds : null
                         );
+                        setHealthProblems(Array.isArray(data.problems) ? data.problems : []);
+                        setApiReachable(true);
+                        setHealthCheckedAt(Date.now());
+                    } else {
+                        setApiReachable(false);
                     }
                 } catch (err) {
                     console.error('Health check error:', err);
+                    setApiReachable(false);
                 }
             };
             useEffect(() => {
@@ -9075,7 +9153,11 @@
                             tradingMode={tradingMode}
                             marketDataAgeSeconds={marketDataAgeSeconds}
                             latencyMs={latencyMs}
+                            healthProblems={healthProblems}
+                            apiReachable={apiReachable}
+                            healthCheckedAt={healthCheckedAt}
                         />
+                        <SystemHealthBanner problems={healthProblems} apiReachable={apiReachable} />
                         <EmergencyBanner
                             active={killSwitchActive}
                             refreshKey={emergencyRefreshKey}

@@ -129,6 +129,11 @@ class OrderManager:
         # Set by the engine while it may not be the only instance (its lock
         # lease lapsed, or another instance took it) -- entries are refused.
         self.entries_paused_reason: Optional[str] = None
+        # Set by TradingEngine._check_account_modes: a Binance account setting
+        # that makes every entry unsafe (hedge mode), and per-coin ones
+        # (isolated margin) -- see _entry_block_reason and submit_entry.
+        self.account_block_reason: Optional[str] = None
+        self.blocked_symbols: Dict[str, str] = {}
 
     async def _get_daily_equity_baseline(self) -> float:
         """
@@ -234,6 +239,9 @@ class OrderManager:
             if not self.position_store.is_flat(bot_id, symbol):
                 logger.debug(f"[{signal.strategy_id}] {symbol}: bot {bot_id} already holds a position; entry ignored.")
                 return EntryOutcome(blocked_reason="bot already has a position or pending entry")
+            if symbol in self.blocked_symbols:
+                logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): {self.blocked_symbols[symbol]}.")
+                return EntryOutcome(blocked_reason=self.blocked_symbols[symbol])
             if symbol in self.position_store.external_positions:
                 # Binance nets everything on a coin into one position (one-way
                 # mode): an entry here would merge into a position the bot
@@ -327,6 +335,8 @@ class OrderManager:
         up yet; an unreadable flag blocks the entry (fail closed)."""
         if self.entries_paused_reason:
             return self.entries_paused_reason
+        if self.account_block_reason:
+            return self.account_block_reason
         if self.risk_manager.kill_switch.is_active:
             return "emergency stop active"
         try:

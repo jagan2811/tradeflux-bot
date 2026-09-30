@@ -125,6 +125,14 @@ class BrokerClient(ABC):
         """
         return []
 
+    async def get_account_modes(self):
+        """
+        (hedge mode on?, {symbol: margin type}) from the exchange, for
+        TradingEngine._check_account_modes. None here: the paper broker has
+        no account settings to get wrong.
+        """
+        return None
+
     async def get_account_trades(self, symbol: str, start_time_ms: int) -> List[Dict[str, Any]]:
         """
         This account's own fills for `symbol` since start_time_ms, oldest

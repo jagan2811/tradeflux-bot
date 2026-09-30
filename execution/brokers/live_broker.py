@@ -108,3 +108,6 @@ class LiveBrokerClient(BrokerClient):
 
     async def get_account_trades(self, symbol: str, start_time_ms: int) -> List[Dict[str, Any]]:
         return await self.rest.get_account_trades(symbol, start_time_ms)
+
+    async def get_account_modes(self):
+        return await self.rest.get_account_modes()

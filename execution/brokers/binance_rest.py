@@ -4,7 +4,7 @@ import hashlib
 import math
 import time
 from urllib.parse import urlencode
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 import httpx
 from core.config.settings import settings
@@ -588,6 +588,13 @@ class BinanceRestClient:
 
     async def get_positions(self) -> List[dict]:
         return await self._request("GET", "/fapi/v2/positionRisk", {}, retryable=True)
+
+    async def get_account_modes(self) -> Tuple[bool, Dict[str, str]]:
+        """(hedge mode on?, {symbol: "cross" | "isolated"}) -- the account
+        settings the bot's order placement and risk math assume."""
+        dual = await self._request("GET", "/fapi/v1/positionSide/dual", {}, retryable=True)
+        risk = await self.get_positions()
+        return bool(dual.get("dualSidePosition")), {p["symbol"]: p.get("marginType", "") for p in risk}
 
     async def get_account_trades(self, symbol: str, start_time_ms: int) -> List[dict]:
         """This account's fills for `symbol` since start_time_ms (Binance

@@ -552,13 +552,26 @@ async def startup_event():
             logger.warning(f"Could not initialise system_flags/system_settings/bot_status rows: {e}")
 
 # --- EXTERNAL API ROUTES (used by the React dashboard) ---
+def _ago(seconds: float) -> str:
+    return f"{seconds:.0f}s" if seconds < 90 else f"{seconds / 60:.0f} min" if seconds < 5400 else f"{seconds / 3600:.1f} h"
+
+
 @app.get("/api/health")
 async def health_check(
     session: AsyncSession = Depends(get_db_session),
     cfg:     Settings     = Depends(get_current_settings),
 ):
+    """
+    The header's status: flags, market data age, and `problems` -- one
+    plain-language line for everything that stops the bot trading (or
+    trading safely): database, engine and monitor heartbeats, the Binance
+    fill stream, reconciliation, and account settings. The header turns red
+    while the list isn't empty.
+    """
     db_flag = False
     position_mismatch = False
+    problems: list[dict] = []
+    db_ok = True
     try:
         result = await session.execute(
             text("SELECT key, value FROM system_flags WHERE key IN ('kill_switch_active', 'position_mismatch_detected')")
@@ -566,27 +579,73 @@ async def health_check(
         flags = {row[0]: bool(row[1]) for row in result.fetchall()}
         db_flag = flags.get("kill_switch_active", db_flag)
         position_mismatch = flags.get("position_mismatch_detected", False)
-    except Exception:
-        pass
+    except Exception as e:
+        db_ok = False
+        logger.error(f"Health check: database unreachable: {e}")
+        problems.append({"key": "database", "text": "The database isn't reachable. The bot can't trade until it's back (is Docker running?)."})
 
     # None (no tick ever recorded) is reported as-is rather than
     # collapsed to 0/omitted -- the dashboard treats that the same as a
     # very stale reading (nothing to trust yet), not as "just started
     # ticking a moment ago".
     market_data_age_seconds = None
-    try:
-        market_data_age_seconds = await TradingRepository(session).get_market_data_age_seconds()
-    except Exception as e:
-        logger.error(f"Failed to compute market data age: {e}")
+    heartbeat_ages: dict = {}
+    uptimes: dict = {}
+    stream_connected = None
+    reconcile_age = None
+    if db_ok:
+        try:
+            market_data_age_seconds = await TradingRepository(session).get_market_data_age_seconds()
+            heartbeat_rows = (await session.execute(text(
+                "SELECT process_name, EXTRACT(EPOCH FROM (NOW() - updated_at)), EXTRACT(EPOCH FROM (NOW() - started_at)) "
+                "FROM process_heartbeats"
+            ))).fetchall()
+            heartbeat_ages = {r[0]: float(r[1]) for r in heartbeat_rows}
+            uptimes = {r[0]: float(r[2]) for r in heartbeat_rows if r[2] is not None}
+            health = (await session.execute(text(
+                "SELECT user_stream_connected, last_broker_reconcile_at, account_problems, updated_at FROM engine_health WHERE id = 1"
+            ))).mappings().fetchone()
+        except Exception as e:
+            logger.error(f"Health check failed to read process health: {e}")
+            health = None
+
+        for name, label, consequence in (
+            ("trading_engine", "The trading engine", "No trades are being opened or managed."),
+            ("monitor_loop", "The monitor", "The daily loss limit isn't being checked."),
+        ):
+            age = heartbeat_ages.get(name)
+            if age is None or age > _ENGINE_STALE_SECONDS:
+                last = f" (last heartbeat {_ago(age)} ago)" if age is not None else ""
+                problems.append({"key": name, "text": f"{label} isn't running{last}. {consequence}"})
+
+        engine_up = heartbeat_ages.get("trading_engine", 1e9) <= _ENGINE_STALE_SECONDS
+        if engine_up and health is not None and (_age_seconds(health["updated_at"]) or 1e9) <= _ENGINE_STALE_SECONDS:
+            stream_connected = health["user_stream_connected"]
+            if stream_connected is False:
+                problems.append({"key": "user_stream", "text": "The Binance fill stream is disconnected. Fills are only picked up by reconciliation until it reconnects."})
+            reconcile_age = _age_seconds(health["last_broker_reconcile_at"])
+            # A just-started engine hasn't reconciled yet (warm-up, then its
+            # first pass 30 s later) -- not a problem until that's overdue.
+            starting_up = reconcile_age is None and uptimes.get("trading_engine", 0) < _ENGINE_STARTUP_GRACE_SECONDS
+            if not starting_up and (reconcile_age is None or reconcile_age > _RECONCILE_STALE_SECONDS):
+                when = f"for {_ago(reconcile_age)}" if reconcile_age is not None else "since the engine started"
+                problems.append({"key": "reconcile", "text": f"Orders haven't been reconciled with Binance {when}."})
+            problems.extend(health["account_problems"] or [])
 
     return {
-        "status":                   "ok",
+        "status":                   "ok" if not problems else "degraded",
         "kill_switch_active":       db_flag,
         "position_mismatch_active": position_mismatch,
         "version":                  app.version,
         "trading_mode":             cfg.TRADING_MODE,
         "environment":              "testnet" if cfg.BINANCE_TESTNET else "production",
         "market_data_age_seconds":  market_data_age_seconds,
+        "db_ok":                    db_ok,
+        "engine_heartbeat_age":     heartbeat_ages.get("trading_engine"),
+        "monitor_heartbeat_age":    heartbeat_ages.get("monitor_loop"),
+        "user_stream_connected":    stream_connected,
+        "reconcile_age_seconds":    reconcile_age,
+        "problems":                 problems,
     }
 
 @app.get("/api/bots")
@@ -2639,6 +2698,8 @@ async def trigger_close_all(
 
 _ENGINE_STALE_SECONDS = 30
 _RECONCILE_STALE_SECONDS = 120
+# Warm-up (~60 s) plus the first broker reconcile (30 s after it) plus margin.
+_ENGINE_STARTUP_GRACE_SECONDS = 180
 
 
 def _age_seconds(ts) -> Optional[float]:

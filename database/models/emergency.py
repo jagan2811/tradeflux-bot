@@ -40,4 +40,7 @@ class EngineHealth(Base):
     instance_id = Column(String(36), nullable=False)
     user_stream_connected = Column(Boolean, nullable=True)
     last_broker_reconcile_at = Column(DateTime, nullable=True)
+    # [{"key", "text"}] -- Binance account settings the bot can't trade with
+    # (TradingEngine._check_account_modes). Empty when all is well.
+    account_problems = Column(JSONB, nullable=False, default=list)
     updated_at = Column(DateTime, nullable=False, default=utcnow)

@@ -389,6 +389,8 @@ class TradingEngine:
         # symbol -> consecutive position checks it was seen untracked on
         # Binance (see _check_untracked_positions).
         self._untracked_streaks: Dict[str, int] = {}
+        # Binance account settings the bot can't trade with -- see _check_account_modes.
+        self._account_problems: List[dict] = []
 
         # Dashboard-adjustable, polled from system_settings (see
         # _poll_min_signal_confidence) so moving the Risk tab's slider
@@ -572,6 +574,54 @@ class TradingEngine:
             text_ += f" and {stop_losses} stop-loss(es)"
         return emergency_events.step("positions", "ok", text_ + " resting on Binance")
 
+    # How often the Binance account's position mode and margin types are
+    # re-checked (they only change if someone changes them on Binance).
+    _ACCOUNT_CHECK_SECONDS = 600
+
+    async def _check_account_modes(self) -> None:
+        """
+        The bot places orders without a positionSide (one-way mode) and its
+        risk math assumes cross margin (M9 in the 2026-09-29 audit). Hedge
+        mode would make every order fail, so all entries pause; isolated
+        margin on a bot's coin pauses entries on that coin. Nothing is
+        changed on the account -- that's the owner's call -- but the problem
+        is alerted and shown on the dashboard until it's fixed.
+        """
+        try:
+            modes = await self.broker.get_account_modes()
+        except Exception as e:
+            logger.warning(f"Couldn't check the Binance account's position/margin mode: {e}")
+            return
+        if modes is None:
+            return                                          # paper mode
+        hedge, margin_types = modes
+        problems = []
+        if hedge:
+            reason = "Binance account is in hedge mode (the bot needs one-way mode)"
+            self.order_manager.account_block_reason = reason
+            problems.append({"key": "hedge_mode", "text": f"{reason}. New entries are paused until it's switched back."})
+        else:
+            self.order_manager.account_block_reason = None
+        bot_symbols = {s.symbol for s in self.active_strategies}
+        isolated = sorted(s for s in bot_symbols if margin_types.get(s, "").lower() == "isolated")
+        self.order_manager.blocked_symbols = {s: "isolated margin on this coin (the bot needs cross margin)" for s in isolated}
+        if isolated:
+            problems.append({"key": "isolated_margin",
+                             "text": f"Isolated margin on {', '.join(isolated)} -- the bot needs cross margin. "
+                                     f"New entries on {'this coin' if len(isolated) == 1 else 'these coins'} are paused."})
+
+        new_keys = {p["text"] for p in problems} - {p["text"] for p in self._account_problems}
+        self._account_problems = problems
+        for problem in problems:
+            if problem["text"] in new_keys:
+                logger.critical(f"[ACCOUNT] {problem['text']}")
+                await send_alert("Binance account setting blocks trading", problem["text"])
+
+    async def _poll_account_modes(self) -> None:
+        while self.is_running:
+            await asyncio.sleep(self._ACCOUNT_CHECK_SECONDS)
+            await self._check_account_modes()
+
     async def _publish_engine_health(self) -> None:
         """Refreshes engine_health for the dashboard's Resume check."""
         while self.is_running:
@@ -579,17 +629,20 @@ class TradingEngine:
                 user_stream = getattr(self.broker, "user_stream", None)
                 async with AsyncSessionLocal() as session:
                     await session.execute(text("""
-                        INSERT INTO engine_health (id, instance_id, user_stream_connected, last_broker_reconcile_at, updated_at)
-                        VALUES (1, :instance, :connected, :reconciled, :now)
+                        INSERT INTO engine_health (id, instance_id, user_stream_connected, last_broker_reconcile_at,
+                                                   account_problems, updated_at)
+                        VALUES (1, :instance, :connected, :reconciled, CAST(:problems AS JSONB), :now)
                         ON CONFLICT (id) DO UPDATE SET
                             instance_id = EXCLUDED.instance_id,
                             user_stream_connected = EXCLUDED.user_stream_connected,
                             last_broker_reconcile_at = EXCLUDED.last_broker_reconcile_at,
+                            account_problems = EXCLUDED.account_problems,
                             updated_at = EXCLUDED.updated_at
                     """), {
                         "instance": self._singleton_instance_id,
                         "connected": user_stream.connected if user_stream is not None else None,
                         "reconciled": self.order_manager.last_broker_reconcile_at,
+                        "problems": json.dumps(self._account_problems),
                         "now": utcnow(),
                     })
                     await session.commit()
@@ -1513,8 +1566,10 @@ class TradingEngine:
         # ambiguous by a prior crash or broker timeout.
         await self.position_store.load_from_db()
         # Before any signal can be evaluated: an emergency stop that was
-        # active when the engine went down still blocks entries.
+        # active when the engine went down still blocks entries, and an
+        # account setting the bot can't trade with is caught up front.
         await self._sync_kill_switch_flag()
+        await self._check_account_modes()
         await self.order_manager.resolve_stale_orders()
         await self._warm_up(self.active_strategies)
         await self._publish_roster()
@@ -1524,6 +1579,7 @@ class TradingEngine:
         asyncio.create_task(self._sync_strategy_configs())
         asyncio.create_task(self._emergency_loop())            # ← emergency stop / close-all / resume requests
         asyncio.create_task(self._publish_engine_health())
+        asyncio.create_task(self._poll_account_modes())
         asyncio.create_task(watch_heartbeat(
             "monitor_loop", lambda: self.is_running,
             consequence="The daily loss limit isn't being checked, and its close-all can't trigger, until it's running again.",
