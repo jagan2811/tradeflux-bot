@@ -334,6 +334,176 @@ async def get_candles(run_id: int, symbol: str, start: str, end: str, session: A
     return {"interval": interval, "candles": candles}
 
 
+# --- Analytics, comparison and exports (BT4) ----------------------------------------------
+
+# Return on margin, % -- a trade can lose several times its margin on cross margin.
+_RETURN_BUCKETS = [(None, -100), (-100, -50), (-50, -20), (-20, -5), (-5, 0), (0, 5), (5, 10), (10, 20), (20, 50), (50, None)]
+# Trading sessions by UTC entry hour.
+_SESSIONS = [("Asia", 0, 8), ("Europe", 8, 16), ("US", 16, 24)]
+
+
+def _bucket_label(lo, hi) -> str:
+    if lo is None:
+        return f"< {hi}%"
+    if hi is None:
+        return f"{lo}%+"
+    return f"{lo} to {hi}%"
+
+
+def _monthly(daily_rows) -> List[Dict]:
+    months: Dict[str, Dict] = {}
+    for d in daily_rows:
+        key = d["day"].strftime("%Y-%m")
+        m = months.setdefault(key, {"month": key, "start_equity": d["start_equity"], "trades": 0})
+        m["end_equity"] = d["end_equity"]
+        m["trades"] += d["entries"]
+    for m in months.values():
+        m["net"] = m["end_equity"] - m["start_equity"]
+        m["return_pct"] = m["net"] / m["start_equity"] * 100.0 if m["start_equity"] else 0.0
+    return list(months.values())
+
+
+@router.get("/runs/{run_id}/analytics")
+async def get_analytics(run_id: int, session: AsyncSession = Depends(get_db_session)):
+    """Everything the Analytics view charts, computed from the stored run."""
+    row = await _get_run(session, run_id)
+    m = row["metrics"] or {}
+    params = {"id": run_id}
+
+    exits = (await session.execute(text("""
+        SELECT exit_reason, COUNT(*) AS trades, COALESCE(SUM(net_pnl), 0) AS net
+        FROM backtest_trades WHERE run_id = :id GROUP BY exit_reason ORDER BY COUNT(*) DESC
+    """), params)).mappings().fetchall()
+    sides = (await session.execute(text("""
+        SELECT side, COUNT(*) AS trades, AVG(CASE WHEN net_pnl > 0 THEN 1.0 ELSE 0.0 END) * 100 AS win_rate,
+               COALESCE(SUM(net_pnl), 0) AS net
+        FROM backtest_trades WHERE run_id = :id GROUP BY side
+    """), params)).mappings().fetchall()
+    coins = (await session.execute(text("""
+        SELECT symbol, COUNT(*) AS trades, AVG(CASE WHEN net_pnl > 0 THEN 1.0 ELSE 0.0 END) * 100 AS win_rate,
+               COALESCE(SUM(net_pnl), 0) AS net, AVG(return_pct) AS avg_return
+        FROM backtest_trades WHERE run_id = :id GROUP BY symbol ORDER BY SUM(net_pnl) DESC NULLS LAST
+    """), params)).mappings().fetchall()
+    hours = (await session.execute(text("""
+        SELECT EXTRACT(HOUR FROM entry_time)::int AS hour, COUNT(*) AS trades,
+               SUM(CASE WHEN net_pnl > 0 THEN 1 ELSE 0 END) AS wins, COALESCE(SUM(net_pnl), 0) AS net
+        FROM backtest_trades WHERE run_id = :id GROUP BY 1
+    """), params)).mappings().fetchall()
+    returns = [r[0] for r in (await session.execute(text(
+        "SELECT return_pct FROM backtest_trades WHERE run_id = :id AND return_pct IS NOT NULL"
+    ), params)).fetchall()]
+    daily = (await session.execute(text(
+        "SELECT day, start_equity, end_equity, entries FROM backtest_daily WHERE run_id = :id ORDER BY day"
+    ), params)).mappings().fetchall()
+
+    sessions = []
+    for name, a, b in _SESSIONS:
+        in_session = [h for h in hours if a <= h["hour"] < b]
+        trades = sum(h["trades"] for h in in_session)
+        sessions.append({"session": f"{name} {a:02d}–{b:02d}", "trades": trades,
+                         "win_rate": sum(h["wins"] for h in in_session) / trades * 100.0 if trades else None,
+                         "net": float(sum(h["net"] for h in in_session))})
+    distribution = []
+    for lo, hi in _RETURN_BUCKETS:
+        count = sum(1 for r in returns if (lo is None or r >= lo) and (hi is None or r < hi))
+        distribution.append({"label": _bucket_label(lo, hi), "count": count, "positive": lo is not None and lo >= 0})
+
+    avg_win, avg_loss = m.get("avg_win"), m.get("avg_loss")
+    payoff = avg_win / abs(avg_loss) if avg_win and avg_loss else None
+    return {
+        "monthly": _monthly(daily),
+        "risk_reward": {
+            "avg_win": avg_win, "avg_loss": avg_loss, "payoff_ratio": payoff,
+            # With payoff b, breaking even needs a win rate of 1 / (1 + b).
+            "breakeven_win_rate": 100.0 / (1 + payoff) if payoff else None,
+            "win_rate": m.get("closed_win_rate"),
+            "wins_per_loss": abs(avg_loss) / avg_win if avg_win and avg_loss else None,
+        },
+        "exits": [{"reason": e["exit_reason"], "trades": e["trades"], "net": float(e["net"])} for e in exits],
+        "sides": [{"side": "long" if s["side"] > 0 else "short", "trades": s["trades"], "win_rate": float(s["win_rate"]), "net": float(s["net"])} for s in sides],
+        "coins": [{**dict(c), "win_rate": float(c["win_rate"]), "net": float(c["net"]),
+                   "avg_return": float(c["avg_return"]) if c["avg_return"] is not None else None} for c in coins],
+        "sessions": sessions,
+        "hours": sorted(({"hour": h["hour"], "trades": h["trades"], "net": float(h["net"])} for h in hours), key=lambda h: h["hour"]),
+        "distribution": distribution,
+        "streaks": m.get("streaks"),
+    }
+
+
+def _downsample(rows: List[Dict], points: int) -> List[Dict]:
+    if len(rows) <= points:
+        return rows
+    step = math.ceil(len(rows) / points)
+    return rows[::step] + ([rows[-1]] if (len(rows) - 1) % step else [])
+
+
+@router.get("/compare")
+async def compare_runs(ids: str, session: AsyncSession = Depends(get_db_session)):
+    """Up to four runs side by side: summary, configuration, monthly returns
+    and each equity curve as % return from its own start."""
+    try:
+        run_ids = [int(x) for x in ids.split(",") if x.strip()][:4]
+    except ValueError:
+        raise HTTPException(status_code=422, detail="ids must be run numbers separated by commas.")
+    if not run_ids:
+        raise HTTPException(status_code=422, detail="Pick at least one run to compare.")
+    out = []
+    for run_id in run_ids:
+        row = await _get_run(session, run_id)
+        initial = (row["config"] or {}).get("initial_equity") or 1.0
+        equity = (await session.execute(text(
+            "SELECT t, equity FROM backtest_equity WHERE run_id = :id ORDER BY t"
+        ), {"id": run_id})).mappings().fetchall()
+        curve = [{"t": _iso(e["t"]), "return_pct": (e["equity"] / initial - 1) * 100.0} for e in equity]
+        daily = (await session.execute(text(
+            "SELECT day, start_equity, end_equity, entries FROM backtest_daily WHERE run_id = :id ORDER BY day"
+        ), {"id": run_id})).mappings().fetchall()
+        out.append({**_run_row(row), "config": row["config"], "metrics": row["metrics"],
+                    "monthly": _monthly(daily), "equity": _downsample(curve, 600)})
+    return out
+
+
+def _csv_response(rows, columns: List[str], filename: str):
+    import csv
+    import io
+    from fastapi.responses import StreamingResponse
+
+    def generate():
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(columns)
+        yield buffer.getvalue()
+        for r in rows:
+            buffer.seek(0)
+            buffer.truncate()
+            writer.writerow([_iso(r[c]) if isinstance(r[c], (datetime, date)) else r[c] for c in columns])
+            yield buffer.getvalue()
+
+    return StreamingResponse(generate(), media_type="text/csv",
+                             headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@router.get("/runs/{run_id}/trades.csv")
+async def export_trades(run_id: int, session: AsyncSession = Depends(get_db_session)):
+    await _get_run(session, run_id)
+    columns = ["trade_no", "symbol", "side", "entry_time", "entry_price", "exit_time", "exit_price", "qty", "leverage",
+               "margin", "take_profit", "stop_loss", "initial_stop", "gross_pnl", "entry_fee", "exit_fee", "funding",
+               "net_pnl", "return_pct", "adverse_pct", "exit_reason", "confidence"]
+    rows = (await session.execute(text(
+        f"SELECT {', '.join(columns)} FROM backtest_trades WHERE run_id = :id ORDER BY trade_no"
+    ), {"id": run_id})).mappings().fetchall()
+    return _csv_response(rows, columns, f"backtest-{run_id}-trades.csv")
+
+
+@router.get("/runs/{run_id}/equity.csv")
+async def export_equity(run_id: int, session: AsyncSession = Depends(get_db_session)):
+    await _get_run(session, run_id)
+    columns = ["t", "equity", "equity_min", "open_positions", "exposure"]
+    rows = (await session.execute(text(
+        f"SELECT {', '.join(columns)} FROM backtest_equity WHERE run_id = :id ORDER BY t"
+    ), {"id": run_id})).mappings().fetchall()
+    return _csv_response(rows, columns, f"backtest-{run_id}-equity.csv")
+
 # --- Downloads and the worker ------------------------------------------------------------
 
 @router.post("/downloads", dependencies=_WRITE)

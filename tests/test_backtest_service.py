@@ -218,3 +218,31 @@ async def test_health_reports_a_stopped_worker_only_when_a_backtest_waits(api, d
     await client.post("/api/backtest/runs", json=_payload(start, end))
     health = (await client.get("/api/health")).json()
     assert "backtest_worker" in {p["key"] for p in health["problems"]}
+
+
+# --- BT4: analytics, comparison, exports ------------------------------------------------
+
+async def test_analytics_compare_and_exports(api):
+    client, (start, end) = api
+    first = (await client.post("/api/backtest/runs", json=_payload(start, end, name="A"))).json()["id"]
+    await service.process_run(await service.claim_next_run())
+    second = (await client.post("/api/backtest/runs", json=_payload(start, end, name="B", config={"allow_shorts": True, "stop_loss_mode": "fixed", "stop_loss_pct": 1.0}))).json()["id"]
+    await service.process_run(await service.claim_next_run())
+
+    a = (await client.get(f"/api/backtest/runs/{first}/analytics")).json()
+    trades = (await client.get(f"/api/backtest/runs/{first}")).json()["metrics"]["trades"]
+    assert sum(e["trades"] for e in a["exits"]) == trades
+    assert sum(s["trades"] for s in a["sessions"]) == trades
+    assert sum(c["trades"] for c in a["coins"]) == trades
+    assert sum(b["count"] for b in a["distribution"]) <= trades           # open trades without a return are left out
+    assert len(a["monthly"]) >= 1 and set(a["risk_reward"]) >= {"payoff_ratio", "breakeven_win_rate"}
+
+    compared = (await client.get(f"/api/backtest/compare?ids={first},{second}")).json()
+    assert [r["id"] for r in compared] == [first, second]
+    assert compared[1]["config"]["stop_loss_mode"] == "fixed" and compared[0]["equity"][0]["return_pct"] is not None
+    assert (await client.get("/api/backtest/compare?ids=x")).status_code == 422
+
+    csv_text = (await client.get(f"/api/backtest/runs/{first}/trades.csv")).text.strip().splitlines()
+    assert csv_text[0].startswith("trade_no,symbol,side") and len(csv_text) == trades + 1
+    equity_csv = (await client.get(f"/api/backtest/runs/{first}/equity.csv")).text.strip().splitlines()
+    assert equity_csv[0] == "t,equity,equity_min,open_positions,exposure" and len(equity_csv) > 1
