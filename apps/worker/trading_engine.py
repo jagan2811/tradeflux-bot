@@ -219,94 +219,13 @@ def _update_mismatch_streaks(
     return {pos_id: streaks.get(pos_id, 0) + 1 for pos_id in mismatched_ids}
 
 
-def _compute_trailing_stop_update(
-    is_long: bool,
-    entry_price: float,
-    current_price: float,
-    current_stop_loss_price: Optional[float],
-    activation_pct: float,
-    distance_pct: float,
-) -> Optional[float]:
-    """
-    Pure trailing-stop ratchet for _poll_trailing_stops: returns the new
-    stop_loss_price to apply this cycle, or None if nothing should
-    change. Kept free of I/O (DB, broker, locks) so the ratchet math is
-    unit-testable without a running engine -- same pattern as
-    _compute_position_mismatches/_compute_dynamic_investment_amount above.
-
-    No separate "armed" flag or high-water-mark column is needed: using
-    the position's OWN current_stop_loss_price as the ratchet baseline
-    (never returning a candidate that isn't strictly more protective than
-    it) means the stop-loss column itself already IS the accumulated
-    state, and it's naturally restart-safe (nothing to reload beyond the
-    position row every other bracket mutation already persists).
-
-    Two invariants enforced:
-      1. Only engages once price has moved at least activation_pct in the
-         position's favor -- a small move right after entry must never
-         tighten the stop before the position has proven the trade is
-         actually working.
-      2. Only ever tightens -- for a long the new trigger must be HIGHER
-         than the current one; for a short, LOWER. A pullback after
-         arming must never loosen the stop back outward; the next
-         cycle simply returns None until price makes a new favorable
-         extreme.
-    """
-    if current_stop_loss_price is None or entry_price <= 0 or current_price <= 0:
-        return None
-
-    if is_long:
-        move_pct = (current_price - entry_price) / entry_price * 100.0
-        if move_pct < activation_pct:
-            return None
-        candidate = current_price * (1 - distance_pct / 100.0)
-        if candidate <= current_stop_loss_price:
-            return None
-        return candidate
-
-    move_pct = (entry_price - current_price) / entry_price * 100.0
-    if move_pct < activation_pct:
-        return None
-    candidate = current_price * (1 + distance_pct / 100.0)
-    if candidate >= current_stop_loss_price:
-        return None
-    return candidate
-
-
-# Every strategy's own process_candle computes trade_capital as this same
-# fixed fraction of investment_amount (see e.g.
-# strategies/goal_hunter_strategy.py) -- _compute_dynamic_investment_amount
-# below derives investment_amount FROM a target notional, so it has to
-# divide back out by the identical fraction every strategy multiplies by,
-# or the actual position size wouldn't match the margin budget it's
-# supposed to enforce.
-_STRATEGY_CAPITAL_ENVELOPE_PCT = 0.20
-
-
-def _compute_dynamic_investment_amount(
-    leverage: float,
-    max_concurrent_positions: int,
-    max_aggregate_notional_pct: float,
-    equity_baseline: float,
-) -> float:
-    """
-    Pure sizing formula behind the Risk tab's "Dynamic Position Sizing"
-    toggle (see /api/settings/dynamic-sizing's docstring): splits the
-    SAME aggregate margin budget Max Margin Utilization already enforces
-    evenly across every concurrent-trade slot, then scales that one
-    bot's slot up by its own leverage into a notional, and finally back
-    into the investment_amount that would make _STRATEGY_CAPITAL_ENVELOPE_PCT
-    of it equal that notional -- so a strategy's own unmodified
-    trade_capital = investment_amount * 0.20 lands exactly on the
-    intended per-slot notional.
-
-    Kept free of I/O (equity_baseline/max_concurrent_positions/
-    max_aggregate_notional_pct are all read by the caller) so the actual
-    arithmetic is unit-testable without a live DB or a running engine.
-    """
-    margin_per_slot = (max_aggregate_notional_pct * equity_baseline) / max(1, max_concurrent_positions)
-    notional_per_slot = margin_per_slot * leverage
-    return notional_per_slot / _STRATEGY_CAPITAL_ENVELOPE_PCT
+# The trailing ratchet and dynamic sizing live in risk/position_rules.py,
+# shared with the backtester; imported under their historical names.
+from risk.position_rules import (  # noqa: E402
+    STRATEGY_CAPITAL_ENVELOPE_PCT as _STRATEGY_CAPITAL_ENVELOPE_PCT,
+    compute_dynamic_investment_amount as _compute_dynamic_investment_amount,
+    compute_trailing_stop_update as _compute_trailing_stop_update,
+)
 
 
 class TradingEngine:

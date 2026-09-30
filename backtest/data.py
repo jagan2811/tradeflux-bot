@@ -23,6 +23,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import httpx
 import numpy as np
+import pandas as pd
 
 from core.logging import setup_logger
 
@@ -259,6 +260,7 @@ class MinuteGrid:
     low: np.ndarray
     close: np.ndarray
     funding: Dict[str, Tuple[np.ndarray, np.ndarray]]    # symbol -> (times ms, rates)
+    volume: Optional[np.ndarray] = None
 
     @property
     def close_times(self) -> np.ndarray:
@@ -267,25 +269,28 @@ class MinuteGrid:
 
 
 def build_grid(klines: Dict[str, Dict[str, np.ndarray]], start_ms: int, end_ms: int,
-               funding: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None, with_open: bool = True) -> MinuteGrid:
+               funding: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None, full: bool = True) -> MinuteGrid:
+    """`full` also loads opens and volumes -- needed to feed a strategy's own
+    code, not by Goal Hunter's fast path (skipping them saves ~840 MB a year)."""
     symbols = sorted(klines)
     start_ms -= start_ms % MINUTE_MS
     open_times = np.arange(start_ms, end_ms, MINUTE_MS, dtype=np.int64)
     shape = (len(open_times), len(symbols))
-    # The simulator never reads opens; skipping them saves ~420 MB a year.
-    arrays = {k: np.full(shape, np.nan) for k in (("open", "high", "low", "close") if with_open else ("high", "low", "close"))}
+    fields = ("open", "high", "low", "close", "volume") if full else ("high", "low", "close")
+    arrays = {k: np.full(shape, np.nan) for k in fields}
     for j, symbol in enumerate(symbols):
         k = klines[symbol]
         idx = (k["open_time"] - start_ms) // MINUTE_MS
         inside = (idx >= 0) & (idx < len(open_times)) & (k["open_time"] % MINUTE_MS == 0)
         for field in arrays:
-            arrays[field][idx[inside], j] = k[field][inside]
+            if field in k:
+                arrays[field][idx[inside], j] = k[field][inside]
     return MinuteGrid(symbols, open_times, arrays.get("open"), arrays["high"], arrays["low"], arrays["close"],
-                      funding or {})
+                      funding or {}, arrays.get("volume"))
 
 
 def grid_from_cache(symbols: Iterable[str], start_ms: int, end_ms: int, source: str,
-                    history_minutes: int = 0) -> MinuteGrid:
+                    history_minutes: int = 0, full: bool = False) -> MinuteGrid:
     """A grid from cached candles and funding, starting `history_minutes`
     early so the strategy is warmed up by `start_ms` (live warms up the same
     way from recent candles)."""
@@ -297,4 +302,84 @@ def grid_from_cache(symbols: Iterable[str], start_ms: int, end_ms: int, source: 
         f = load_cached_funding(source, symbol)
         if f is not None:
             funding[symbol] = (f["time"], f["rate"])
-    return build_grid(klines, start_ms - history_minutes * MINUTE_MS, end_ms, funding, with_open=False)
+    return build_grid(klines, start_ms - history_minutes * MINUTE_MS, end_ms, funding, full=full)
+
+
+# --- Strategy timeframes -----------------------------------------------------------------
+
+TIMEFRAMES = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440}
+
+
+@dataclass
+class BarView:
+    """The candles a strategy sees at its timeframe. Bar b closes on the
+    1-minute row rows[b]; the simulator still checks exits every minute."""
+    interval: str
+    rows: np.ndarray                  # 1m row index each bar closes on
+    open: Optional[np.ndarray]        # (bars, S)
+    high: np.ndarray
+    low: np.ndarray
+    close: np.ndarray
+    volume: Optional[np.ndarray]
+    close_ms: np.ndarray
+
+    @property
+    def close_datetimes(self) -> List:
+        if not hasattr(self, "_dts"):
+            from datetime import datetime, timezone
+            self._dts = [datetime.fromtimestamp(int(ms) / 1000, tz=timezone.utc).replace(tzinfo=None) for ms in self.close_ms]
+        return self._dts
+
+
+def resample(grid: MinuteGrid, interval: str = "1m") -> BarView:
+    """Candles at `interval`, aligned to UTC boundaries as Binance's are
+    (a 1h bar covers :00-:59). A bucket only partly inside the grid is
+    dropped; minutes with no candle are skipped (high/low/volume over the
+    rest, open first and close last of those present)."""
+    minutes = TIMEFRAMES[interval]
+    if minutes == 1:
+        rows = np.arange(len(grid.open_times))
+        return BarView(interval, rows, grid.open, grid.high, grid.low, grid.close, grid.volume, grid.close_times)
+    span = minutes * MINUTE_MS
+    bucket = grid.open_times // span
+    closing = np.nonzero((grid.open_times + MINUTE_MS) % span == 0)[0]
+    complete = closing[grid.open_times[closing] - (minutes - 1) * MINUTE_MS >= grid.open_times[0]]
+    keep_buckets = bucket[complete]
+
+    def agg(a, how):
+        if a is None:
+            return None
+        g = pd.DataFrame(a).groupby(bucket)
+        return getattr(g, how)(min_count=1).loc[keep_buckets].to_numpy() if how == "sum" \
+            else getattr(g, how)().loc[keep_buckets].to_numpy()
+
+    return BarView(
+        interval, complete, agg(grid.open, "first"), agg(grid.high, "max"), agg(grid.low, "min"),
+        agg(grid.close, "last"), agg(grid.volume, "sum"), grid.close_times[complete],
+    )
+
+
+def availability(symbols: Iterable[str], start_ms: int, end_ms: int, source: str = "mainnet") -> List[Dict]:
+    """Per coin: how much of [start_ms, end_ms) the cache covers, and which
+    calendar months have no candles at all (candidates to download)."""
+    from datetime import datetime, timezone
+    months = []
+    d = datetime.fromtimestamp(start_ms / 1000, tz=timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    while int(d.timestamp() * 1000) < end_ms:
+        nxt = d.replace(year=d.year + (d.month == 12), month=d.month % 12 + 1)
+        months.append((d.strftime("%Y-%m"), int(d.timestamp() * 1000), int(nxt.timestamp() * 1000)))
+        d = nxt
+    expected = max(1, (end_ms - start_ms) // MINUTE_MS)
+    out = []
+    for symbol in symbols:
+        k = load_cached_klines(source, symbol)
+        t = k["open_time"] if k is not None else np.array([], dtype=np.int64)
+        inside = t[(t >= start_ms) & (t < end_ms)]
+        out.append({
+            "symbol": symbol,
+            "coverage": len(inside) / expected,
+            "first": int(t[0]) if len(t) else None,
+            "last": int(t[-1]) if len(t) else None,
+            "missing_months": [m for m, a, b in months if not ((t >= a) & (t < b)).any()],
+        })
+    return out

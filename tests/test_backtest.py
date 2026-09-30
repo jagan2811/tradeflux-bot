@@ -30,8 +30,10 @@ def _grid(closes, highs=None, lows=None, funding=None, symbols=None):
                       closes.copy(), highs, lows, closes, funding or {})
 
 
-def _signal_at(n, rows, side=1, conf=0.9, tp=0.58):
-    s = Signals(np.zeros(n, dtype=np.int8), np.zeros(n), np.full(n, tp))
+def _signal_at(n, rows, side=1, conf=0.9, tp=0.58, sl=1.0):
+    # Live only uses a strategy's exit levels when it gives both (see
+    # risk/position_rules.compute_exit_levels), as Goal Hunter does.
+    s = Signals(np.zeros(n, dtype=np.int8), np.zeros(n), np.full(n, tp), np.full(n, sl))
     for r in rows:
         s.side[r], s.confidence[r] = side, conf
     return s
@@ -99,7 +101,7 @@ def test_without_a_stop_a_losing_position_stays_open_and_is_marked_at_the_end():
 def test_optional_stop_loss_and_max_hold():
     closes = [100.0, 100.0, 99.0, 98.0, 98.0, 98.0]
     grid = _grid(closes)
-    stopped = simulate(grid, BacktestConfig(**FLAT, stop_loss_pct=1.5), signals={"C0USDT": _signal_at(6, [1])})
+    stopped = simulate(grid, BacktestConfig(**FLAT, stop_loss_mode="fixed", stop_loss_pct=1.5), signals={"C0USDT": _signal_at(6, [1])})
     assert stopped.trades[0].exit_reason == "stop_loss" and stopped.trades[0].exit_price == pytest.approx(98.5)
     timed = simulate(grid, BacktestConfig(**FLAT, max_hold_minutes=2), signals={"C0USDT": _signal_at(6, [1])})
     assert timed.trades[0].exit_reason == "max_hold" and timed.trades[0].exit_time == int(grid.close_times[3])
@@ -123,7 +125,7 @@ def test_entries_respect_the_concurrent_and_aggregate_caps():
     # Aggregate cap: 5% x 20 = 100% of equity; each entry is 1/3 of it here.
     tight = simulate(grid, BacktestConfig(**FLAT, max_concurrent_positions=3), signals=sig)
     assert len(tight.trades) == 3
-    fat = BacktestConfig(**FLAT, dynamic_sizing=False, investment_amount=20_000.0)      # $4,000 each
+    fat = BacktestConfig(**FLAT, sizing_mode="fixed_notional", sizing_value=4_000.0)
     assert len(simulate(grid, fat, signals=sig).trades) == 2
 
 
@@ -145,7 +147,7 @@ def test_the_daily_loss_limit_closes_everything_and_waits_for_the_next_day():
     config = BacktestConfig(**FLAT, max_daily_drawdown_pct=0.05, max_concurrent_positions=10)
     result = simulate(grid, config, signals=sig)
     first_day = [t for t in result.trades if t.entry_time < T0 + DAY_MS]
-    assert {t.exit_reason for t in first_day} == {"daily_limit"}
+    assert {t.exit_reason for t in first_day} == {"drawdown"}
     assert result.limit_days == [T0]
     assert all(t.entry_time >= T0 + DAY_MS for t in result.trades if t not in first_day), "no entries the rest of the day"
     assert any(t.entry_time >= T0 + DAY_MS for t in result.trades), "entries resume the next UTC day"
@@ -166,9 +168,10 @@ def test_no_entries_while_the_engine_was_down_but_take_profits_still_fill():
 def test_liquidation_closes_everything():
     closes = [100.0, 100.0, 100.0, 1.0, 1.0]
     grid = _grid(closes)
-    config = BacktestConfig(**{**FLAT, "initial_equity": 10.0}, dynamic_sizing=False, investment_amount=5_000.0,
+    config = BacktestConfig(**{**FLAT, "initial_equity": 10.0}, sizing_mode="fixed_notional", sizing_value=1_000.0,
+                            leverage=125.0,
                             max_notional_per_order_pct=100.0, max_aggregate_notional_pct=100.0,
-                            max_daily_drawdown_pct=100.0)
+                            daily_drawdown_enabled=False)
     result = simulate(grid, config, signals={"C0USDT": _signal_at(5, [1])})
     assert result.trades[0].exit_reason == "liquidation" and result.liquidations
 

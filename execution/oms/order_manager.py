@@ -14,6 +14,7 @@ from core.exceptions import (
 )
 from core.logging import setup_logger, notify
 from core.alerting import send_alert
+from risk.position_rules import compute_exit_levels
 from core.time_utils import trading_day, utcnow, utcfromtimestamp, to_epoch_ms
 from core.models.enums import OrderSide, OrderType, OrderStatus, PositionSide, PositionStatus, ExitReason
 from core.models.events import SignalEvent, ExecutionReportEvent
@@ -1013,43 +1014,18 @@ class OrderManager:
         is_long = position.side == PositionSide.LONG
         exit_side = OrderSide.SELL if is_long else OrderSide.BUY
 
-        # False means this bot deliberately runs with no stop-loss at all
-        # (Create Bot's "Stop loss" toggle) -- applies regardless of
-        # whether the level would've come from stop_loss_pct or a
-        # strategy-dictated override_sl, since the toggle's promise is
-        # "no stop-loss protection," not "no DEFAULT stop-loss."
-        stop_loss_enabled = bool(config.get("stop_loss_enabled", True))
-
-        if override_tp is not None and override_sl is not None:
-            if recompute_exits_after_fill and signal_price and signal_price > 0 and entry > 0:
-                # Re-anchor the SAME percentage move onto the real entry
-                # instead of the stale signal price. This generalizes to
-                # both long and short without branching on side: a move
-                # that landed below signal_price stays negative (and so
-                # stays below entry too) regardless of which side of
-                # signal_price it originally was on.
-                tp_pct = override_tp / signal_price - 1.0
-                sl_pct = 1.0 - override_sl / signal_price
-                take_profit_price = entry * (1 + tp_pct)
-                stop_loss_price = (entry * (1 - sl_pct)) if stop_loss_enabled else None
-                logger.info(
-                    f"[EXIT RECOMPUTE] pos={position.id} {position.symbol}: re-anchored "
-                    f"TP/SL from signal price {signal_price} to real entry {entry} "
-                    f"(TP {override_tp:.6f} -> {take_profit_price:.6f}, "
-                    f"SL {override_sl:.6f} -> {stop_loss_price if stop_loss_price is None else f'{stop_loss_price:.6f}'})"
-                )
-            else:
-                take_profit_price = override_tp
-                stop_loss_price = override_sl if stop_loss_enabled else None
-        else:
-            sl_pct = float(config.get("stop_loss_pct") or 5.0) / 100.0
-            tp_pct = float(config.get("take_profit_pct") or 10.0) / 100.0
-            if is_long:
-                stop_loss_price = (entry * (1 - sl_pct)) if stop_loss_enabled else None
-                take_profit_price = entry * (1 + tp_pct)
-            else:
-                stop_loss_price = (entry * (1 + sl_pct)) if stop_loss_enabled else None
-                take_profit_price = entry * (1 - tp_pct)
+        # The level arithmetic is shared with the backtester (see its docstring).
+        take_profit_price, stop_loss_price = compute_exit_levels(
+            entry, is_long, config, override_tp, override_sl, signal_price, recompute_exits_after_fill,
+        )
+        if override_tp is not None and override_sl is not None and recompute_exits_after_fill \
+                and signal_price and signal_price > 0 and entry > 0:
+            logger.info(
+                f"[EXIT RECOMPUTE] pos={position.id} {position.symbol}: re-anchored "
+                f"TP/SL from signal price {signal_price} to real entry {entry} "
+                f"(TP {override_tp:.6f} -> {take_profit_price:.6f}, "
+                f"SL {override_sl:.6f} -> {stop_loss_price if stop_loss_price is None else f'{stop_loss_price:.6f}'})"
+            )
 
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)

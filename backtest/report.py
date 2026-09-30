@@ -189,6 +189,6 @@ def format_summary(s: Dict) -> str:
         f"Against you   avg {s['adverse']['avg_pct'] or 0:.2f}% · worst {s['adverse']['worst_pct']:.2f}% · "
         + " | ".join(f"{b['label']}: {b['closed']}+{b['open']}" for b in s['adverse']['bands']),
         f"Drawdown      max {s['max_drawdown']['pct']:.2f}% ({usd(s['max_drawdown']['usd'])}) · worst day {s['worst_day_pct']:+.2f}%" if s['worst_day_pct'] is not None else "Drawdown      —",
-        f"Limits        daily-loss close-alls {len(s['daily_limit_days'])} · liquidations {len(s['liquidations'])} · positions avg {s['open_positions']['avg']:.1f}, max {s['open_positions']['max']}",
+        f"Limits        drawdown protection triggered {len(s['daily_limit_days'])}x · liquidations {len(s['liquidations'])} · positions avg {s['open_positions']['avg']:.1f}, max {s['open_positions']['max']}",
     ]
     return "\n".join(lines)

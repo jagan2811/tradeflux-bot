@@ -62,11 +62,14 @@ class GoalHunterParams:
 @dataclass
 class Signals:
     """Per-bar entry signals for one coin, aligned to the input arrays.
-    side: +1 long, -1 short, 0 none. take_profit_pct: the price move the
-    take-profit sits at, re-anchored on the real entry after the fill."""
+    side: +1 long, -1 short, 0 none. take_profit_pct / stop_loss_pct: how
+    far from the signal price the strategy puts its take-profit and its
+    (ATR-based) stop, in % of price -- re-anchored on the real entry after
+    the fill, as live does (recompute_exits_after_fill)."""
     side: np.ndarray
     confidence: np.ndarray
     take_profit_pct: np.ndarray
+    stop_loss_pct: Optional[np.ndarray] = None
 
 
 def target_move_pct(params: GoalHunterParams, leverage: float) -> float:
@@ -82,8 +85,9 @@ def _compute_compact(high: np.ndarray, low: np.ndarray, close: np.ndarray,
     confidence = np.zeros(n, dtype=np.float64)
     target = target_move_pct(params, leverage)
     take_profit = np.full(n, target, dtype=np.float64)
+    stop_loss = np.full(n, np.nan)
     if n < params.min_history or leverage <= 0:
-        return Signals(side, confidence, take_profit)
+        return Signals(side, confidence, take_profit, stop_loss)
 
     h, l, c = pd.Series(high), pd.Series(low), pd.Series(close)
     trend_ema = TechnicalIndicators.calculate_ema(c, params.ema_period).to_numpy()
@@ -114,7 +118,8 @@ def _compute_compact(high: np.ndarray, low: np.ndarray, close: np.ndarray,
     side[bullish] = 1
     side[bearish & ~bullish] = -1
     confidence[side != 0] = conf[side != 0]
-    return Signals(side, confidence, take_profit)
+    stop_loss[side != 0] = stop_distance[side != 0]
+    return Signals(side, confidence, take_profit, stop_loss)
 
 
 def compute_signals(high: np.ndarray, low: np.ndarray, close: np.ndarray,
@@ -126,9 +131,10 @@ def compute_signals(high: np.ndarray, low: np.ndarray, close: np.ndarray,
         return _compute_compact(high, low, close, params, leverage)
     compact = _compute_compact(high[present], low[present], close[present], params, leverage)
     n = len(close)
-    out = Signals(np.zeros(n, dtype=np.int8), np.zeros(n), np.full(n, target_move_pct(params, leverage)))
+    out = Signals(np.zeros(n, dtype=np.int8), np.zeros(n), np.full(n, target_move_pct(params, leverage)), np.full(n, np.nan))
     out.side[present] = compact.side
     out.confidence[present] = compact.confidence
+    out.stop_loss_pct[present] = compact.stop_loss_pct
     return out
 
 

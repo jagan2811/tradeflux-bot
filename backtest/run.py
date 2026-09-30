@@ -3,7 +3,7 @@ Command line for the backtester.
 
     python -m backtest.run fetch --source demo --start 2026-09-29T15:00 --end 2026-09-30T10:40 [--funding]
     python -m backtest.run validate --start 2026-09-29T17:00 --end 2026-09-30T10:40
-    python -m backtest.run run --source mainnet --start 2025-10-01 --end 2026-09-30 [--set exit_slippage_pct=0.3]
+    python -m backtest.run run --source mainnet --start 2025-10-01 --end 2026-09-30 [--set exit_slippage_pct=0.3] [--param adx_threshold=30]
 
 `validate` replays a stretch live actually traded -- same coins, live's
 open book at the start, no entries while the engine was down -- and puts
@@ -26,6 +26,7 @@ from backtest.data import MINUTE_MS, fetch_funding, fetch_klines, grid_from_cach
 from backtest.goal_hunter_signals import GoalHunterParams
 from backtest.report import format_summary, per_period, summarize
 from backtest.simulator import BacktestConfig, BacktestResult, Trade, simulate
+from backtest.strategies import has_fast_path
 
 RESULTS_DIR = Path(__file__).resolve().parent.parent / "backtest_results"
 # Candles loaded before the start so every coin's indicators are warm by
@@ -86,9 +87,9 @@ async def _live_context(start_ms: int, end_ms: int) -> Dict:
             "baseline": float(baseline) if baseline else 10_000.0, "down": down}
 
 
-def _seed_trades(rows, start_ms: int, symbols: Sequence[str]) -> List[Trade]:
+def _seed_trades(rows, start_ms: int, symbols: Sequence[str], leverage: float) -> List[Trade]:
     known = set(symbols)
-    return [Trade(
+    return [Trade(leverage=leverage, 
         symbol=r[0], side=1 if r[1] == "LONG" else -1, entry_time=int(r[7].replace(tzinfo=timezone.utc).timestamp() * 1000),
         entry_price=float(r[3]), qty=float(r[2]), take_profit=float(r[4]) if r[4] else float("inf"),
         stop_loss=float(r[5]) if r[5] else None, entry_fee=float(r[6] or 0.0), seeded=True,
@@ -177,7 +178,18 @@ def format_comparison(c: Dict) -> str:
 
 # --- Commands -------------------------------------------------------------------------
 
-def _config_from_sets(sets: Sequence[str], **base) -> BacktestConfig:
+def _parse_value(value: str):
+    for kind in (int, float):
+        try:
+            return kind(value)
+        except ValueError:
+            pass
+    return {"true": True, "false": False, "none": None}.get(value.lower(), value)
+
+
+def _config_from_sets(sets: Sequence[str], params: Sequence[str] = (), **base) -> BacktestConfig:
+    if params:
+        base["strategy_params"] = {k: _parse_value(v) for k, _, v in (p.partition("=") for p in params)}
     config = BacktestConfig(**base)
     types = {f.name: f.type for f in fields(BacktestConfig)}
     changes = {}
@@ -230,7 +242,7 @@ def cmd_validate(args) -> None:
     grid = grid_from_cache(symbols, start, end, "demo", history_minutes=WARMUP_MINUTES)
     config = _config_from_sets(args.set, initial_equity=live["baseline"])
     result = simulate(grid, config, start_ms=start, entries_blocked_windows=live["down"],
-                      initial_positions=_seed_trades(live["seeded"], start, grid.symbols))
+                      initial_positions=_seed_trades(live["seeded"], start, grid.symbols, config.leverage))
     marks = pd.DataFrame(grid.close).ffill().to_numpy()[-1]
     comparison = compare_with_live(result, live, end, dict(zip(grid.symbols, marks)))
     print(format_comparison(comparison))
@@ -242,8 +254,10 @@ def cmd_validate(args) -> None:
 def cmd_run(args) -> None:
     symbols = args.symbols or asyncio.run(_bot_symbols())
     start, end = _ms(args.start), _ms(args.end)
-    grid = grid_from_cache(symbols, start, end, args.source, history_minutes=WARMUP_MINUTES)
-    config = _config_from_sets(args.set)
+    config = _config_from_sets(args.set, args.param)
+    # A strategy run through its own code needs opens and volumes too.
+    full = config.use_strategy_code or not has_fast_path(config.strategy_id)
+    grid = grid_from_cache(symbols, start, end, args.source, history_minutes=WARMUP_MINUTES, full=full)
     result = simulate(grid, config, start_ms=start)
     summary = summarize(result)
     periods = per_period(result, args.period)
@@ -296,7 +310,8 @@ def main() -> None:
     r.add_argument("--end", required=True)
     r.add_argument("--period", choices=("day", "month"), default="month")
     r.add_argument("--symbols", nargs="*")
-    r.add_argument("--set", nargs="*", help="override a setting, e.g. exit_slippage_pct=0.2")
+    r.add_argument("--set", nargs="*", help="override a setting, e.g. exit_slippage_pct=0.2 strategy_id=EMA_CROSS_V1 timeframe=15m")
+    r.add_argument("--param", nargs="*", default=(), help="a strategy parameter, e.g. adx_threshold=30")
     r.set_defaults(func=cmd_run)
 
     args = parser.parse_args()
