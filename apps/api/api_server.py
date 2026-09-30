@@ -1,3 +1,5 @@
+import asyncio
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -2981,6 +2983,23 @@ async def restart_all_processes(
     logger.critical("Restart-all requested via API — restarting trading_engine, monitor_loop, and api_server.")
     rows = (await session.execute(text("SELECT process_name, pid, wrapper_pid FROM process_heartbeats"))).mappings().fetchall()
     pids = {r["process_name"]: (r["pid"], r["wrapper_pid"]) for r in rows}
+
+    if os.environ.get("NXS_SUPERVISED"):
+        # Run by scripts/supervisor.py: stop the processes and let it start
+        # them again (relaunching here too would race it for the same locks
+        # and port). The marker tells it these exits were asked for, so it
+        # doesn't send "stopped" alerts for them.
+        (PROJECT_ROOT / "logs").mkdir(exist_ok=True)
+        (PROJECT_ROOT / "logs" / ".restart_requested").write_text(utcnow().isoformat())
+        for name in ("trading_engine", "monitor_loop"):
+            pid = pids.get(name, (None, None))[0]
+            if pid:
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+        asyncio.get_running_loop().call_later(2.0, os._exit, 0)   # after this response is sent
+        return {
+            "status":  "restarting",
+            "message": "All 3 processes are restarting under the supervisor. The API will be briefly unreachable -- give it a few seconds.",
+        }
 
     for name, relaunch_args in _RESTARTABLE_PROCESSES.items():
         delay_before_kill = 2.0 if name == "api_server" else 0.0
