@@ -58,32 +58,27 @@ def test_pending_marker_does_not_affect_other_keys():
     assert store.is_flat(1, "ETHUSDT") is True
 
 
-def test_stale_pending_marker_safety_valve_expires():
+def test_an_old_pending_marker_still_blocks_until_its_outcome_is_known():
     """
-    If nothing ever clears a pending marker (shouldn't happen given
-    on_execution_report/_reconcile_one_order both clear it on every
-    terminal outcome), is_flat() must eventually recover on its own
-    rather than blocking every future entry for that bot/symbol forever.
+    A marker is released by its order's outcome (on_execution_report,
+    reconciliation, or OrderManager._release_settled_pending_markers), never
+    by age alone -- an entry whose outcome is unknown (Binance unreachable)
+    must keep blocking a second entry for the same bot.
     """
     store = PositionStore()
-    store.mark_pending(1, "BTCUSDT", "cid-1")
-
+    store.mark_pending(1, "BTCUSDT", "cid-1", notional=100.0)
     key = (1, "BTCUSDT")
-    cid, _ = store._pending[key]
-    store._pending[key] = (cid, utcnow() - timedelta(seconds=_PENDING_ENTRY_MAX_AGE_SECONDS + 1))
+    store._pending[key] = ("cid-1", utcnow() - timedelta(seconds=_PENDING_ENTRY_MAX_AGE_SECONDS * 10))
 
-    assert store.is_flat(1, "BTCUSDT") is True
-    # And the stale marker should have been swept away, not just ignored.
-    assert key not in store._pending
-
-
-def test_pending_marker_just_under_the_safety_valve_age_still_blocks():
-    store = PositionStore()
-    store.mark_pending(1, "BTCUSDT", "cid-1")
-    key = (1, "BTCUSDT")
-    cid, _ = store._pending[key]
-    store._pending[key] = (cid, utcnow() - timedelta(seconds=_PENDING_ENTRY_MAX_AGE_SECONDS - 5))
     assert store.is_flat(1, "BTCUSDT") is False
+    assert store.committed_count() == 1
+    assert store.pending_markers_older_than(_PENDING_ENTRY_MAX_AGE_SECONDS) == [(key, "cid-1")]
+
+
+def test_a_fresh_marker_is_not_yet_a_release_candidate():
+    store = PositionStore()
+    store.mark_pending(1, "BTCUSDT", "cid-1")
+    assert store.pending_markers_older_than(_PENDING_ENTRY_MAX_AGE_SECONDS) == []
 
 
 def test_open_position_reports_not_flat_regardless_of_pending_state():
@@ -135,14 +130,3 @@ def test_cleared_entry_releases_its_reservation():
     store.clear_pending(1, "ETHUSDT", "cid-eth")
     assert store.committed_count() == 0
     assert store.committed_notional({}) == 0.0
-
-
-def test_expired_marker_stops_reserving_like_is_flat():
-    store = PositionStore()
-    store.mark_pending(1, "ETHUSDT", "cid-eth", notional=250.0)
-    key = (1, "ETHUSDT")
-    cid, _ = store._pending[key]
-    store._pending[key] = (cid, utcnow() - timedelta(seconds=_PENDING_ENTRY_MAX_AGE_SECONDS + 1))
-    assert store.committed_count() == 0
-    assert store.committed_notional({}) == 0.0
-

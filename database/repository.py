@@ -126,6 +126,18 @@ class TradingRepository:
         result = await self.session.execute(query)
         return list(result.scalars().all())
 
+    async def list_unresolved_entry_orders(self) -> List[OrderExecution]:
+        """Entry orders (no position yet) whose outcome isn't known: still
+        PENDING_NEW, NEW or PARTIALLY_FILLED."""
+        result = await self.session.execute(
+            select(OrderExecution).where(
+                OrderExecution.position_id.is_(None),
+                or_(OrderExecution.leg.is_(None), OrderExecution.leg == "ENTRY"),
+                OrderExecution.status.in_([OrderStatus.PENDING_NEW, OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED]),
+            )
+        )
+        return list(result.scalars().all())
+
     async def get_stale_orders(self, older_than_seconds: float) -> List[OrderExecution]:
         """
         Orders that look abandoned: still PENDING_NEW (no broker ack at

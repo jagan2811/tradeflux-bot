@@ -25,7 +25,7 @@ from database.models.position import Position
 from execution.brokers.base import BrokerClient
 from execution.oms.idempotency import IdempotencyKeyGenerator
 from execution.oms.state_machine import OrderStateMachine
-from execution.oms.position_store import PositionStore, PositionSnapshot
+from execution.oms.position_store import PositionStore, PositionSnapshot, _PENDING_ENTRY_MAX_AGE_SECONDS
 from execution.oms.locks import PerKeyLock
 from execution.oms.recovery import match_closing_fills
 from risk.risk_manager import RiskManager
@@ -53,6 +53,12 @@ class _BracketClosedAtMarket(Exception):
     """Raised by _place_bracket_leg_with_retry when price had already passed
     the leg's trigger and the position was closed at market instead -- callers
     stop arming the position's other legs."""
+
+
+# Binance's own client ids for the orders it places to close positions:
+# liquidation ("autoclose-..."), auto-deleverage ("adl_autoclose...") and
+# delivery settlement ("settlement_autoclose-...").
+_FORCED_CLOSE_ID = re.compile(r"^(autoclose-|adl_autoclose|settlement_autoclose-)")
 
 
 @dataclass
@@ -639,6 +645,9 @@ class OrderManager:
             repo = TradingRepository(session)
             peek = await repo.get_order_by_client_id(event.client_order_id)
         if peek is None:
+            if _FORCED_CLOSE_ID.match(event.client_order_id or ""):
+                await self._handle_forced_close(event)
+                return
             logger.warning(f"Execution report for unknown client_order_id={event.client_order_id} — ignored.")
             return
 
@@ -1667,6 +1676,26 @@ class OrderManager:
         is_long = position.side == PositionSide.LONG
         price_diff = (fill_price - position.avg_entry_price) if is_long else (position.avg_entry_price - fill_price)
         realized_delta = price_diff * fill_qty - (event.commission_paid or 0.0)
+
+        remaining = position.size - fill_qty
+        if remaining > position.size * 0.001:
+            # The order filled for less than the position (e.g. a partial
+            # liquidation): shrink the position instead of closing it.
+            await repo.update_position(
+                position.id, commit=False, size=remaining,
+                realized_pnl=(position.realized_pnl or 0.0) + realized_delta,
+            )
+
+            async def after_partial_close():
+                snap = self.position_store.get(bot_id, symbol)
+                if snap is not None and snap.id == position_id:
+                    snap.size = remaining
+                logger.warning(
+                    f"[PARTIAL CLOSE] pos={position_id} {symbol} via {order.client_order_id}: {fill_qty} of "
+                    f"{position.size} closed @ {fill_price}, {remaining} still open. realized_pnl_delta={realized_delta:.4f}"
+                )
+            return after_partial_close
+
         await repo.close_position(position.id, realized_delta, commit=False)
 
         async def after_commit():
@@ -1683,6 +1712,54 @@ class OrderManager:
             for sibling in (o for o in open_orders if o.position_id == position_id and o.client_order_id != order.client_order_id):
                 await self._cancel_and_mark(symbol, sibling.client_order_id, "sibling bracket order")
         return after_commit
+
+    async def _handle_forced_close(self, event: ExecutionReportEvent) -> None:
+        """
+        A fill from an order Binance placed itself to close a position --
+        liquidation or auto-deleverage. It carries Binance's own client id,
+        so it used to be dropped as "unknown", and the ledger only caught up
+        minutes later through the position check. Now it's recorded as an
+        exit order on the coin's position and booked like any exit fill: the
+        position closes, or shrinks if only part of it was liquidated.
+        """
+        kind = "ADL" if event.client_order_id.startswith("adl") else "LIQUIDATION"
+        what = "auto-deleveraged" if kind == "ADL" else "liquidated"
+        snap = next((p for p in self.position_store.all_open() if p.symbol == event.symbol), None)
+        if snap is None:
+            message = (f"Binance {what} {event.filled_quantity:g} {event.symbol} ({event.client_order_id}), but the bot "
+                       f"tracks no position on {event.symbol}. Anything left shows up as an untracked position.")
+            logger.critical(f"[{kind}] {message}")
+            await send_alert(f"Position {what} by Binance: {event.symbol}", message)
+            return
+
+        async with self._locks.get(snap.bot_id, snap.symbol):
+            current = self.position_store.get(snap.bot_id, snap.symbol)
+            if current is None or current.id != snap.id:
+                return
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                if await repo.get_order_by_client_id(event.client_order_id) is None:
+                    await repo.create_pending_order({
+                        "client_order_id": event.client_order_id,
+                        "exchange_order_id": event.order_id,
+                        "bot_id": snap.bot_id,
+                        "strategy_id": snap.strategy_id,
+                        "symbol": snap.symbol,
+                        "side": event.side,
+                        "order_type": OrderType.MARKET,
+                        "status": OrderStatus.NEW,
+                        "price": event.average_price or snap.avg_entry_price,
+                        "quantity": event.filled_quantity,
+                        "position_id": snap.id,
+                        "leg": kind,
+                        "review_reason": f"placed by Binance: position {what}",
+                    })
+            await self._apply_execution_report(event)
+
+        message = (f"pos={snap.id} {snap.symbol} bot={snap.bot_id}: Binance {what} {event.filled_quantity:g} "
+                   f"@ {event.average_price:g} ({event.client_order_id}). Booked against the position.")
+        logger.critical(f"[{kind}] {message}")
+        await send_alert(f"Position {what} by Binance: {snap.symbol}", message)
 
     async def recover_closed_position(self, snap: PositionSnapshot) -> bool:
         """
@@ -2014,7 +2091,30 @@ class OrderManager:
     # ------------------------------------------------------------------
     # Reconciliation — resolves orders left ambiguous by a timeout/crash
     # ------------------------------------------------------------------
+    async def _release_settled_pending_markers(self) -> None:
+        """
+        Releases pending-entry markers whose order already has a final
+        outcome -- a safety net in case a path that ends an entry's life ever
+        misses clearing it. A marker whose order is still unresolved (e.g.
+        Binance unreachable, so reconciliation can't tell whether it filled)
+        keeps blocking a second entry for that bot, however long that takes.
+        """
+        stale = self.position_store.pending_markers_older_than(_PENDING_ENTRY_MAX_AGE_SECONDS)
+        if not stale:
+            return
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            for (bot_id, symbol), client_order_id in stale:
+                order = await repo.get_order_by_client_id(client_order_id)
+                if order is None or OrderStateMachine.is_terminal(order.status):
+                    self.position_store.clear_pending(bot_id, symbol, client_order_id)
+                    logger.warning(
+                        f"Released the pending-entry marker for bot={bot_id} {symbol}: "
+                        f"{client_order_id} is {order.status.value if order else 'missing'}."
+                    )
+
     async def resolve_stale_orders(self) -> None:
+        await self._release_settled_pending_markers()
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
             # Broader than the name suggests: every still-open order past

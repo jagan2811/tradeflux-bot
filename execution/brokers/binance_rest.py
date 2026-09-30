@@ -558,8 +558,11 @@ class BinanceRestClient:
         try:
             algo_raw = await self._request("GET", "/fapi/v1/openAlgoOrders", {}, retryable=True)
         except Exception as e:
-            logger.error(f"get_open_orders: fetching open algo orders failed, returning regular-book orders only: {e}")
-            algo_raw = []
+            # Every take-profit/stop-loss lives on the algo book. Returning the
+            # regular book alone made callers act on half the picture: the
+            # emergency stop reported success with every bracket still
+            # resting, and reconciliation took every bracket for missing.
+            raise ExecutionError(f"Couldn't fetch open conditional (algo) orders: {e}") from e
         algo_list = algo_raw if isinstance(algo_raw, list) else algo_raw.get("orders", [])
         if symbol:
             algo_list = [a for a in algo_list if (a.get("symbol") or "").upper() == symbol.upper()]

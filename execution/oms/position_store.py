@@ -10,14 +10,12 @@ from core.time_utils import utcnow
 
 logger = setup_logger("PositionStore")
 
-# Safety valve for the pending-entry marker (see mark_pending/is_flat
-# below): if nothing ever clears it -- which should never happen, since
-# every code path that can end an entry order's life (fill, reject,
-# expire, or the reconciliation loop's own direct EXPIRE write) clears it
-# -- treat the bot/symbol as flat again after this long rather than
-# blocking new entries forever on a bug elsewhere. Comfortably above
-# STALE_ORDER_TIMEOUT_SECONDS + one reconciliation cycle so it never fires
-# during the normal PENDING_NEW -> terminal resolution window.
+# A pending-entry marker older than this is checked against its order in
+# the database on every reconciliation pass (OrderManager.
+# _release_settled_pending_markers) and released only once that order has
+# a final outcome. It used to be released after this long no matter what,
+# so an entry whose outcome was still unknown (Binance unreachable) no
+# longer blocked a second entry for the same bot.
 _PENDING_ENTRY_MAX_AGE_SECONDS = 120.0
 
 
@@ -95,7 +93,13 @@ class PositionStore:
             self._cache = {
                 (p.bot_id, p.symbol): PositionSnapshot.from_orm(p) for p in positions
             }
-        logger.info(f"PositionStore loaded {len(self._cache)} open position(s) from DB.")
+            # Entries sent but not yet resolved when the engine stopped keep
+            # blocking (and reserving) their slot after a restart.
+            pending = await repo.list_unresolved_entry_orders()
+            now = utcnow()
+            self._pending = {(o.bot_id, o.symbol): (o.client_order_id, now) for o in pending}
+            self._pending_notional = {(o.bot_id, o.symbol): (o.price or 0.0) * (o.quantity or 0.0) for o in pending}
+        logger.info(f"PositionStore loaded {len(self._cache)} open position(s) and {len(self._pending)} unresolved entr(ies) from DB.")
 
     def mark_pending(self, bot_id: int, symbol: str, client_order_id: str, notional: float = 0.0) -> None:
         """
@@ -130,24 +134,16 @@ class PositionStore:
         if key in self._cache:
             return False
 
-        pending = self._pending.get(key)
-        if pending is None:
-            return True
+        return key not in self._pending
 
-        _, marked_at = pending
-        if (utcnow() - marked_at).total_seconds() > _PENDING_ENTRY_MAX_AGE_SECONDS:
-            # Safety valve -- see _PENDING_ENTRY_MAX_AGE_SECONDS. Whatever
-            # became of the old order is now reconciliation's problem, not
-            # a reason to block every future entry for this bot/symbol.
-            logger.warning(
-                f"Pending-entry marker for bot={bot_id} {symbol} is older than "
-                f"{_PENDING_ENTRY_MAX_AGE_SECONDS:.0f}s with no resolution -- "
-                f"clearing it and treating the bot as flat again."
-            )
-            self._pending.pop(key, None)
-            self._pending_notional.pop(key, None)
-            return True
-        return False
+    def pending_markers_older_than(self, seconds: float) -> List[Tuple[Tuple[int, str], str]]:
+        """((bot_id, symbol), client_order_id) for markers older than
+        `seconds` -- candidates for OrderManager._release_settled_pending_markers."""
+        now = utcnow()
+        return [
+            (key, client_order_id) for key, (client_order_id, marked_at) in self._pending.items()
+            if (now - marked_at).total_seconds() > seconds
+        ]
 
     def get(self, bot_id: int, symbol: str) -> Optional[PositionSnapshot]:
         return self._cache.get((bot_id, symbol))
@@ -168,14 +164,9 @@ class PositionStore:
 
     def _reserved_keys(self) -> List[Tuple[int, str]]:
         """Pending entries that still hold a reservation: not filled yet (no
-        open position for the key) and younger than the safety-valve age
-        is_flat() uses, so the two never disagree about an old marker."""
-        now = utcnow()
-        return [
-            key for key, (_, marked_at) in self._pending.items()
-            if key not in self._cache
-            and (now - marked_at).total_seconds() <= _PENDING_ENTRY_MAX_AGE_SECONDS
-        ]
+        open position for the key). A marker holds its reservation until its
+        order has an outcome, however long that takes."""
+        return [key for key in self._pending if key not in self._cache]
 
     def pending_symbols(self) -> set:
         """Coins with an entry submitted but not yet resolved -- a Binance

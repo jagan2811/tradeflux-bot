@@ -3008,13 +3008,23 @@ async def restart_all_processes(
 # "RESET" confirmation wipes local state to match. Same safety logic as
 # scripts/reset_local_state_after_exchange_reset.py's CLI, just driven
 # from the UI instead of a terminal prompt.
+async def _exchange_clear_or_503():
+    """check_exchange_clear, with a failed Binance read reported as such
+    instead of a server error (or a guess)."""
+    try:
+        return await check_exchange_clear()
+    except Exception as e:
+        logger.error(f"Couldn't read Binance's positions/orders for Reset Account: {e}")
+        raise HTTPException(status_code=503, detail="Couldn't read your positions and orders from Binance. Try again in a moment.")
+
+
 @app.get("/api/system/reset-account/status")
 async def reset_account_status(
     _local: None = Depends(verify_local_access),
     _key:   None = Depends(verify_api_key),
 ):
     active = await kill_switch_is_active()
-    is_clear, open_positions, open_orders = await check_exchange_clear()
+    is_clear, open_positions, open_orders = await _exchange_clear_or_503()
     since = await last_local_activity()
     balance = await exchange_balance_state(since)
     return {
@@ -3056,7 +3066,7 @@ async def reset_account_wipe(
     # passed since the UI last checked, and this is the one guard standing
     # between "matches a real exchange reset" and "silently describes a
     # state that no longer exists."
-    is_clear, open_positions, open_orders = await check_exchange_clear()
+    is_clear, open_positions, open_orders = await _exchange_clear_or_503()
     if not is_clear:
         raise HTTPException(
             status_code=409,

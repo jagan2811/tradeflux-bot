@@ -228,9 +228,13 @@ async def test_get_open_orders_filters_algo_book_by_symbol_client_side(monkeypat
     assert [o["clientOrderId"] for o in result] == ["a"]
 
 
-async def test_get_open_orders_survives_algo_book_failure(monkeypatch):
-    """A failed algo-book fetch must not blow up the whole call -- it
-    should degrade to regular-book-only results rather than raise."""
+async def test_get_open_orders_raises_when_the_algo_book_fails(monkeypatch):
+    """Every take-profit/stop-loss lives on the algo book: a failed fetch must
+    raise, not quietly return the regular book alone (callers acted on half
+    the picture -- the emergency stop reported success with brackets still
+    resting)."""
+    from core.exceptions import ExecutionError
+
     async def fast_sleep(_seconds):
         pass
     monkeypatch.setattr("execution.brokers.binance_rest.asyncio.sleep", fast_sleep)
@@ -241,10 +245,8 @@ async def test_get_open_orders_survives_algo_book_failure(monkeypatch):
         return httpx.Response(500, json={"msg": "internal error"})
 
     client = _client_with_transport(handler)
-    result = await client.get_open_orders()
-
-    assert len(result) == 1
-    assert result[0]["clientOrderId"] == "x"
+    with pytest.raises(ExecutionError, match="conditional"):
+        await client.get_open_orders()
 
 
 async def test_total_margin_balance_usd_is_cached_within_ttl(monkeypatch):
