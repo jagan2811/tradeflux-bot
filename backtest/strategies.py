@@ -17,6 +17,7 @@ while its coin holds a position (OrderManager.submit_entry), so exits are
 the take-profit, stop and time limit only -- the same here.
 """
 import inspect
+import re
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
@@ -106,7 +107,8 @@ def catalog() -> List[Dict]:
         doc = inspect.getdoc(cls) or ""
         out.append({
             "id": strategy_id,
-            "name": cls.__name__.replace("Strategy", "").replace("_", " "),
+            # "GoalHunterStrategy" -> "Goal Hunter", "EMACrossStrategy" -> "EMA Cross".
+            "name": re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", cls.__name__.replace("Strategy", "")),
             "description": doc.split("\n\n")[0].replace("\n", " ").strip(),
             "params": strategy_params_schema(strategy_id),
             "fast_path": has_fast_path(strategy_id),

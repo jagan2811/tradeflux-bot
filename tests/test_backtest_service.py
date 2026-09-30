@@ -142,7 +142,8 @@ async def test_setup_endpoints(api):
     assert len(strategies) == 14 and any(s["fast_path"] for s in strategies)
     assert (await client.get("/api/backtest/defaults")).json()["max_daily_drawdown_pct"] == 0.10
     coins = (await client.get("/api/backtest/coins")).json()
-    assert SYMBOL in coins["cached"]["mainnet"]
+    cached = {c["symbol"]: c for c in coins["cached"]["mainnet"]}
+    assert cached[SYMBOL]["first"] < cached[SYMBOL]["last"]
 
 
 async def test_availability_and_estimate(api):

@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.dependencies import get_db_session, verify_api_key, verify_local_access
 from backtest import service
-from backtest.data import DATA_DIR, MINUTE_MS, TIMEFRAMES, load_cached_klines
+from backtest.data import DATA_DIR, MINUTE_MS, TIMEFRAMES, index_entry, load_cached_klines
 from backtest.strategies import catalog, strategy_class
 
 router = APIRouter(prefix="/api/backtest", tags=["backtest"])
@@ -108,12 +108,18 @@ async def get_defaults():
 
 @router.get("/coins")
 async def list_coins(session: AsyncSession = Depends(get_db_session)):
-    """The bots' coins and every coin with downloaded history, per source."""
+    """The bots' coins and every coin with downloaded history per source,
+    with its first and last candle (ms)."""
     bots = [r[0] for r in (await session.execute(text("SELECT symbol FROM bots ORDER BY symbol"))).fetchall()]
     cached = {}
     for source in _SOURCES:
         folder = DATA_DIR / "klines" / source
-        cached[source] = sorted(p.stem for p in folder.glob("*.npz")) if folder.exists() else []
+        names = sorted(p.stem for p in folder.glob("*.npz")) if folder.exists() else []
+        rows = []
+        for name in names:
+            entry = index_entry(source, name) or {}
+            rows.append({"symbol": name, "first": entry.get("first"), "last": entry.get("last")})
+        cached[source] = rows
     return {"bot_coins": bots, "cached": cached}
 
 
