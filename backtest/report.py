@@ -26,7 +26,12 @@ _BOOTSTRAP_SAMPLES = 2000
 def _bootstrap_trades(values: np.ndarray, rng: np.random.Generator) -> Optional[List[float]]:
     if len(values) < 2:
         return None
-    means = rng.choice(values, size=(_BOOTSTRAP_SAMPLES, len(values)), replace=True).mean(axis=1)
+    # In batches: a year's ~30,000 trades x 2,000 resamples at once is ~0.5 GB.
+    batch = max(1, 2_000_000 // len(values))
+    means = np.concatenate([
+        rng.choice(values, size=(min(batch, _BOOTSTRAP_SAMPLES - i), len(values)), replace=True).mean(axis=1)
+        for i in range(0, _BOOTSTRAP_SAMPLES, batch)
+    ])
     return [float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))]
 
 

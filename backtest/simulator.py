@@ -147,31 +147,28 @@ def simulate(
     """
     symbols = grid.symbols
     col = {s: j for j, s in enumerate(symbols)}
-    if signals is None:
-        signals = {
-            s: compute_signals(grid.high[:, j], grid.low[:, j], grid.close[:, j], config.params, config.leverage)
-            for j, s in enumerate(symbols)
-        }
-
     close_times = grid.close_times
     first = 0 if start_ms is None else int(np.searchsorted(close_times, start_ms))
     rows = range(first, len(close_times))
     mark = _ffill(grid.close)
     blocked = _windows_mask(close_times, entries_blocked_windows)
 
-    # Candidate entries per row: coin columns whose signal passes the
-    # strategy-level gates (confidence, shorts).
-    side_matrix = np.stack([signals[s].side for s in symbols], axis=1) if symbols else np.zeros((len(close_times), 0))
-    conf_matrix = np.stack([signals[s].confidence for s in symbols], axis=1) if symbols else side_matrix
-    wanted = (side_matrix != 0) & (conf_matrix >= config.min_confidence)
-    if not config.allow_shorts:
-        wanted &= side_matrix > 0
-    cand_rows, cand_cols = np.nonzero(wanted)
-    candidates: Dict[int, List[int]] = {}
-    for r, c in zip(cand_rows, cand_cols):
-        if r >= first:
-            candidates.setdefault(int(r), []).append(int(c))
-    take_profit_pct = {s: signals[s].take_profit_pct for s in symbols}
+    # Candidate entries per row -- (coin column, side, take-profit %) for
+    # signals that pass the strategy-level gates (confidence, shorts).
+    # Each coin's full signal arrays are dropped once its candidates are
+    # out: a year of 100 coins would otherwise hold ~2 GB of them.
+    candidates: Dict[int, List[Tuple[int, int, float]]] = {}
+    for j, s in enumerate(symbols):
+        sig = signals[s] if signals is not None else compute_signals(
+            grid.high[:, j], grid.low[:, j], grid.close[:, j], config.params, config.leverage)
+        wanted = (sig.side != 0) & (sig.confidence >= config.min_confidence)
+        if not config.allow_shorts:
+            wanted &= sig.side > 0
+        for r in np.nonzero(wanted)[0]:
+            if r >= first:
+                candidates.setdefault(int(r), []).append((j, int(sig.side[r]), float(sig.take_profit_pct[r])))
+    for row in candidates.values():
+        row.sort()
 
     # Funding events by row.
     funding_at: Dict[int, List[Tuple[int, float]]] = {}
@@ -274,7 +271,7 @@ def simulate(
                     target_notional = config.max_aggregate_notional_pct * baseline / max(1, config.max_concurrent_positions) * config.leverage
                 else:
                     target_notional = config.investment_amount * _STRATEGY_CAPITAL_ENVELOPE_PCT
-                for j in candidates[r]:
+                for j, side, tp_pct in candidates[r]:
                     price = grid.close[r, j]
                     if j in open_pos or math.isnan(price) or price <= 0:
                         continue
@@ -287,9 +284,8 @@ def simulate(
                     committed = sum(p.qty * mark[r, jj] for jj, p in open_pos.items() if not math.isnan(mark[r, jj]))
                     if committed + notional > capacity * config.max_aggregate_notional_pct:
                         continue
-                    side = int(side_matrix[r, j])
                     fill = price * (1 + side * config.entry_slippage_pct / 100.0)
-                    tp = fill * (1 + side * take_profit_pct[symbols[j]][r] / 100.0)
+                    tp = fill * (1 + side * tp_pct / 100.0)
                     sl = fill * (1 - side * config.stop_loss_pct / 100.0) if config.stop_loss_pct else None
                     trade = Trade(symbol=symbols[j], side=side, entry_time=now, entry_price=fill, qty=qty,
                                   take_profit=tp, stop_loss=sl, entry_fee=qty * fill * fee, entry_row=r)

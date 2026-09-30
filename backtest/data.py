@@ -254,7 +254,7 @@ class MinuteGrid:
     open_times[i]; a coin with no candle that minute holds NaN."""
     symbols: List[str]
     open_times: np.ndarray            # int64 ms, shape (T,)
-    open: np.ndarray                  # float64, shape (T, S)
+    open: Optional[np.ndarray]        # float64, shape (T, S); None when not loaded
     high: np.ndarray
     low: np.ndarray
     close: np.ndarray
@@ -267,19 +267,20 @@ class MinuteGrid:
 
 
 def build_grid(klines: Dict[str, Dict[str, np.ndarray]], start_ms: int, end_ms: int,
-               funding: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None) -> MinuteGrid:
+               funding: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None, with_open: bool = True) -> MinuteGrid:
     symbols = sorted(klines)
     start_ms -= start_ms % MINUTE_MS
     open_times = np.arange(start_ms, end_ms, MINUTE_MS, dtype=np.int64)
     shape = (len(open_times), len(symbols))
-    arrays = {k: np.full(shape, np.nan) for k in ("open", "high", "low", "close")}
+    # The simulator never reads opens; skipping them saves ~420 MB a year.
+    arrays = {k: np.full(shape, np.nan) for k in (("open", "high", "low", "close") if with_open else ("high", "low", "close"))}
     for j, symbol in enumerate(symbols):
         k = klines[symbol]
         idx = (k["open_time"] - start_ms) // MINUTE_MS
         inside = (idx >= 0) & (idx < len(open_times)) & (k["open_time"] % MINUTE_MS == 0)
         for field in arrays:
             arrays[field][idx[inside], j] = k[field][inside]
-    return MinuteGrid(symbols, open_times, arrays["open"], arrays["high"], arrays["low"], arrays["close"],
+    return MinuteGrid(symbols, open_times, arrays.get("open"), arrays["high"], arrays["low"], arrays["close"],
                       funding or {})
 
 
@@ -296,4 +297,4 @@ def grid_from_cache(symbols: Iterable[str], start_ms: int, end_ms: int, source: 
         f = load_cached_funding(source, symbol)
         if f is not None:
             funding[symbol] = (f["time"], f["rate"])
-    return build_grid(klines, start_ms - history_minutes * MINUTE_MS, end_ms, funding)
+    return build_grid(klines, start_ms - history_minutes * MINUTE_MS, end_ms, funding, with_open=False)
