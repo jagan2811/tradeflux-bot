@@ -164,10 +164,19 @@ def _healthcheck_thread(children: list) -> None:
     if not pinger.enabled:
         return
     log("Pinging the supervisor's uptime check every minute.")
+    reachable = True
     while True:
         now = time.monotonic()
         problem = supervisor_problem({c.name: now - c.down_since for c in children if c.down_since is not None})
-        pinger.ping_sync(ok=problem is None, reason=problem)
+        before = pinger.last_ok
+        delivered = pinger.ping_sync(ok=problem is None, reason=problem)
+        # Its shared logger has no console under pythonw -- note changes here.
+        if delivered and pinger.last_ok != before:
+            log(f"Uptime check: reporting {'healthy' if pinger.last_ok else f'a failure -- {problem}'}.")
+        if delivered != reachable:
+            reachable = delivered
+            log("Uptime check: ping URL reachable again." if delivered
+                else "Uptime check: couldn't reach the ping URL (will keep trying).")
         time.sleep(PING_EVERY_SECONDS)
 
 
