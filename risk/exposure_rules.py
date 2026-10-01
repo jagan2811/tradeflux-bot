@@ -41,10 +41,13 @@ def rolling_betas(closes: np.ndarray, reference: np.ndarray, lookback: int, min_
     ref = pd.Series(np.log(reference)).diff()
     coins = pd.DataFrame(np.log(closes)).diff()
     out = np.full(closes.shape, np.nan)
-    ref_var = ref.rolling(lookback, min_periods=min_periods).var()
     for j in range(closes.shape[1]):
-        cov = coins[j].rolling(lookback, min_periods=min_periods).cov(ref)
-        out[:, j] = (cov / ref_var).to_numpy()
+        # BTC's variance over the same hours the coin has (a gap in the coin
+        # would otherwise leave covariance and variance on different hours).
+        paired = ref.where(coins[j].notna())
+        cov = coins[j].rolling(lookback, min_periods=min_periods).cov(paired)
+        var = paired.rolling(lookback, min_periods=min_periods).var()
+        out[:, j] = (cov / var).to_numpy()
     return out
 
 

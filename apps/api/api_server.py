@@ -233,6 +233,17 @@ class SignalConfidencePayload(BaseModel):
 class AllowShortPositionsPayload(BaseModel):
     enabled: bool
 
+class OrderExecutionPayload(BaseModel):
+    # Each field optional: the Risk tab saves one control at a time.
+    limit_entries_enabled: Optional[bool] = None
+    limit_entry_timeout_minutes: Optional[float] = Field(default=None, ge=1, le=15)
+    limit_take_profit_enabled: Optional[bool] = None
+
+class ExposureCapPayload(BaseModel):
+    enabled: Optional[bool] = None
+    # % of the day's starting equity, BTC-weighted (risk/exposure_rules.py).
+    cap_pct: Optional[float] = Field(default=None, ge=5, le=200)
+
 class RiskLimitsPayload(BaseModel):
     # How many positions may be open across ALL bots at once
     # (RiskEngine.validate_portfolio_exposure) -- a new entry is blocked
@@ -1200,6 +1211,91 @@ async def set_allow_short_positions(
     await session.commit()
     logger.info(f"Global short positions {'ENABLED' if payload.enabled else 'disabled (long-only)'} via dashboard.")
     return {"status": "success", "enabled": payload.enabled}
+
+async def _write_settings(session: AsyncSession, flags: dict, values: dict) -> None:
+    for key, val in flags.items():
+        await session.execute(text("""
+            INSERT INTO system_flags (key, value) VALUES (:key, :val)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+        """), {"key": key, "val": val})
+    for key, val in values.items():
+        await session.execute(text("""
+            INSERT INTO system_settings (key, value) VALUES (:key, :val)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+        """), {"key": key, "val": val})
+    await session.commit()
+
+
+async def _read_settings(session: AsyncSession, flag_keys, value_keys):
+    flags = {r[0]: bool(r[1]) for r in (await session.execute(
+        text("SELECT key, value FROM system_flags WHERE key IN :keys").bindparams(bindparam("keys", expanding=True)),
+        {"keys": list(flag_keys)})).fetchall()}
+    values = {r[0]: float(r[1]) for r in (await session.execute(
+        text("SELECT key, value FROM system_settings WHERE key IN :keys").bindparams(bindparam("keys", expanding=True)),
+        {"keys": list(value_keys)})).fetchall()}
+    return flags, values
+
+
+@app.get("/api/settings/order-execution")
+async def get_order_execution(session: AsyncSession = Depends(get_db_session)):
+    """Limit entries / limit take-profits (OrderManager; off by default) and
+    how limit entries fared over the last 24 h."""
+    flags, values = await _read_settings(session, ("limit_entries_enabled", "limit_take_profit_enabled"),
+                                         ("limit_entry_timeout_minutes",))
+    stats = (await session.execute(text("""
+        SELECT COUNT(*) AS placed,
+               COUNT(*) FILTER (WHERE CAST(status AS TEXT) = 'FILLED' OR COALESCE(filled_quantity, 0) > 0) AS filled,
+               COUNT(*) FILTER (WHERE CAST(status AS TEXT) IN ('CANCELED', 'EXPIRED') AND COALESCE(filled_quantity, 0) = 0) AS cancelled
+        FROM order_executions
+        WHERE leg = 'ENTRY' AND CAST(order_type AS TEXT) = 'LIMIT' AND created_at >= :since
+    """), {"since": utcnow() - timedelta(hours=24)})).mappings().one()
+    return {
+        "limit_entries_enabled": flags.get("limit_entries_enabled", False),
+        "limit_entry_timeout_minutes": values.get("limit_entry_timeout_minutes", 5.0),
+        "limit_take_profit_enabled": flags.get("limit_take_profit_enabled", False),
+        "last_24h": dict(stats),
+    }
+
+
+@app.post("/api/settings/order-execution", dependencies=[Depends(verify_api_key)])
+async def set_order_execution(payload: OrderExecutionPayload, session: AsyncSession = Depends(get_db_session)):
+    # trading_engine.py polls these every 5 s (_poll_order_execution).
+    flags = {k: v for k, v in {"limit_entries_enabled": payload.limit_entries_enabled,
+                               "limit_take_profit_enabled": payload.limit_take_profit_enabled}.items() if v is not None}
+    values = {"limit_entry_timeout_minutes": payload.limit_entry_timeout_minutes} \
+        if payload.limit_entry_timeout_minutes is not None else {}
+    await _write_settings(session, flags, values)
+    logger.info(f"Order execution settings changed via dashboard: {flags} {values}")
+    return await get_order_execution(session)
+
+
+@app.get("/api/settings/exposure-cap")
+async def get_exposure_cap(session: AsyncSession = Depends(get_db_session)):
+    """The BTC-weighted exposure cap's setting, and its live state as the
+    engine last published it (engine_health.exposure)."""
+    flags, values = await _read_settings(session, ("btc_exposure_cap_enabled",), ("btc_exposure_cap_pct",))
+    row = (await session.execute(text("SELECT exposure, updated_at FROM engine_health WHERE id = 1"))).fetchone()
+    live = (row[0] or {}) if row else {}
+    return {
+        "enabled": flags.get("btc_exposure_cap_enabled", False),
+        "cap_pct": values.get("btc_exposure_cap_pct", 25.0),
+        "exposure_pct": live.get("exposure_pct"),
+        "betas_updated_at": live.get("betas_updated_at"),
+        "coins": live.get("coins"),
+        "median_beta": live.get("median_beta"),
+        "last_error": live.get("last_error"),
+        "engine_updated_at": row[1].isoformat() + "Z" if row and row[1] else None,
+    }
+
+
+@app.post("/api/settings/exposure-cap", dependencies=[Depends(verify_api_key)])
+async def set_exposure_cap(payload: ExposureCapPayload, session: AsyncSession = Depends(get_db_session)):
+    flags = {"btc_exposure_cap_enabled": payload.enabled} if payload.enabled is not None else {}
+    values = {"btc_exposure_cap_pct": payload.cap_pct} if payload.cap_pct is not None else {}
+    await _write_settings(session, flags, values)
+    logger.info(f"BTC-weighted exposure cap changed via dashboard: {flags} {values}")
+    return await get_exposure_cap(session)
+
 
 @app.get("/api/settings/risk-limits")
 async def get_risk_limits(

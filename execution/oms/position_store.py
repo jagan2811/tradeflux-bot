@@ -47,6 +47,12 @@ class PositionSnapshot:
         )
 
 
+def _side_sign(side) -> int:
+    """+1 for a BUY / LONG, -1 for a SELL / SHORT."""
+    value = side.value if hasattr(side, "value") else str(side)
+    return -1 if value.upper() in ("SELL", "SHORT") else 1
+
+
 class PositionStore:
     """
     The single read path for "what is currently open" — an in-memory cache
@@ -77,6 +83,9 @@ class PositionStore:
         # portfolio exposure until the entry fills or dies (see
         # committed_count/committed_notional).
         self._pending_notional: Dict[Tuple[int, str], float] = {}
+        # +1 for a pending long, -1 for a short -- for the BTC-weighted
+        # exposure cap (committed_exposures), which nets the two.
+        self._pending_side: Dict[Tuple[int, str], int] = {}
 
         # symbol -> (signed quantity, entry price) for positions Binance holds
         # on coins where this ledger has none -- set by the engine's untracked-
@@ -99,9 +108,10 @@ class PositionStore:
             now = utcnow()
             self._pending = {(o.bot_id, o.symbol): (o.client_order_id, now) for o in pending}
             self._pending_notional = {(o.bot_id, o.symbol): (o.price or 0.0) * (o.quantity or 0.0) for o in pending}
+            self._pending_side = {(o.bot_id, o.symbol): _side_sign(o.side) for o in pending}
         logger.info(f"PositionStore loaded {len(self._cache)} open position(s) and {len(self._pending)} unresolved entr(ies) from DB.")
 
-    def mark_pending(self, bot_id: int, symbol: str, client_order_id: str, notional: float = 0.0) -> None:
+    def mark_pending(self, bot_id: int, symbol: str, client_order_id: str, notional: float = 0.0, side: int = 1) -> None:
         """
         Records that an entry order is in flight for (bot_id, symbol) --
         called by OrderManager.submit_entry right after the PENDING_NEW
@@ -115,6 +125,7 @@ class PositionStore:
         """
         self._pending[(bot_id, symbol)] = (client_order_id, utcnow())
         self._pending_notional[(bot_id, symbol)] = notional
+        self._pending_side[(bot_id, symbol)] = side
 
     def clear_pending(self, bot_id: int, symbol: str, client_order_id: Optional[str] = None) -> None:
         """
@@ -128,6 +139,7 @@ class PositionStore:
         if client_order_id is None or self._pending.get(key, (None, None))[0] == client_order_id:
             self._pending.pop(key, None)
             self._pending_notional.pop(key, None)
+            self._pending_side.pop(key, None)
 
     def is_flat(self, bot_id: int, symbol: str) -> bool:
         key = (bot_id, symbol)
@@ -192,6 +204,23 @@ class PositionStore:
         return self.aggregate_notional(mark_prices) + external + sum(
             self._pending_notional.get(key, 0.0) for key in self._reserved_keys()
         )
+
+    def committed_exposures(self, mark_prices: Dict[str, float]) -> List[Tuple[str, int, float]]:
+        """(symbol, side, notional) for everything committed_notional counts --
+        open positions marked to market, pending entries at their approved
+        size, untracked Binance positions -- for the BTC-weighted exposure
+        cap (risk/exposure_rules.py). side is +1 long, -1 short."""
+        out = [
+            (snap.symbol, 1 if snap.side == "LONG" else -1,
+             abs(snap.size) * (mark_prices.get(snap.symbol) or snap.avg_entry_price))
+            for snap in self._cache.values()
+        ]
+        out += [(key[1], self._pending_side.get(key, 1), self._pending_notional.get(key, 0.0)) for key in self._reserved_keys()]
+        out += [
+            (symbol, 1 if qty > 0 else -1, abs(qty) * (mark_prices.get(symbol) or entry or 0.0))
+            for symbol, (qty, entry) in self.external_positions.items()
+        ]
+        return out
 
     def upsert(self, position: Position) -> None:
         self._cache[(position.bot_id, position.symbol)] = PositionSnapshot.from_orm(position)

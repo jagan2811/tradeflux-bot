@@ -19,6 +19,7 @@ from core.singleton_lock import claim_singleton, heartbeat_loop, watch_heartbeat
 from core.alerting import require_alerts_in_live_mode, send_alert
 
 from database.connection import AsyncSessionLocal
+from risk.beta_tracker import BetaTracker
 
 from market_data.adapters.binance_ws import BinanceWebSocketAdapter
 from market_data.adapters.binance_symbol_validator import symbol_exists_on_binance
@@ -289,6 +290,11 @@ class TradingEngine:
         )
         # Late-bound to break the constructor cycle kill_switch -> order_manager -> risk_manager -> kill_switch.
         self.kill_switch.attach_order_manager(self.order_manager)
+        # Betas for the BTC-weighted exposure cap. Only fetched while the cap
+        # is on (started by _poll_order_execution) -- it costs public API calls.
+        self.beta_tracker = BetaTracker(settings.binance_rest_base, lambda: [s.symbol for s in self._bot_map.values()])
+        self.order_manager.beta_tracker = self.beta_tracker
+        self._beta_task: Optional[asyncio.Task] = None
 
         # Every evaluated signal, batched into the `signals` table for the
         # Signal Analytics tab (database/signal_store.py).
@@ -549,25 +555,92 @@ class TradingEngine:
                 async with AsyncSessionLocal() as session:
                     await session.execute(text("""
                         INSERT INTO engine_health (id, instance_id, user_stream_connected, last_broker_reconcile_at,
-                                                   account_problems, updated_at)
-                        VALUES (1, :instance, :connected, :reconciled, CAST(:problems AS JSONB), :now)
+                                                   account_problems, exposure, updated_at)
+                        VALUES (1, :instance, :connected, :reconciled, CAST(:problems AS JSONB),
+                                CAST(:exposure AS JSONB), :now)
                         ON CONFLICT (id) DO UPDATE SET
                             instance_id = EXCLUDED.instance_id,
                             user_stream_connected = EXCLUDED.user_stream_connected,
                             last_broker_reconcile_at = EXCLUDED.last_broker_reconcile_at,
                             account_problems = EXCLUDED.account_problems,
+                            exposure = EXCLUDED.exposure,
                             updated_at = EXCLUDED.updated_at
                     """), {
                         "instance": self._singleton_instance_id,
                         "connected": user_stream.connected if user_stream is not None else None,
                         "reconciled": self.order_manager.last_broker_reconcile_at,
                         "problems": json.dumps(self._account_problems),
+                        "exposure": json.dumps(await self._exposure_status()),
                         "now": utcnow(),
                     })
                     await session.commit()
             except Exception as e:
                 logger.debug(f"Engine health publish failed: {e}")
             await asyncio.sleep(5)
+
+    async def _exposure_status(self) -> Dict:
+        """The BTC-weighted exposure cap's state, for the Risk tab."""
+        om = self.order_manager
+        status = {"cap_pct": om.btc_exposure_cap_pct, "exposure_pct": None, **self.beta_tracker.status()}
+        try:
+            baseline = await om._get_daily_equity_baseline()
+            if baseline > 0:
+                status["exposure_pct"] = om.btc_exposure() / baseline * 100.0
+        except Exception as e:
+            logger.debug(f"Couldn't compute BTC-weighted exposure: {e}")
+        return status
+
+    # ------------------------------------------------------------------
+    # ORDER EXECUTION / EXPOSURE CAP POLLING  (bridges the Risk tab ↔ OrderManager)
+    # ------------------------------------------------------------------
+    async def _poll_order_execution(self):
+        """
+        Reads the Risk tab's order-execution and exposure-cap settings every
+        5 s into OrderManager (see its docstring for each). Starts the beta
+        tracker the first time the cap is on.
+        """
+        om = self.order_manager
+        while self.is_running:
+            try:
+                async with AsyncSessionLocal() as session:
+                    flags = {r[0]: bool(r[1]) for r in (await session.execute(text(
+                        "SELECT key, value FROM system_flags WHERE key IN "
+                        "('limit_entries_enabled', 'limit_take_profit_enabled', 'btc_exposure_cap_enabled')"
+                    ))).fetchall()}
+                    values = {r[0]: float(r[1]) for r in (await session.execute(text(
+                        "SELECT key, value FROM system_settings WHERE key IN "
+                        "('limit_entry_timeout_minutes', 'btc_exposure_cap_pct')"
+                    ))).fetchall()}
+                limit_entries = flags.get("limit_entries_enabled", False)
+                limit_tp = flags.get("limit_take_profit_enabled", False)
+                timeout = values.get("limit_entry_timeout_minutes", 5.0)
+                cap = values.get("btc_exposure_cap_pct", 25.0) if flags.get("btc_exposure_cap_enabled", False) else None
+                if (limit_entries, timeout) != (om.limit_entries_enabled, om.limit_entry_timeout_minutes):
+                    logger.info(f"[ORDER EXECUTION] Limit entries {'ON' if limit_entries else 'off'}"
+                                f"{f' (cancel after {timeout:g} min)' if limit_entries else ''} via dashboard.")
+                    om.limit_entries_enabled, om.limit_entry_timeout_minutes = limit_entries, timeout
+                if limit_tp != om.limit_take_profit_enabled:
+                    logger.info(f"[ORDER EXECUTION] Limit take-profits {'ON' if limit_tp else 'off'} via dashboard "
+                                f"(applies to new positions).")
+                    om.limit_take_profit_enabled = limit_tp
+                if cap != om.btc_exposure_cap_pct:
+                    logger.info(f"[EXPOSURE CAP] BTC-weighted cap {f'{cap:g}%' if cap is not None else 'off'} via dashboard.")
+                    om.btc_exposure_cap_pct = cap
+                if cap is not None and (self._beta_task is None or self._beta_task.done()):
+                    self._beta_task = asyncio.create_task(self.beta_tracker.run(lambda: self.is_running))
+            except Exception as e:
+                logger.error(f"Order-execution settings poll failed: {e}")
+            await asyncio.sleep(5)
+
+    async def _periodic_limit_entry_expiry(self):
+        """Every 15 s, cancels limit entries past their timeout -- runs even
+        with limit entries off, so ones placed before switching off still go."""
+        while self.is_running:
+            await asyncio.sleep(15)
+            try:
+                await self.order_manager.cancel_expired_limit_entries()
+            except Exception as e:
+                logger.error(f"Limit-entry expiry sweep failed: {e}")
 
     # ------------------------------------------------------------------
     # ALLOW SHORT POSITIONS POLLING  (bridges dashboard Risk-tab toggle ↔ engine)
@@ -1507,6 +1580,8 @@ class TradingEngine:
         asyncio.create_task(self._poll_dynamic_sizing())      # ← bridges the Risk tab's dynamic-sizing toggle
         asyncio.create_task(self._poll_min_signal_confidence())  # ← bridges the Risk tab's confidence slider
         asyncio.create_task(self._poll_risk_limits())         # ← bridges the Risk tab's position/margin controls
+        asyncio.create_task(self._poll_order_execution())     # ← bridges the Risk tab's order types and exposure cap
+        asyncio.create_task(self._periodic_limit_entry_expiry())  # ← cancels limit entries past their timeout
         asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
         asyncio.create_task(self._poll_bot_roster())         # ← picks up bots created/deleted/edited in the dashboard
         asyncio.create_task(self._poll_manual_close_requests())  # ← bridges the "Market Close Position" button

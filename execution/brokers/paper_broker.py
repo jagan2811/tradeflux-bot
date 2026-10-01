@@ -221,6 +221,12 @@ class PaperBrokerClient(BrokerClient):
 
         order["status"] = OrderStatus.NEW.value
         self.resting_orders[client_order_id] = order
+        if order_type.upper() == OrderType.LIMIT.value and self._is_triggered(order, mock_price):
+            # A marketable limit fills at once at the market price (no worse
+            # than its limit), as on the exchange.
+            task = asyncio.create_task(self._fill_resting_order(order, mock_price))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
         logger.info(f"Paper Order Resting: {symbol} {side} {quantity} {order_type} @ trigger {stop_price}")
         return {**order, "executedQty": "0", "avgPrice": "0", "updateTime": int(time.time() * 1000)}
 

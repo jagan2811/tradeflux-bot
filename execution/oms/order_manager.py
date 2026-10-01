@@ -2,7 +2,7 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy import text
@@ -15,6 +15,7 @@ from core.exceptions import (
 from core.logging import setup_logger, notify
 from core.alerting import send_alert
 from risk.position_rules import compute_exit_levels
+from risk.exposure_rules import btc_weighted_exposure, exposure_cap_allows
 from core.time_utils import trading_day, utcnow, utcfromtimestamp, to_epoch_ms
 from core.models.enums import OrderSide, OrderType, OrderStatus, PositionSide, PositionStatus, ExitReason
 from core.models.events import SignalEvent, ExecutionReportEvent
@@ -32,6 +33,10 @@ from execution.oms.recovery import match_closing_fills
 from risk.risk_manager import RiskManager
 
 logger = setup_logger("OrderManager")
+
+# review_reason written on a limit entry the timeout sweep cancels -- marks a
+# partial fill that then got cancelled as expected, not an incident.
+LIMIT_ENTRY_TIMEOUT_REASON = "limit entry not filled in time"
 
 _ACK_STATUS_MAP = {
     "NEW": OrderStatus.NEW,
@@ -135,6 +140,23 @@ class OrderManager:
         # (isolated margin) -- see _entry_block_reason and submit_entry.
         self.account_block_reason: Optional[str] = None
         self.blocked_symbols: Dict[str, str] = {}
+        # Order types and the correlated-exposure cap, set live from the Risk
+        # tab (TradingEngine._poll_order_execution). All off = market orders
+        # and no cap, the original behaviour.
+        #   limit entries: a GTC LIMIT at the signal price -- fills at that
+        #   price or better (never above it for a buy), resting as a maker
+        #   order when it doesn't fill at once; cancelled after the timeout
+        #   (cancel_expired_limit_entries).
+        #   limit take-profits: a reduce-only LIMIT at the take-profit price
+        #   instead of a TAKE_PROFIT_MARKET algo order.
+        #   btc_exposure_cap_pct: refuse an entry that would take the
+        #   BTC-weighted exposure (risk/exposure_rules.py) past this % of the
+        #   day's starting equity; betas from self.beta_tracker.
+        self.limit_entries_enabled = False
+        self.limit_entry_timeout_minutes = 5.0
+        self.limit_take_profit_enabled = False
+        self.btc_exposure_cap_pct: Optional[float] = None
+        self.beta_tracker = None
 
     async def _get_daily_equity_baseline(self) -> float:
         """
@@ -250,7 +272,10 @@ class OrderManager:
                 logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): Binance holds an untracked position on this coin.")
                 return EntryOutcome(blocked_reason="untracked Binance position on this coin")
 
-            qty = await self._cap_to_max_quantity(symbol, signal.order_type.value, qty, signal.strategy_id)
+            limit_entry = self.limit_entries_enabled
+            order_type = OrderType.LIMIT if limit_entry else signal.order_type
+            side_sign = 1 if signal.side == OrderSide.BUY else -1
+            qty = await self._cap_to_max_quantity(symbol, order_type.value, qty, signal.strategy_id)
 
             try:
                 equity_baseline = await self._get_daily_equity_baseline()
@@ -276,6 +301,7 @@ class OrderManager:
                         current_aggregate_notional=self.position_store.committed_notional(self.mark_prices),
                         current_equity=current_equity,
                     )
+                    self._check_btc_exposure(symbol, side_sign, price * qty, equity_baseline)
 
                     client_order_id = IdempotencyKeyGenerator.generate_client_order_id(
                         strategy_id=signal.strategy_id, symbol=symbol, side=signal.side,
@@ -293,7 +319,7 @@ class OrderManager:
                             "strategy_id": signal.strategy_id,
                             "symbol": symbol,
                             "side": signal.side,
-                            "order_type": signal.order_type,
+                            "order_type": order_type,
                             "status": OrderStatus.PENDING_NEW,
                             "price": price,
                             "quantity": qty,
@@ -311,7 +337,7 @@ class OrderManager:
                     # direct EXPIRE path for an entry order that never made it
                     # to the broker at all; see PositionStore.is_flat's
                     # safety-valve fallback if neither ever fires.
-                    self.position_store.mark_pending(bot_id, symbol, client_order_id, notional=price * qty)
+                    self.position_store.mark_pending(bot_id, symbol, client_order_id, notional=price * qty, side=side_sign)
             except RiskViolationError as e:
                 logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): {e}")
                 return EntryOutcome(blocked_reason=f"risk: {e}")
@@ -326,9 +352,77 @@ class OrderManager:
                 await self.mark_cancelled(client_order_id, f"not sent: {block_reason}")
                 return EntryOutcome(blocked_reason=block_reason)
 
-            logger.info(f"[SIGNAL] {symbol} {signal.side.value} qty={qty} strategy={signal.strategy_id} client_order_id={client_order_id}")
-            await self._place_and_track(client_order_id, symbol, signal.side.value, signal.order_type.value, qty)
+            logger.info(
+                f"[SIGNAL] {symbol} {signal.side.value} qty={qty} strategy={signal.strategy_id} client_order_id={client_order_id}"
+                + (f" LIMIT @ {price}" if limit_entry else "")
+            )
+            await self._place_and_track(client_order_id, symbol, signal.side.value, order_type.value, qty,
+                                        price=price if limit_entry else None)
             return EntryOutcome(client_order_id=client_order_id)
+
+    def _beta(self, symbol: str) -> Optional[float]:
+        return self.beta_tracker.beta(symbol) if self.beta_tracker is not None else None
+
+    def btc_exposure(self) -> float:
+        """BTC-weighted exposure of everything committed (open, pending,
+        untracked), in $ -- longs add, shorts subtract."""
+        return btc_weighted_exposure(
+            (side, notional, self._beta(symbol))
+            for symbol, side, notional in self.position_store.committed_exposures(self.mark_prices)
+        )
+
+    def _check_btc_exposure(self, symbol: str, side: int, notional: float, equity_baseline: float) -> None:
+        """Raises RiskViolationError when this entry would take the BTC-weighted
+        exposure past the cap. Called inside the portfolio lock, with the
+        other portfolio limits."""
+        cap = self.btc_exposure_cap_pct
+        if cap is None or equity_baseline <= 0:
+            return
+        current = self.btc_exposure()
+        if not exposure_cap_allows(current, side, notional, self._beta(symbol), equity_baseline, cap):
+            raise RiskViolationError(
+                f"BTC-weighted exposure {current / equity_baseline * 100:.1f}% of equity is at the "
+                f"{cap:g}% cap"
+            )
+
+    def _take_profit_order_type(self) -> OrderType:
+        return OrderType.LIMIT if self.limit_take_profit_enabled else OrderType.TAKE_PROFIT_MARKET
+
+    async def cancel_expired_limit_entries(self) -> None:
+        """
+        Cancels limit entries still unfilled after limit_entry_timeout_minutes
+        (also ones placed before a restart, or before the setting was turned
+        off). The order's real final state is then read back from Binance and
+        applied, so a partial fill becomes a position for the filled quantity
+        (with its take-profit) instead of being lost.
+        """
+        cutoff = utcnow() - timedelta(minutes=self.limit_entry_timeout_minutes)
+        async with AsyncSessionLocal() as session:
+            rows = (await session.execute(text("""
+                SELECT client_order_id, bot_id, symbol FROM order_executions
+                WHERE leg = 'ENTRY' AND CAST(order_type AS TEXT) = 'LIMIT' AND position_id IS NULL
+                  AND CAST(status AS TEXT) IN ('NEW', 'PARTIALLY_FILLED') AND created_at < :cutoff
+            """), {"cutoff": cutoff})).fetchall()
+        for client_order_id, bot_id, symbol in rows:
+            async with self._locks.get(bot_id, symbol):
+                async with AsyncSessionLocal() as session:
+                    repo = TradingRepository(session)
+                    order = await repo.get_order_by_client_id(client_order_id)
+                    if order is None or OrderStateMachine.is_terminal(order.status):
+                        continue
+                    await repo.update_order(client_order_id, review_reason=LIMIT_ENTRY_TIMEOUT_REASON)
+                try:
+                    await self.broker.cancel_order(symbol, client_order_id)
+                except OrderNotFoundError:
+                    pass                    # filled or gone meanwhile -- the read-back below settles it
+                except Exception as e:
+                    logger.warning(f"Couldn't cancel expired limit entry {client_order_id} ({symbol}): {e}")
+                    continue
+                logger.info(f"[LIMIT ENTRY EXPIRED] {client_order_id} {symbol}: not filled within "
+                            f"{self.limit_entry_timeout_minutes:g} min -- cancelled.")
+                async with AsyncSessionLocal() as session:
+                    order = await TradingRepository(session).get_order_by_client_id(client_order_id)
+                await self._reconcile_one_order_locked(order)
 
     async def _entry_block_reason(self) -> Optional[str]:
         """Why an entry must not be sent now, or None. Checks the engine's own
@@ -362,8 +456,19 @@ class OrderManager:
             order = await repo.get_order_by_client_id(client_order_id)
             if order is None or OrderStateMachine.is_terminal(order.status):
                 return
-            await repo.update_order(client_order_id, status=OrderStatus.CANCELED, review_reason=reason[:255])
-        if order.position_id is None:
+            if order.position_id is None and order.order_type == OrderType.LIMIT and order.exchange_order_id:
+                # A resting limit entry can have partly filled before the
+                # cancel: read its real final state back from Binance instead
+                # of assuming nothing filled.
+                await repo.update_order(client_order_id, review_reason=reason[:255])
+                order = await repo.get_order_by_client_id(client_order_id)
+                read_back = True
+            else:
+                await repo.update_order(client_order_id, status=OrderStatus.CANCELED, review_reason=reason[:255])
+                read_back = False
+        if read_back:
+            await self._reconcile_one_order(order)
+        elif order.position_id is None:
             self.position_store.clear_pending(order.bot_id, order.symbol, client_order_id)
 
     async def _cap_to_max_quantity(self, symbol: str, order_type: str, qty: float, strategy_id: str) -> float:
@@ -424,6 +529,9 @@ class OrderManager:
         which would deadlock re-entering a lock this same call stack
         already holds (asyncio.Lock is not reentrant).
         """
+        if order_type == OrderType.LIMIT.value and price is None and stop_price is not None:
+            # A limit exit leg (limit take-profit) rests at its trigger price.
+            price, stop_price = stop_price, None
         try:
             extra = {"oco_group": oco_group} if oco_group else {}
             ack = await self.broker.place_order(
@@ -839,7 +947,12 @@ class OrderManager:
         # Side effects (in-memory ledger, brackets, cancelling siblings) run
         # only once the database change is durable.
         if new_status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) or entry_died_after_filling:
-            if entry_died_after_filling:
+            if entry_died_after_filling and (order_snapshot.review_reason or "") == LIMIT_ENTRY_TIMEOUT_REASON:
+                logger.info(
+                    f"[LIMIT ENTRY PARTIAL] {event.client_order_id} ({order_snapshot.symbol}): filled "
+                    f"{event.filled_quantity} before its timeout -- opened a position for that quantity."
+                )
+            elif entry_died_after_filling:
                 logger.critical(
                     f"[PARTIAL-THEN-{new_status.value}] {event.client_order_id} ({order_snapshot.symbol}): "
                     f"entry order reached {new_status.value} after filling {event.filled_quantity} -- "
@@ -1044,7 +1157,7 @@ class OrderManager:
         oco_group = f"pos-{position.id}"
         failed_legs = []
         final_triggers: Dict[str, float] = {}
-        legs_to_place = [("TP", OrderType.TAKE_PROFIT_MARKET, take_profit_price)]
+        legs_to_place = [("TP", self._take_profit_order_type(), take_profit_price)]
         if stop_loss_price is not None:
             legs_to_place.insert(0, ("SL", OrderType.STOP_MARKET, stop_loss_price))
         for leg, order_type, trigger in legs_to_place:
@@ -1346,7 +1459,7 @@ class OrderManager:
 
                 for leg in missing:
                     trigger = position_row.stop_loss_price if leg == "SL" else position_row.take_profit_price
-                    order_type = OrderType.STOP_MARKET if leg == "SL" else OrderType.TAKE_PROFIT_MARKET
+                    order_type = OrderType.STOP_MARKET if leg == "SL" else self._take_profit_order_type()
                     if trigger is None:
                         # No known price on file for this leg at all
                         # (shouldn't happen -- _place_exit_brackets always
@@ -1410,7 +1523,7 @@ class OrderManager:
         """
         await self._update_exit_bracket(
             position_id, new_price,
-            leg="TP", order_type=OrderType.TAKE_PROFIT_MARKET,
+            leg="TP", order_type=self._take_profit_order_type(),
             price_field="take_profit_price", pending_field="pending_take_profit_price",
         )
 
@@ -2309,7 +2422,8 @@ class OrderManager:
                 filled_quantity=float(broker_state.get("executedQty", 0) or 0),
                 average_price=float(broker_state.get("avgPrice", 0) or 0),
             )
-            if mapped_status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) and event.filled_quantity > 0:
+            if event.filled_quantity > 0:
+                # Includes a cancelled limit entry that partly filled first.
                 event = await self._with_trade_fees(event, order)
             # allow_reconcile_reopen=True: this call has just positively
             # confirmed the broker's real state via get_order() above, so

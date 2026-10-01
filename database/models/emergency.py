@@ -43,4 +43,7 @@ class EngineHealth(Base):
     # [{"key", "text"}] -- Binance account settings the bot can't trade with
     # (TradingEngine._check_account_modes). Empty when all is well.
     account_problems = Column(JSONB, nullable=False, default=list)
+    # The BTC-weighted exposure cap's state for the Risk tab: exposure_pct,
+    # cap_pct (null when off), betas_updated_at, coins, median_beta.
+    exposure = Column(JSONB, nullable=True)
     updated_at = Column(DateTime, nullable=False, default=utcnow)
