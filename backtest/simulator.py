@@ -19,7 +19,9 @@ Each minute, in this order:
      entries if the coin is flat and they pass live's gates
      (OrderManager.submit_entry, RiskEngine): confidence, shorts,
      concurrent positions, per-order and aggregate notional caps, free
-     margin, and the drawdown / daily loss checks.
+     margin, and the drawdown / daily loss checks -- plus, when set, the
+     correlated-exposure rules (risk/exposure_rules.py): a cap on
+     BTC-weighted exposure and a pause on new longs after a sharp BTC drop.
 
 Fills: an entry fills at the signal candle's close moved against it by
 entry_slippage_pct; take-profits and stops at their trigger moved against
@@ -52,6 +54,7 @@ from risk.position_rules import (
     compute_exit_levels,
     compute_trailing_stop_update,
 )
+from risk.exposure_rules import btc_move_blocks, btc_weighted_exposure, exposure_cap_allows, rolling_betas
 
 DAY_MS = 86_400_000
 
@@ -106,6 +109,17 @@ class BacktestConfig:
     max_daily_loss_usd: Optional[float] = None
     max_hold_minutes: Optional[int] = None
     use_strategy_code: bool = False               # skip the fast path even where one exists
+    # Correlated exposure (risk/exposure_rules.py); None = off, as live today.
+    # The cap is on |sum of side x notional x beta to BTC|, as % of the UTC
+    # day's starting equity (live's caps use the same basis).
+    max_btc_exposure_pct: Optional[float] = None
+    beta_lookback_hours: int = 720                # 30 days of hourly returns
+    btc_drop_pause_pct: Optional[float] = None    # no new longs while BTC is down this much...
+    btc_drop_window_minutes: int = 60             # ...over this many minutes
+
+    @property
+    def needs_btc(self) -> bool:
+        return self.max_btc_exposure_pct is not None or self.btc_drop_pause_pct is not None
 
     def with_(self, **changes) -> "BacktestConfig":
         return replace(self, **changes)
@@ -152,6 +166,14 @@ class BacktestConfig:
         for name in ("fee_pct", "entry_slippage_pct", "exit_slippage_pct", "close_all_slippage_pct"):
             if not 0 <= getattr(self, name) < 5:
                 problems.append(f"{name.replace('_pct', '').replace('_', ' ').capitalize()} must be between 0% and 5%.")
+        if self.max_btc_exposure_pct is not None and self.max_btc_exposure_pct <= 0:
+            problems.append("The BTC-weighted exposure cap must be above zero.")
+        if not 24 <= self.beta_lookback_hours <= 24 * 365:
+            problems.append("Beta lookback must be between 24 hours and a year.")
+        if self.btc_drop_pause_pct is not None and self.btc_drop_pause_pct <= 0:
+            problems.append("The BTC drop that pauses longs must be above zero.")
+        if not 1 <= self.btc_drop_window_minutes <= 1440:
+            problems.append("The BTC drop window must be between 1 minute and a day.")
         if self.take_profit_mode == "off" and self.stop_loss_mode == "off" and self.max_hold_minutes is None:
             problems.append("With take-profit and stop-loss both off and no time limit, no position would ever close.")
         return problems
@@ -211,6 +233,7 @@ class BacktestResult:
     events: List[Dict]            # risk events, in order
     initial_equity: float
     status: str = "completed"     # completed | cancelled
+    blocked_entries: Dict[str, int] = field(default_factory=dict)   # signals refused, by rule
 
 
 def _ffill(a: np.ndarray) -> np.ndarray:
@@ -299,6 +322,19 @@ def simulate(
         source.prepare(bars, config.min_confidence, config.allow_shorts, first, on_coin)
     code_driven = signals is None and not hasattr(source, "by_row")
 
+    ref = grid.reference
+    if config.needs_btc and ref is None:
+        raise ValueError("The correlated-exposure rules need BTC's candles alongside the coins.")
+    betas = hour_of_row = btc_close = None
+    if config.max_btc_exposure_pct is not None:
+        betas = rolling_betas(ref.hourly, ref.hourly_reference, config.beta_lookback_hours)
+        # The last hour fully closed by each minute's close: no look-ahead.
+        hour_of_row = np.searchsorted(ref.hour_close_times, close_times, side="right") - 1
+    if config.btc_drop_pause_pct is not None:
+        btc_close = _ffill(ref.close[:, None])[:, 0]
+    blocked_entries = {"btc_exposure_cap": 0, "btc_drop_pause": 0}
+    btc_paused = False
+
     funding_at: Dict[int, List[Tuple[int, float]]] = {}
     base = grid.open_times[0] if len(grid.open_times) else 0
     for s, (times, rates) in grid.funding.items():
@@ -348,6 +384,10 @@ def simulate(
 
     def flat(j: int) -> bool:
         return j not in open_pos
+
+    def beta(r: int, j: int) -> Optional[float]:
+        h = hour_of_row[r]
+        return float(betas[h, j]) if h >= 0 else None
 
     if on_stage is not None:
         on_stage("simulating", {"count": len(symbols)})
@@ -437,11 +477,25 @@ def simulate(
                 if new is not None:
                     p.stop_loss = new
 
+        # BTC's move over the pause window, and the pause starting.
+        btc_move = None
+        if btc_close is not None and r >= config.btc_drop_window_minutes:
+            btc_move = (btc_close[r] / btc_close[r - config.btc_drop_window_minutes] - 1) * 100.0
+            paused = btc_move_blocks(1, btc_move, config.btc_drop_pause_pct)
+            if paused and not btc_paused:
+                events.append({"time": now, "kind": "btc_drop_pause", "btc_move_pct": btc_move,
+                               "window_minutes": config.btc_drop_window_minutes})
+            btc_paused = paused
+
         # 4. Entries.
         cands = source.candidates(r, bar_at_row.get(r), flat)
         if cands and monitor_up and not entries_stopped_today:
             capacity = day_start * config.reference_leverage
             used_margin = sum(p.margin for p in open_pos.values())
+            btc_exposure = None
+            if betas is not None:
+                btc_exposure = btc_weighted_exposure((p.side, p.qty * mark[r, q], beta(r, q))
+                                                     for q, p in open_pos.items() if not math.isnan(mark[r, q]))
             for c in cands:
                 j = c.col
                 price = grid.close[r, j]
@@ -449,6 +503,9 @@ def simulate(
                     continue
                 if len(open_pos) >= config.max_concurrent_positions:
                     break
+                if btc_move_blocks(c.side, btc_move, config.btc_drop_pause_pct):
+                    blocked_entries["btc_drop_pause"] += 1
+                    continue
                 fill = price * (1 + c.side * config.entry_slippage_pct / 100.0)
                 tp, sl = compute_exit_levels(fill, c.side > 0, bot_config, c.take_profit_price, c.stop_loss_price,
                                              c.signal_price, c.recompute_exits_after_fill)
@@ -465,6 +522,10 @@ def simulate(
                     continue
                 if notional_now(r) + notional > capacity * config.max_aggregate_notional_pct:
                     continue
+                if btc_exposure is not None and not exposure_cap_allows(
+                        btc_exposure, c.side, notional, beta(r, j), day_start, config.max_btc_exposure_pct):
+                    blocked_entries["btc_exposure_cap"] += 1
+                    continue
                 margin = notional / config.leverage
                 if used_margin + margin > equity:
                     continue                                   # not enough free margin
@@ -477,6 +538,8 @@ def simulate(
                               entry_row=r, leverage=config.leverage, confidence=c.confidence)
                 wallet -= trade.entry_fee
                 used_margin += margin
+                if btc_exposure is not None:
+                    btc_exposure += btc_weighted_exposure([(c.side, notional, beta(r, j))])
                 open_pos[j] = trade
                 trades.append(trade)
 
@@ -498,7 +561,18 @@ def simulate(
         times=close_times[first:first + done], equity=equity_curve[:done], open_positions=open_curve[:done],
         exposure=exposure_curve[:done], limit_days=limit_days, liquidations=liquidations, events=events,
         initial_equity=config.initial_equity, status=status,
+        blocked_entries={k: v for k, v in blocked_entries.items() if v} if config.needs_btc else {},
     )
+
+
+BTC_SYMBOL = "BTCUSDT"
+
+
+def btc_reference(config: BacktestConfig) -> Dict:
+    """grid_from_cache arguments for the correlated-exposure rules -- none when they're off."""
+    if not config.needs_btc:
+        return {}
+    return {"reference_symbol": BTC_SYMBOL, "lookback_hours": config.beta_lookback_hours}
 
 
 def _position_notional(config: BacktestConfig, day_start: float, equity: float, used_margin: float,

@@ -153,6 +153,7 @@ def summarize(result: BacktestResult, seed: int = 0) -> Dict:
         "streaks": _streaks([t.pnl for t in by_exit]),
         "drawdown": _drawdown_periods(result.times, result.equity),
         "risk_events": len(result.events),
+        "entries_blocked": dict(result.blocked_entries),
         "period": {
             "start": _iso(result.times[0]) if len(result.times) else None,
             "end": _iso(result.times[-1]) if len(result.times) else None,

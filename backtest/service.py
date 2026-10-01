@@ -25,7 +25,7 @@ from backtest.data import (
     MINUTE_MS, availability, download_vision, grid_from_cache, import_vision_funding, import_vision_klines,
 )
 from backtest.report import summarize
-from backtest.simulator import DAY_MS, BacktestConfig, BacktestResult, simulate
+from backtest.simulator import DAY_MS, BacktestConfig, BacktestResult, btc_reference, simulate
 from backtest.strategies import has_fast_path
 from backtest.version import run_fingerprint
 from core.logging import setup_logger
@@ -316,7 +316,8 @@ def _run_simulation(run: Dict, config: BacktestConfig, state: _Progress) -> Dict
     start_ms, end_ms = _ms(run["start_at"]), _ms(run["end_at"])
     state.set(0.01, stage="loading", coins=len(symbols))
     full = config.use_strategy_code or not has_fast_path(config.strategy_id)
-    grid = grid_from_cache(symbols, start_ms, end_ms, source, history_minutes=WARMUP_MINUTES, full=full)
+    grid = grid_from_cache(symbols, start_ms, end_ms, source, history_minutes=WARMUP_MINUTES, full=full,
+                           **btc_reference(config))
     if not grid.symbols:
         raise ValueError("None of the selected coins has candles for this period. Download the history first.")
 
@@ -341,7 +342,8 @@ def _run_simulation(run: Dict, config: BacktestConfig, state: _Progress) -> Dict
     summary = summarize(result)
     summary["coins_run"] = grid.symbols
     summary["coins_without_data"] = sorted(set(symbols) - set(grid.symbols))
-    return {"result": result, "summary": summary, "fingerprint": run_fingerprint(config.strategy_id, grid.symbols, source)}
+    hashed = sorted(set(grid.symbols) | ({grid.reference.symbol} if grid.reference else set()))
+    return {"result": result, "summary": summary, "fingerprint": run_fingerprint(config.strategy_id, hashed, source)}
 
 
 async def process_run(run: Dict) -> str:

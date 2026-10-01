@@ -309,11 +309,54 @@ class MinuteGrid:
     close: np.ndarray
     funding: Dict[str, Tuple[np.ndarray, np.ndarray]]    # symbol -> (times ms, rates)
     volume: Optional[np.ndarray] = None
+    reference: Optional["ReferenceData"] = None       # BTC, for the correlated-exposure rules
 
     @property
     def close_times(self) -> np.ndarray:
         """When each minute's candle closes -- when live evaluates it."""
         return self.open_times + MINUTE_MS - 1
+
+
+HOUR_MS = 3_600_000
+
+
+@dataclass
+class ReferenceData:
+    """The market reference (BTC) next to a grid: its minute closes on the
+    grid's rows, and every coin's and its own hourly closes from
+    `lookback_hours` before the grid starts, for measuring betas."""
+    symbol: str
+    close: np.ndarray                 # (T,) the reference's minute closes on the grid
+    hour_close_times: np.ndarray      # (H,) ms each hour closes
+    hourly: np.ndarray                # (H, S) coins' last close in each hour
+    hourly_reference: np.ndarray      # (H,)
+
+
+def _hourly_closes(k: Dict[str, np.ndarray], start_ms: int, hours: int) -> np.ndarray:
+    out = np.full(hours, np.nan)
+    bucket = (k["open_time"] - start_ms) // HOUR_MS
+    inside = (bucket >= 0) & (bucket < hours)
+    b, c = bucket[inside], k["close"][inside]
+    if len(b):
+        last = np.r_[b[1:] != b[:-1], True]          # klines are sorted: the hour's last candle
+        out[b[last]] = c[last]
+    return out
+
+
+def build_reference(klines: Dict[str, Dict[str, np.ndarray]], reference: Dict[str, np.ndarray], symbol: str,
+                    grid: MinuteGrid, lookback_hours: int) -> ReferenceData:
+    start = int(grid.open_times[0]) if len(grid.open_times) else 0
+    start -= start % HOUR_MS
+    start -= lookback_hours * HOUR_MS
+    end = int(grid.open_times[-1]) + MINUTE_MS if len(grid.open_times) else start
+    hours = max(0, -(-(end - start) // HOUR_MS))
+    hourly = np.column_stack([_hourly_closes(klines[s], start, hours) for s in grid.symbols])         if grid.symbols else np.empty((hours, 0))
+    close = np.full(len(grid.open_times), np.nan)
+    idx = (reference["open_time"] - int(grid.open_times[0])) // MINUTE_MS if len(grid.open_times) else np.array([], dtype=np.int64)
+    inside = (idx >= 0) & (idx < len(close))
+    close[idx[inside]] = reference["close"][inside]
+    return ReferenceData(symbol, close, start + np.arange(hours, dtype=np.int64) * HOUR_MS + HOUR_MS - 1,
+                         hourly, _hourly_closes(reference, start, hours))
 
 
 def build_grid(klines: Dict[str, Dict[str, np.ndarray]], start_ms: int, end_ms: int,
@@ -338,10 +381,13 @@ def build_grid(klines: Dict[str, Dict[str, np.ndarray]], start_ms: int, end_ms: 
 
 
 def grid_from_cache(symbols: Iterable[str], start_ms: int, end_ms: int, source: str,
-                    history_minutes: int = 0, full: bool = False) -> MinuteGrid:
+                    history_minutes: int = 0, full: bool = False, reference_symbol: Optional[str] = None,
+                    lookback_hours: int = 0) -> MinuteGrid:
     """A grid from cached candles and funding, starting `history_minutes`
     early so the strategy is warmed up by `start_ms` (live warms up the same
-    way from recent candles)."""
+    way from recent candles). `reference_symbol` (BTC) also attaches its
+    closes and `lookback_hours` of hourly history for the correlated-exposure
+    rules; the grid is unchanged without it."""
     klines, funding = {}, {}
     for symbol in symbols:
         k = load_cached_klines(source, symbol)
@@ -350,7 +396,13 @@ def grid_from_cache(symbols: Iterable[str], start_ms: int, end_ms: int, source: 
         f = load_cached_funding(source, symbol)
         if f is not None:
             funding[symbol] = (f["time"], f["rate"])
-    return build_grid(klines, start_ms - history_minutes * MINUTE_MS, end_ms, funding, full=full)
+    grid = build_grid(klines, start_ms - history_minutes * MINUTE_MS, end_ms, funding, full=full)
+    if reference_symbol is not None:
+        ref = klines.get(reference_symbol) or load_cached_klines(source, reference_symbol)
+        if ref is None or not len(ref["open_time"]):
+            raise ValueError(f"No {reference_symbol} candles for the correlated-exposure rules. Download its history first.")
+        grid.reference = build_reference(klines, ref, reference_symbol, grid, lookback_hours)
+    return grid
 
 
 # --- Strategy timeframes -----------------------------------------------------------------

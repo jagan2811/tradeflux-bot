@@ -25,7 +25,7 @@ from sqlalchemy import text
 from backtest.data import MINUTE_MS, fetch_funding, fetch_klines, grid_from_cache
 from backtest.goal_hunter_signals import GoalHunterParams
 from backtest.report import format_summary, per_period, summarize
-from backtest.simulator import BacktestConfig, BacktestResult, Trade, simulate
+from backtest.simulator import BacktestConfig, BacktestResult, Trade, btc_reference, simulate
 from backtest.strategies import has_fast_path
 
 RESULTS_DIR = Path(__file__).resolve().parent.parent / "backtest_results"
@@ -257,7 +257,8 @@ def cmd_run(args) -> None:
     config = _config_from_sets(args.set, args.param)
     # A strategy run through its own code needs opens and volumes too.
     full = config.use_strategy_code or not has_fast_path(config.strategy_id)
-    grid = grid_from_cache(symbols, start, end, args.source, history_minutes=WARMUP_MINUTES, full=full)
+    grid = grid_from_cache(symbols, start, end, args.source, history_minutes=WARMUP_MINUTES, full=full,
+                           **btc_reference(config))
     result = simulate(grid, config, start_ms=start)
     summary = summarize(result)
     periods = per_period(result, args.period)

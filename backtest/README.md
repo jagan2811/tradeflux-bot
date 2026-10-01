@@ -80,6 +80,25 @@ restart is marked failed with "rerun it".
    shorts, concurrent positions, per-order and aggregate notional caps (5% ×
    20 = 100% of equity by default), free margin, and the daily checks.
 
+**Correlated exposure** (off by default, as live today;
+`risk/exposure_rules.py`). Altcoin longs mostly move with BTC, so two
+optional entry rules limit the book acting as one big BTC bet:
+
+- *BTC-weighted cap* (`max_btc_exposure_pct`): each position counts its
+  notional × its coin's beta to BTC (slope of hourly log returns over the last
+  `beta_lookback_hours`, default 30 days, from hours already closed; bounded
+  0–3, 1 when there isn't enough history). Longs add, shorts subtract; an
+  entry that would take the total past the cap — % of the UTC day's starting
+  equity — is refused. For scale: today's caps allow 100% of equity in
+  notional, and a typical altcoin's beta is above 1.
+- *BTC drop pause* (`btc_drop_pause_pct`, `btc_drop_window_minutes`): no new
+  longs while BTC is down that much over the window (no new shorts while
+  it's up as much).
+
+Signals refused by either rule are counted in the summary
+(`entries_blocked`); a pause starting is a risk event. They need BTCUSDT's
+candles, loaded alongside the coins.
+
 **No look-ahead:** a signal only uses candles up to and including the one
 that just closed; it fills at that close; its exits are checked from the next
 minute on.
