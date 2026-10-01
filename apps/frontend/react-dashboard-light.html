@@ -9535,6 +9535,175 @@
         const _ADVERSE_EDGES = [[0, 1], [1, 2], [2, 3], [3, 5], [5, null]];
         const _SCORECARD_MIN_TRADES = 200;
 
+        // --- Live test (Trading Analytics) -------------------------------------------------------
+        // Trades opened since the test started against the week before and the
+        // backtest it should reproduce -- /api/live-test, analytics/live_test.py.
+        const _LIVE_TEST_VERDICTS = {
+            too_early: { label: 'Too early to judge', cls: 'bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-400' },
+            on_track: { label: 'On track, not proven yet', cls: 'bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-400' },
+            proven: { label: 'Proven: makes money', cls: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400' },
+            behind: { label: 'Behind the backtest', cls: 'bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-400' },
+        };
+
+        const LiveTestCard = ({ showToast }) => {
+            const [data, setData] = useState(null);
+            const [starting, setStarting] = useState(false);
+
+            const load = async () => {
+                try {
+                    const res = await fetch('http://localhost:8000/api/live-test');
+                    if (res.ok) setData(await res.json());
+                } catch (err) {
+                    console.error('Live test fetch error:', err);
+                }
+            };
+            useEffect(() => {
+                load();
+                const t = setInterval(load, 60000);
+                return () => clearInterval(t);
+            }, []);
+
+            const start = async () => {
+                const restarting = !!data?.started_at;
+                if (restarting && !window.confirm('Restart the live test from now? Trades so far stop counting toward it.')) return;
+                setStarting(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/live-test/start', {
+                        method: 'POST',
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({}),
+                    });
+                    if (res.ok) {
+                        setData(await res.json());
+                        showToast(restarting ? 'Live test restarted' : 'Live test started');
+                    } else if (res.status === 401 || res.status === 403) {
+                        showToast('Couldn’t start: set the Internal API Key first (top-right key icon).');
+                    } else {
+                        const body = await res.json().catch(() => ({}));
+                        showToast(typeof body.detail === 'string' ? body.detail : 'Couldn’t start the live test.');
+                    }
+                } catch (err) {
+                    showToast('Error connecting to API');
+                } finally {
+                    setStarting(false);
+                }
+            };
+
+            if (!data) return null;
+            const test = data.test, before = data.before, bt = data.backtest;
+            const pct = (n, digits = 2) => n == null ? '—' : `${n >= 0 ? '+' : '−'}${Math.abs(n).toFixed(digits)}%`;
+            const plain = (n, digits = 0) => n == null ? '—' : `${n.toFixed(digits)}%`;
+            const tone = (n) => n == null ? '' : n >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400';
+            const costTone = (n) => n == null ? '' : n > 0.02 ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400';
+            const describe = (s) => s ? [
+                s.limit_entries ? 'limit entries on' : 'market entries',
+                s.limit_take_profits ? 'limit take-profits on' : 'market take-profits',
+                s.cap_pct != null ? `cap ${s.cap_pct}%` : 'no cap',
+                s.min_confidence != null ? `confidence ${Math.round(s.min_confidence * 100)}%` : null,
+            ].filter(Boolean).join(' · ') : '';
+            const started = data.started_at
+                ? new Date(data.started_at).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+                : null;
+            const verdict = data.verdict ? _LIVE_TEST_VERDICTS[data.verdict] : null;
+            const progress = test ? Math.min(100, test.trades / data.target_trades * 100) : 0;
+            const lo = data.limit_orders;
+
+            const tile = (label, value, valueCls, note) => (
+                <div className="rounded-xl bg-slate-50 dark:bg-zinc-800/50 p-4 min-w-0">
+                    <div className="text-[11px] font-bold text-slate-500 dark:text-zinc-400">{label}</div>
+                    <div className={`text-xl font-black number mt-1 ${valueCls || 'text-slate-900 dark:text-white'}`}>{value}</div>
+                    <div className="text-[11px] mt-1 text-slate-400 dark:text-zinc-500 number">{note}</div>
+                </div>
+            );
+            const rows = [
+                ['Per trade, % of size', s => pct(s?.per_trade_pct), s => tone(s?.per_trade_pct)],
+                ['Reached take-profit', s => plain(s?.tp_hit_pct), () => ''],
+                ['Entry slippage vs signal', s => s?.entry_slippage_pct === undefined ? '0.00%' : pct(s?.entry_slippage_pct), s => costTone(s?.entry_slippage_pct)],
+                ['Take-profit slippage vs target', s => s?.tp_slippage_pct === undefined ? '0.00%' : pct(s?.tp_slippage_pct), s => costTone(s?.tp_slippage_pct)],
+                ['Fees, % of size', s => plain(s?.fees_pct, 2), () => ''],
+                ['Days the 10% limit closed all', s => s ? `${s.close_all_days}${s.days ? ` in ${Math.round(s.days)} days` : ''}` : '—', () => ''],
+            ];
+            // The backtest fills at exact prices, so it has no slippage rows.
+            const btRow = bt ? { ...bt, entry_slippage_pct: undefined, tp_slippage_pct: undefined } : null;
+
+            return (
+                <div className="panel rounded-2xl p-5">
+                    <AnalyticsPanelHeader
+                        icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 17v-2a4 4 0 014-4h6M9 17l-3 3m3-3l3 3M5 7h14M5 11h4"/>}
+                        title="Live Test"
+                        subtitle={started ? `Since ${started} · ${describe(data.settings_at_start)}` : 'Measures the new execution settings against backtest and before'}
+                        right={
+                            <div className="flex items-center gap-2">
+                                {verdict && <span className={`text-[11px] font-bold px-2.5 py-1 rounded-lg ${verdict.cls}`}>{verdict.label}</span>}
+                                <button type="button" onClick={start} disabled={starting}
+                                        className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-50">
+                                    {started ? 'Restart test' : 'Start live test'}
+                                </button>
+                            </div>
+                        }
+                    />
+
+                    {data.settings_changed && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40 rounded-lg px-3 py-2 mb-4">
+                            Settings changed since the test started (now: {describe(data.settings_now)}). Restart the test if the change is meant to stay.
+                        </p>
+                    )}
+                    {!test && (
+                        <p className="text-xs text-slate-500 dark:text-zinc-400 mb-4">
+                            Switch on the settings you want to test on the Risk tab (now: {describe(data.settings_now)}), then start the test. Trades count from when they open.
+                        </p>
+                    )}
+
+                    {test && (
+                        <>
+                            <div className="flex justify-between text-xs mb-1.5">
+                                <span className="text-slate-500 dark:text-zinc-400">Trades in the test</span>
+                                <span className="number"><span className="font-bold text-slate-800 dark:text-zinc-100">{test.trades}</span><span className="text-slate-400 dark:text-zinc-500"> of {data.target_trades} · {test.closed_trades} closed, {test.open_trades} open</span></span>
+                            </div>
+                            <div className="h-2 rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden">
+                                <div className="h-full rounded-full bg-emerald-500 transition-[width]" style={{ width: `${progress}%` }}></div>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 my-4">
+                                {tile('Per trade, % of size', pct(test.per_trade_pct), tone(test.per_trade_pct),
+                                      test.per_trade_ci ? `95% range ${pct(test.per_trade_ci[0])} to ${pct(test.per_trade_ci[1])}` : 'needs 2+ days of trades')}
+                                {tile('Net result', fmtSignedUsd(test.net), tone(test.net),
+                                      `fees ${fmtSignedUsd(-test.fees)} · funding ${fmtSignedUsd(test.funding)}`)}
+                                {tile('Limit entries filled', lo && lo.placed ? `${Math.round(lo.filled / lo.placed * 100)}%` : '—', null,
+                                      lo && lo.placed ? `${lo.placed} placed · ${lo.cancelled} cancelled unfilled` : 'none placed yet')}
+                            </div>
+                        </>
+                    )}
+
+                    <div className="overflow-x-auto">
+                        <table className="w-full text-xs">
+                            <thead>
+                                <tr className="text-slate-500 dark:text-zinc-400">
+                                    <th className="text-left font-medium py-2"></th>
+                                    <th className="text-right font-medium py-2 px-2">{test ? `${data.before_days} days before` : `Last ${data.before_days} days`}</th>
+                                    {test && <th className="text-right font-medium py-2 px-2">Since start</th>}
+                                    <th className="text-right font-medium py-2 pl-2">{bt ? `Backtest #${bt.id}` : 'Backtest'}</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {rows.map(([label, fmt, cls]) => (
+                                    <tr key={label} className="border-t border-slate-100 dark:border-zinc-800">
+                                        <td className="py-2 text-slate-600 dark:text-zinc-300">{label}</td>
+                                        <td className={`py-2 px-2 text-right number ${cls(before)}`}>{fmt(before)}</td>
+                                        {test && <td className={`py-2 px-2 text-right number font-bold ${cls(test)}`}>{fmt(test)}</td>}
+                                        <td className={`py-2 pl-2 text-right number ${cls(btRow)}`}>{btRow ? fmt(btRow) : '—'}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                    <p className="text-[11px] text-slate-400 dark:text-zinc-500 mt-3">
+                        Every trade opened in the period counts — open ones at today's price, since closed trades alone are nearly all winners.
+                        Judged at {data.target_trades} trades: proven when the whole 95% range is above zero; behind when it sits entirely below the backtest{bt ? ` (${pct(bt.per_trade_pct)})` : ''}.
+                    </p>
+                </div>
+            );
+        };
+
         const StrategyScorecard = ({ period }) => {
             const [card, setCard] = useState(null);
             const [check, setCheck] = useState(null);
@@ -9854,6 +10023,8 @@
                             </button>
                         </div>
                     </div>
+
+                    <LiveTestCard showToast={showToast} />
 
                     <StrategyScorecard period={period} />
 

@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import date, datetime, timedelta
 
-from core.time_utils import to_epoch_ms, trading_day, utcnow
+from core.time_utils import to_epoch_ms, trading_day, utcfromtimestamp, utcnow
 
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
@@ -26,6 +26,7 @@ from core.logging import setup_logger
 from core.singleton_lock import register_pid, STALE_AFTER_SECONDS
 from analytics.trade_analytics import compute_trade_analytics
 from analytics.strategy_scorecard import compare_with_binance, compute_scorecard
+from analytics import live_test
 from analytics.portfolio_analytics import build_daily_series, compute_portfolio_analytics, ledger_value_at, mark_to_market
 from analytics.dashboard import summarize_holdings, summarize_monthly_pnl, summarize_pnl_composition
 from analytics.trade_history import fill_realized_pnl, summarize_fills
@@ -238,6 +239,11 @@ class OrderExecutionPayload(BaseModel):
     limit_entries_enabled: Optional[bool] = None
     limit_entry_timeout_minutes: Optional[float] = Field(default=None, ge=1, le=15)
     limit_take_profit_enabled: Optional[bool] = None
+
+class LiveTestStartPayload(BaseModel):
+    # The backtest run the live test is compared against (default: the
+    # current one, else #19 -- limit orders, 25% cap, confidence 0.60).
+    backtest_run_id: Optional[int] = Field(default=None, ge=1)
 
 class ExposureCapPayload(BaseModel):
     enabled: Optional[bool] = None
@@ -1227,13 +1233,14 @@ async def _write_settings(session: AsyncSession, flags: dict, values: dict) -> N
 
 
 async def _read_settings(session: AsyncSession, flag_keys, value_keys):
-    flags = {r[0]: bool(r[1]) for r in (await session.execute(
-        text("SELECT key, value FROM system_flags WHERE key IN :keys").bindparams(bindparam("keys", expanding=True)),
-        {"keys": list(flag_keys)})).fetchall()}
-    values = {r[0]: float(r[1]) for r in (await session.execute(
-        text("SELECT key, value FROM system_settings WHERE key IN :keys").bindparams(bindparam("keys", expanding=True)),
-        {"keys": list(value_keys)})).fetchall()}
-    return flags, values
+    async def read(table, keys, cast):
+        if not keys:
+            return {}
+        rows = (await session.execute(
+            text(f"SELECT key, value FROM {table} WHERE key IN :keys").bindparams(bindparam("keys", expanding=True)),
+            {"keys": list(keys)})).fetchall()
+        return {r[0]: cast(r[1]) for r in rows}
+    return await read("system_flags", flag_keys, bool), await read("system_settings", value_keys, float)
 
 
 @app.get("/api/settings/order-execution")
@@ -1295,6 +1302,154 @@ async def set_exposure_cap(payload: ExposureCapPayload, session: AsyncSession = 
     await _write_settings(session, flags, values)
     logger.info(f"BTC-weighted exposure cap changed via dashboard: {flags} {values}")
     return await get_exposure_cap(session)
+
+
+_LIVE_TEST_DEFAULT_RUN = 19
+_LIVE_TEST_BEFORE_DAYS = 7
+
+
+async def _live_test_settings_now(session: AsyncSession) -> dict:
+    flags, values = await _read_settings(
+        session, ("limit_entries_enabled", "limit_take_profit_enabled", "btc_exposure_cap_enabled"),
+        ("btc_exposure_cap_pct", "min_signal_confidence"))
+    return {
+        "limit_entries": flags.get("limit_entries_enabled", False),
+        "limit_take_profits": flags.get("limit_take_profit_enabled", False),
+        "cap_pct": values.get("btc_exposure_cap_pct", 25.0) if flags.get("btc_exposure_cap_enabled", False) else None,
+        "min_confidence": values.get("min_signal_confidence"),
+    }
+
+
+async def _live_test_period(session: AsyncSession, start: datetime, end: datetime) -> dict:
+    """analytics/live_test.period_stats for trades opened in [start, end)."""
+    rows = (await session.execute(text("""
+        SELECT p.side::text AS side, p.status::text AS status, p.size, p.avg_entry_price AS entry,
+               p.realized_pnl, p.commission_paid AS entry_fee, DATE(p.opened_at) AS opened_day, lp.price AS mark,
+               (SELECT COALESCE(SUM(o.commission_paid), 0) FROM order_executions o
+                WHERE o.position_id = p.id AND o.client_order_id LIKE 'NXS_EXIT_%') AS exit_fees,
+               e.price AS signal_price, e.avg_fill_price AS entry_fill,
+               tp.price AS tp_target, tp.avg_fill_price AS tp_fill
+        FROM positions p
+        LEFT JOIN live_prices lp ON lp.symbol = p.symbol
+        LEFT JOIN LATERAL (SELECT price, avg_fill_price FROM order_executions o
+                           WHERE o.position_id = p.id AND o.leg = 'ENTRY' ORDER BY o.id LIMIT 1) e ON TRUE
+        LEFT JOIN LATERAL (SELECT price, avg_fill_price FROM order_executions o
+                           WHERE o.position_id = p.id AND o.leg = 'TP' AND CAST(o.status AS TEXT) = 'FILLED'
+                           ORDER BY o.id DESC LIMIT 1) tp ON TRUE
+        WHERE p.opened_at >= :start AND p.opened_at < :end
+    """), {"start": start, "end": end})).mappings().fetchall()
+
+    trades = []
+    for r in rows:
+        long = r["side"] == "LONG"
+        closed = r["status"] == "CLOSED"
+        unrealized = None
+        if not closed and r["mark"] is not None:
+            unrealized = (float(r["mark"]) - float(r["entry"] or 0)) * float(r["size"] or 0) * (1 if long else -1)
+        trades.append({
+            "closed": closed, "size": float(r["size"] or 0), "entry": float(r["entry"] or 0),
+            "realized_pnl": float(r["realized_pnl"] or 0), "entry_fee": float(r["entry_fee"] or 0),
+            "exit_fees": float(r["exit_fees"] or 0), "unrealized": unrealized, "opened_day": r["opened_day"],
+            "tp_filled": r["tp_fill"] is not None,
+            "entry_slippage_pct": slippage_pct("BUY" if long else "SELL", r["signal_price"], r["entry_fill"]),
+            "tp_slippage_pct": slippage_pct("SELL" if long else "BUY", r["tp_target"], r["tp_fill"]),
+        })
+    close_all_days = (await session.execute(text("""
+        SELECT COUNT(DISTINCT DATE(created_at)) FROM emergency_events
+        WHERE action = 'close_all' AND status <> 'failed' AND created_at >= :start AND created_at < :end
+    """), {"start": start, "end": end})).scalar() or 0
+    funding = (await session.execute(text(
+        "SELECT COALESCE(SUM(income), 0) FROM funding_fee_events WHERE income_time >= :start AND income_time < :end"
+    ), {"start": start, "end": end})).scalar() or 0.0
+    return live_test.period_stats(trades, close_all_days=int(close_all_days), funding=float(funding))
+
+
+async def _live_test_backtest(session: AsyncSession, run_id: int) -> Optional[dict]:
+    run = (await session.execute(text(
+        "SELECT id, name, status, metrics FROM backtest_runs WHERE id = :id"), {"id": run_id})).mappings().first()
+    if run is None or run["status"] != "completed":
+        return None
+    trades = (await session.execute(text("""
+        SELECT qty, entry_price, net_pnl, entry_fee, exit_fee, exit_reason, DATE(entry_time) AS entry_day
+        FROM backtest_trades WHERE run_id = :id
+    """), {"id": run_id})).mappings().fetchall()
+    metrics = run["metrics"] or {}
+    stats = live_test.backtest_stats([dict(t) for t in trades], len(metrics.get("daily_limit_days") or []),
+                                     (metrics.get("period") or {}).get("days") or 0)
+    return {"id": run["id"], "name": run["name"], **stats}
+
+
+@app.get("/api/live-test")
+async def get_live_test(session: AsyncSession = Depends(get_db_session)):
+    """
+    The live test card: trades opened since the test started against the
+    week before it and against the backtest it should reproduce (see
+    analytics/live_test.py). Before a test is started, `before` covers the
+    last week so the card shows the baseline.
+    """
+    _, values = await _read_settings(session, (), (
+        "live_test_started_at", "live_test_backtest_run", "live_test_limit_entries", "live_test_limit_tp",
+        "live_test_cap_pct", "live_test_confidence"))
+    now = utcnow()
+    started = values.get("live_test_started_at")
+    start = utcfromtimestamp(started) if started else None
+    run_id = int(values.get("live_test_backtest_run") or _LIVE_TEST_DEFAULT_RUN)
+    before_end = start or now
+    before = await _live_test_period(session, before_end - timedelta(days=_LIVE_TEST_BEFORE_DAYS), before_end)
+    test = await _live_test_period(session, start, now) if start else None
+    backtest = await _live_test_backtest(session, run_id)
+    settings_now = await _live_test_settings_now(session)
+    at_start = None
+    if start:
+        cap = values.get("live_test_cap_pct")
+        at_start = {
+            "limit_entries": bool(values.get("live_test_limit_entries")),
+            "limit_take_profits": bool(values.get("live_test_limit_tp")),
+            "cap_pct": None if cap is None or cap < 0 else cap,
+            "min_confidence": None if (values.get("live_test_confidence") or -1) < 0 else values.get("live_test_confidence"),
+        }
+    limit_orders = None
+    if start:
+        limit_orders = dict((await session.execute(text("""
+            SELECT COUNT(*) AS placed,
+                   COUNT(*) FILTER (WHERE CAST(status AS TEXT) = 'FILLED' OR COALESCE(filled_quantity, 0) > 0) AS filled,
+                   COUNT(*) FILTER (WHERE CAST(status AS TEXT) IN ('CANCELED', 'EXPIRED') AND COALESCE(filled_quantity, 0) = 0) AS cancelled
+            FROM order_executions
+            WHERE leg = 'ENTRY' AND CAST(order_type AS TEXT) = 'LIMIT' AND created_at >= :start
+        """), {"start": start})).mappings().one())
+    return {
+        "started_at": start.isoformat() + "Z" if start else None,
+        "target_trades": live_test.TARGET_TRADES,
+        "settings_at_start": at_start,
+        "settings_now": settings_now,
+        "settings_changed": at_start is not None and at_start != settings_now,
+        "before_days": _LIVE_TEST_BEFORE_DAYS,
+        "before": before,
+        "test": test,
+        "limit_orders": limit_orders,
+        "backtest": backtest,
+        "verdict": live_test.verdict(test, backtest and backtest["per_trade_pct"]) if test else None,
+    }
+
+
+@app.post("/api/live-test/start", dependencies=[Depends(verify_api_key)])
+async def start_live_test(payload: LiveTestStartPayload, session: AsyncSession = Depends(get_db_session)):
+    """Starts (or restarts) the live test now, recording the settings in force."""
+    now_settings = await _live_test_settings_now(session)
+    _, values = await _read_settings(session, (), ("live_test_backtest_run",))
+    run_id = payload.backtest_run_id or int(values.get("live_test_backtest_run") or _LIVE_TEST_DEFAULT_RUN)
+    if await _live_test_backtest(session, run_id) is None:
+        raise HTTPException(status_code=422, detail=f"Backtest #{run_id} doesn't exist or hasn't finished.")
+    await _write_settings(session, {}, {
+        "live_test_started_at": time.time(),
+        "live_test_backtest_run": run_id,
+        "live_test_limit_entries": 1.0 if now_settings["limit_entries"] else 0.0,
+        "live_test_limit_tp": 1.0 if now_settings["limit_take_profits"] else 0.0,
+        "live_test_cap_pct": now_settings["cap_pct"] if now_settings["cap_pct"] is not None else -1.0,
+        "live_test_confidence": now_settings["min_confidence"] if now_settings["min_confidence"] is not None else -1.0,
+    })
+    logger.info(f"Live test started against backtest #{run_id} with settings {now_settings}.")
+    return await get_live_test(session)
 
 
 @app.get("/api/settings/risk-limits")
