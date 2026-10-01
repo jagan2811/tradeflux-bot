@@ -110,6 +110,24 @@ at the close. Defaults were measured from live fills (30 Sep 2026): entry
 0.11%, exit 0.14%, close-all 0.15%, fee 0.04% per side. Every order the bot
 sends is a market order, so only the taker fee applies.
 
+**Limit orders** (off by default — live sends market orders).
+`entry_order="limit"`: the entry rests at the signal close (less
+`limit_offset_pct`) from the next minute for `limit_timeout_minutes`,
+holding its slot, notional and margin, and fills at its own price with
+`maker_fee_pct` only when a candle trades *through* it (`limit_fill_on_touch`
+also counts a touch — the order's place in the queue is unknown, so the
+default is the cautious reading). Unfilled, it expires; drawdown protection
+and the daily loss stop cancel it. `take_profit_order="limit"`: the
+take-profit fills at its price with the maker fee by the same rule; stops
+stay market orders. The summary counts limit entries placed, filled,
+expired and cancelled.
+
+Live, 28 Sep–1 Oct 2026 (309 entries): entry slippage averaged 0.11%
+(median 0.06%), and almost none of it was price moving between the signal
+and the order (median 0.00%) — it's the book's spread and depth. A limit at
+the signal price would have filled 67% of the time within a minute, 88%
+within five.
+
 **Sizing.** *Live*: the margin budget split across the position slots ×
 leverage (Dynamic Position Sizing). *Fixed $*: position value. *Margin $*:
 margin × leverage. *% free*: a share of equity not already used as margin,

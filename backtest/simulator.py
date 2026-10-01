@@ -30,6 +30,16 @@ close by close_all_slippage_pct. Defaults are averages measured from live
 fills on 30 Sep 2026. Fees: fee_pct of notional per side -- every order the
 bot sends is a market order, so the taker rate (0.04% measured live).
 
+Limit orders (entry_order / take_profit_order = "limit"; live sends market
+orders today): a limit entry rests at the signal close (less
+limit_offset_pct) from the next minute for limit_timeout_minutes, holding
+its slot, notional and margin meanwhile, and fills at its price with the
+maker fee only when a candle trades through it (low below a long's limit) --
+touching isn't enough without limit_fill_on_touch, since the order's place
+in the queue is unknown. Unfilled, it's cancelled; drawdown protection and
+the daily loss stop cancel it too. A limit take-profit fills at its price
+with the maker fee by the same trade-through rule; stops stay market orders.
+
 Exit levels come from risk/position_rules.compute_exit_levels, the same
 function live uses; the trailing ratchet from compute_trailing_stop_update.
 
@@ -63,6 +73,7 @@ TAKE_PROFIT_MODES = ("strategy", "fixed", "off")
 STOP_LOSS_MODES = ("off", "strategy", "fixed")
 DRAWDOWN_POLICIES = ("close_all", "hold")
 DRAWDOWN_BASES = ("day_start", "day_peak")
+ORDER_TYPES = ("market", "limit")
 
 
 class BacktestCancelled(Exception):
@@ -109,6 +120,13 @@ class BacktestConfig:
     max_daily_loss_usd: Optional[float] = None
     max_hold_minutes: Optional[int] = None
     use_strategy_code: bool = False               # skip the fast path even where one exists
+    # Order types (see the module docstring); market everywhere, as live today.
+    entry_order: str = "market"                   # market | limit
+    limit_offset_pct: float = 0.0                 # a long's limit this far below the signal close
+    limit_timeout_minutes: int = 5
+    limit_fill_on_touch: bool = False             # default: a candle must trade through the limit
+    take_profit_order: str = "market"             # market | limit
+    maker_fee_pct: float = 0.02
     # Correlated exposure (risk/exposure_rules.py); None = off, as live today.
     # The cap is on |sum of side x notional x beta to BTC|, as % of the UTC
     # day's starting equity (live's caps use the same basis).
@@ -166,6 +184,14 @@ class BacktestConfig:
         for name in ("fee_pct", "entry_slippage_pct", "exit_slippage_pct", "close_all_slippage_pct"):
             if not 0 <= getattr(self, name) < 5:
                 problems.append(f"{name.replace('_pct', '').replace('_', ' ').capitalize()} must be between 0% and 5%.")
+        if self.entry_order not in ORDER_TYPES or self.take_profit_order not in ORDER_TYPES:
+            problems.append(f"Order types must be one of {', '.join(ORDER_TYPES)}.")
+        if not 0 <= self.limit_offset_pct < 5:
+            problems.append("Limit offset must be between 0% and 5%.")
+        if not 1 <= self.limit_timeout_minutes <= 1440:
+            problems.append("A limit entry must wait between 1 minute and a day.")
+        if not -0.1 <= self.maker_fee_pct < 5:
+            problems.append("Maker fee must be between -0.1% (a rebate) and 5%.")
         if self.max_btc_exposure_pct is not None and self.max_btc_exposure_pct <= 0:
             problems.append("The BTC-weighted exposure cap must be above zero.")
         if not 24 <= self.beta_lookback_hours <= 24 * 365:
@@ -234,6 +260,21 @@ class BacktestResult:
     initial_equity: float
     status: str = "completed"     # completed | cancelled
     blocked_entries: Dict[str, int] = field(default_factory=dict)   # signals refused, by rule
+    limit_orders: Dict[str, int] = field(default_factory=dict)      # limit entries: placed, filled, expired, cancelled
+
+
+@dataclass
+class _PendingEntry:
+    """A limit entry resting on the book."""
+    side: int
+    limit: float
+    qty: float
+    notional: float
+    margin: float
+    take_profit: Optional[float]
+    stop_loss: Optional[float]
+    confidence: float
+    expires_row: int
 
 
 def _ffill(a: np.ndarray) -> np.ndarray:
@@ -334,6 +375,9 @@ def simulate(
         btc_close = _ffill(ref.close[:, None])[:, 0]
     blocked_entries = {"btc_exposure_cap": 0, "btc_drop_pause": 0}
     btc_paused = False
+    maker_fee = config.maker_fee_pct / 100.0
+    pending: Dict[int, _PendingEntry] = {}
+    limit_orders = {"placed": 0, "filled": 0, "expired": 0, "cancelled": 0}
 
     funding_at: Dict[int, List[Tuple[int, float]]] = {}
     base = grid.open_times[0] if len(grid.open_times) else 0
@@ -370,12 +414,23 @@ def simulate(
     def notional_now(r: int) -> float:
         return sum(p.qty * mark[r, j] for j, p in open_pos.items() if not math.isnan(mark[r, j]))
 
-    def close_position(j: int, r: int, price: float, reason: str) -> None:
+    def close_position(j: int, r: int, price: float, reason: str, rate: Optional[float] = None) -> None:
         nonlocal wallet
         p = open_pos.pop(j)
         p.exit_time, p.exit_price, p.exit_reason = int(close_times[r]), price, reason
-        p.exit_fee = p.qty * price * fee
+        p.exit_fee = p.qty * price * (fee if rate is None else rate)
         wallet += p.gross(price) - p.exit_fee
+
+    def crossed(side: int, hi: float, lo: float, level: float) -> bool:
+        """Whether a limit buying (side +1) or selling (-1) at `level` fills
+        in a candle: traded through it, or touched with limit_fill_on_touch."""
+        if config.limit_fill_on_touch:
+            return lo <= level if side > 0 else hi >= level
+        return lo < level if side > 0 else hi > level
+
+    def cancel_pending() -> None:
+        limit_orders["cancelled"] += len(pending)
+        pending.clear()
 
     def close_all(r: int, reason: str) -> None:
         slip = config.close_all_slippage_pct / 100.0
@@ -383,7 +438,7 @@ def simulate(
             close_position(j, r, mark[r, j] * (1 - open_pos[j].side * slip), reason)
 
     def flat(j: int) -> bool:
-        return j not in open_pos
+        return j not in open_pos and j not in pending
 
     def beta(r: int, j: int) -> Optional[float]:
         h = hour_of_row[r]
@@ -425,10 +480,33 @@ def simulate(
             if p.stop_loss is not None and (lo <= p.stop_loss if p.side > 0 else hi >= p.stop_loss):
                 reason = "trailing_stop" if p.initial_stop is not None and p.stop_loss != p.initial_stop else "stop_loss"
                 close_position(j, r, p.stop_loss * (1 - p.side * exit_slip), reason)
+            elif p.take_profit is not None and config.take_profit_order == "limit":
+                if crossed(-p.side, hi, lo, p.take_profit):
+                    close_position(j, r, p.take_profit, "take_profit", rate=maker_fee)
+                elif config.max_hold_minutes is not None and (r - p.entry_row) >= config.max_hold_minutes:
+                    close_position(j, r, grid.close[r, j] * (1 - p.side * exit_slip), "max_hold")
             elif p.take_profit is not None and (hi >= p.take_profit if p.side > 0 else lo <= p.take_profit):
                 close_position(j, r, p.take_profit * (1 - p.side * exit_slip), "take_profit")
             elif config.max_hold_minutes is not None and (r - p.entry_row) >= config.max_hold_minutes:
                 close_position(j, r, grid.close[r, j] * (1 - p.side * exit_slip), "max_hold")
+
+        # 1b. Resting limit entries fill, or expire.
+        for j in list(pending):
+            o = pending[j]
+            hi, lo = grid.high[r, j], grid.low[r, j]
+            if not math.isnan(lo) and crossed(o.side, hi, lo, o.limit):
+                del pending[j]
+                trade = Trade(symbol=symbols[j], side=o.side, entry_time=now, entry_price=o.limit, qty=o.qty,
+                              take_profit=o.take_profit, stop_loss=o.stop_loss, initial_stop=o.stop_loss,
+                              entry_fee=o.qty * o.limit * maker_fee, entry_row=r, leverage=config.leverage,
+                              confidence=o.confidence)
+                wallet -= trade.entry_fee
+                open_pos[j] = trade
+                trades.append(trade)
+                limit_orders["filled"] += 1
+            elif r >= o.expires_row:
+                del pending[j]
+                limit_orders["expired"] += 1
 
         # 2. Funding (a long pays a positive rate).
         for j, rate in funding_at.get(r, ()):
@@ -467,6 +545,8 @@ def simulate(
             entries_stopped_today = True
             equity = wallet
             events.append({"time": now, "kind": "liquidation", "positions_closed": closed})
+        if entries_stopped_today and pending:
+            cancel_pending()
         if config.trailing_stop:
             for j, p in open_pos.items():
                 price = grid.close[r, j]
@@ -491,22 +571,27 @@ def simulate(
         cands = source.candidates(r, bar_at_row.get(r), flat)
         if cands and monitor_up and not entries_stopped_today:
             capacity = day_start * config.reference_leverage
-            used_margin = sum(p.margin for p in open_pos.values())
+            # Resting limit entries hold their slot, notional and margin.
+            used_margin = sum(p.margin for p in open_pos.values()) + sum(o.margin for o in pending.values())
+            pending_notional = sum(o.notional for o in pending.values())
             btc_exposure = None
             if betas is not None:
-                btc_exposure = btc_weighted_exposure((p.side, p.qty * mark[r, q], beta(r, q))
-                                                     for q, p in open_pos.items() if not math.isnan(mark[r, q]))
+                btc_exposure = btc_weighted_exposure(
+                    [(p.side, p.qty * mark[r, q], beta(r, q)) for q, p in open_pos.items() if not math.isnan(mark[r, q])]
+                    + [(o.side, o.notional, beta(r, q)) for q, o in pending.items()])
             for c in cands:
                 j = c.col
                 price = grid.close[r, j]
-                if j in open_pos or math.isnan(price) or price <= 0:
+                if j in open_pos or j in pending or math.isnan(price) or price <= 0:
                     continue
-                if len(open_pos) >= config.max_concurrent_positions:
+                if len(open_pos) + len(pending) >= config.max_concurrent_positions:
                     break
                 if btc_move_blocks(c.side, btc_move, config.btc_drop_pause_pct):
                     blocked_entries["btc_drop_pause"] += 1
                     continue
-                fill = price * (1 + c.side * config.entry_slippage_pct / 100.0)
+                limit = config.entry_order == "limit"
+                fill = price * (1 - c.side * config.limit_offset_pct / 100.0) if limit \
+                    else price * (1 + c.side * config.entry_slippage_pct / 100.0)
                 tp, sl = compute_exit_levels(fill, c.side > 0, bot_config, c.take_profit_price, c.stop_loss_price,
                                              c.signal_price, c.recompute_exits_after_fill)
                 if config.take_profit_mode == "fixed":
@@ -520,7 +605,7 @@ def simulate(
                     continue
                 if notional > capacity * config.max_notional_per_order_pct:
                     continue
-                if notional_now(r) + notional > capacity * config.max_aggregate_notional_pct:
+                if notional_now(r) + pending_notional + notional > capacity * config.max_aggregate_notional_pct:
                     continue
                 if btc_exposure is not None and not exposure_cap_allows(
                         btc_exposure, c.side, notional, beta(r, j), day_start, config.max_btc_exposure_pct):
@@ -533,6 +618,16 @@ def simulate(
                 # strategy's trade_capital / close); slippage then moves the
                 # fill, not the quantity.
                 qty = notional / price
+                if limit:
+                    pending[j] = _PendingEntry(side=c.side, limit=fill, qty=qty, notional=notional, margin=margin,
+                                               take_profit=tp, stop_loss=sl, confidence=c.confidence,
+                                               expires_row=r + config.limit_timeout_minutes)
+                    limit_orders["placed"] += 1
+                    used_margin += margin
+                    pending_notional += notional
+                    if btc_exposure is not None:
+                        btc_exposure += btc_weighted_exposure([(c.side, notional, beta(r, j))])
+                    continue
                 trade = Trade(symbol=symbols[j], side=c.side, entry_time=now, entry_price=fill, qty=qty,
                               take_profit=tp, stop_loss=sl, initial_stop=sl, entry_fee=qty * fill * fee,
                               entry_row=r, leverage=config.leverage, confidence=c.confidence)
@@ -562,6 +657,7 @@ def simulate(
         exposure=exposure_curve[:done], limit_days=limit_days, liquidations=liquidations, events=events,
         initial_equity=config.initial_equity, status=status,
         blocked_entries={k: v for k, v in blocked_entries.items() if v} if config.needs_btc else {},
+        limit_orders={**limit_orders, "open_at_end": len(pending)} if config.entry_order == "limit" else {},
     )
 
 
