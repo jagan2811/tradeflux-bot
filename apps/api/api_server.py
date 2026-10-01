@@ -283,7 +283,16 @@ class LogMessage(BaseModel):
     message: str
 
 class NotePayload(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
     content: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _not_blank(self):
+        if not self.title.strip():
+            raise ValueError("Give the note a title.")
+        if not self.content.strip():
+            raise ValueError("Write a message for the note.")
+        return self
 
 class WatchlistAddPayload(BaseModel):
     symbol: str
@@ -463,6 +472,9 @@ def _serialize_note(note) -> dict:
     # from this single raw value rather than baking one zone in here.
     return {
         "id":         note.id,
+        # None for notes written before titles existed (the page shows
+        # their first line instead).
+        "title":      note.title,
         "content":    note.content,
         "created_at": note.created_at.isoformat() + "Z",
         "updated_at": note.updated_at.isoformat() + "Z",
@@ -477,14 +489,14 @@ async def list_notes(session: AsyncSession = Depends(get_db_session)):
 @app.post("/api/notes", dependencies=[Depends(verify_api_key)])
 async def create_note(payload: NotePayload, session: AsyncSession = Depends(get_db_session)):
     repo = TradingRepository(session)
-    note = await repo.create_note(payload.content.strip())
+    note = await repo.create_note(payload.content.strip(), title=payload.title.strip())
     logger.info(f"Note created (id={note.id})")
     return _serialize_note(note)
 
 @app.put("/api/notes/{note_id}", dependencies=[Depends(verify_api_key)])
 async def update_note(note_id: int, payload: NotePayload, session: AsyncSession = Depends(get_db_session)):
     repo = TradingRepository(session)
-    note = await repo.update_note(note_id, payload.content.strip())
+    note = await repo.update_note(note_id, payload.content.strip(), title=payload.title.strip())
     if note is None:
         raise HTTPException(status_code=404, detail="Note not found")
     logger.info(f"Note updated (id={note_id})")

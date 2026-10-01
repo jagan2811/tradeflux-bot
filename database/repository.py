@@ -687,17 +687,18 @@ class TradingRepository:
         result = await self.session.execute(select(Note).order_by(Note.updated_at.desc()))
         return list(result.scalars().all())
 
-    async def create_note(self, content: str) -> Note:
-        note = Note(content=content)
+    async def create_note(self, content: str, title: Optional[str] = None) -> Note:
+        note = Note(title=title, content=content)
         self.session.add(note)
         await self.session.commit()
         await self.session.refresh(note)
         return note
 
-    async def update_note(self, note_id: int, content: str) -> Optional[Note]:
+    async def update_note(self, note_id: int, content: str, title: Optional[str] = None) -> Optional[Note]:
         note = await self.session.get(Note, note_id)
         if note is None:
             return None
+        note.title = title
         note.content = content
         note.updated_at = utcnow()
         await self.session.commit()

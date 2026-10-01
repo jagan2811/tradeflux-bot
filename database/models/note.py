@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, Text, DateTime
+from sqlalchemy import Column, Integer, String, Text, DateTime
 
 from database.models.orm_base import Base
 from core.time_utils import utcnow
@@ -14,6 +14,9 @@ class Note(Base):
     __tablename__ = "notes"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    # Null for notes written before titles existed -- the Notes page shows
+    # their first line instead.
+    title = Column(String(200), nullable=True)
     content = Column(Text, nullable=False)
     created_at = Column(DateTime, nullable=False, default=utcnow)
     updated_at = Column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)

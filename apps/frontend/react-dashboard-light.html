@@ -5627,225 +5627,350 @@
         // only) -- same date-format convention already used elsewhere
         // (e.g. Recent Trades), just rendered for two timeZones instead
         // of one.
-        const fmtUtcAndIst = (isoString) => {
-            const d = new Date(isoString);
-            const fmt = (tz) =>
-                `${d.toLocaleDateString(undefined, { month: 'short', day: '2-digit', timeZone: tz })}, ` +
-                `${d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZone: tz })}`;
-            return { utc: fmt('UTC'), ist: fmt('Asia/Kolkata') };
+        // --- Notes: accordion list (titles shown, message on expand) ----------------------------
+        // Every note loads in one request; search and sort run here, so opening
+        // a note never calls the API. Times show both IST and UTC, as before.
+        const _NOTE_PREVIEW_LINES = 30;
+        const _NOTE_PREVIEW_CHARS = 3000;
+        const _NOTE_SORTS = [
+            { value: 'newest', label: 'Newest first' },
+            { value: 'oldest', label: 'Oldest first' },
+            { value: 'edited', label: 'Recently edited' },
+        ];
+
+        const fmtNoteTime = (iso) => {
+            const d = new Date(iso);
+            const date = d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' });
+            const time = (tz) => d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: tz });
+            return `${date} · ${time('Asia/Kolkata')} IST · ${time('UTC')} UTC`;
+        };
+        const fmtNoteDay = (iso) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'Asia/Kolkata' });
+
+        // Notes written before titles existed show their first line instead.
+        const noteTitle = (note) => {
+            if (note.title && note.title.trim()) return note.title.trim();
+            const first = (note.content || '').split('\n').find(l => l.trim()) || 'Untitled note';
+            return first.trim().length > 120 ? `${first.trim().slice(0, 117)}…` : first.trim();
+        };
+
+        const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const Highlight = ({ text, query }) => {
+            if (!query) return text;
+            const parts = text.split(new RegExp(`(${escapeRegExp(query)})`, 'ig'));
+            return parts.map((part, i) => i % 2 === 1
+                ? <mark key={i} className="bg-amber-200/70 dark:bg-amber-500/30 text-inherit rounded px-0.5">{part}</mark>
+                : <React.Fragment key={i}>{part}</React.Fragment>);
+        };
+
+        const NoteModal = ({ form, setForm, saving, onSave, onClose }) => {
+            const titleRef = useRef(null);
+            useEffect(() => { titleRef.current && titleRef.current.focus(); }, []);
+            useEffect(() => {
+                const onKey = (e) => { if (e.key === 'Escape' && !saving) onClose(); };
+                window.addEventListener('keydown', onKey);
+                return () => window.removeEventListener('keydown', onKey);
+            }, [saving]);
+            const onKeyDown = (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); onSave(); } };
+            const field = 'w-full rounded-lg border bg-white dark:bg-zinc-900 px-3 py-2 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/40';
+            const border = (err) => err ? 'border-red-400 dark:border-red-500/60' : 'border-slate-200 dark:border-zinc-700';
+            return ReactDOM.createPortal(
+                <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" onMouseDown={e => { if (e.target === e.currentTarget && !saving) onClose(); }}>
+                    <div role="dialog" aria-modal="true" aria-labelledby="note-modal-title"
+                         className="w-full max-w-2xl rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-xl p-5 space-y-4">
+                        <h2 id="note-modal-title" className="text-base font-bold text-slate-900 dark:text-white">{form.mode === 'edit' ? 'Edit note' : 'Add note'}</h2>
+                        <div>
+                            <label htmlFor="note-title" className="block text-xs font-bold text-slate-600 dark:text-zinc-300 mb-1">Title</label>
+                            <input id="note-title" ref={titleRef} value={form.title} maxLength={200} onKeyDown={onKeyDown}
+                                   onChange={e => setForm(f => ({ ...f, title: e.target.value, errors: { ...f.errors, title: null } }))}
+                                   placeholder="Market analysis — BTC" className={`${field} ${border(form.errors.title)}`} />
+                            {form.errors.title && <p className="text-xs text-red-600 dark:text-red-400 mt-1">{form.errors.title}</p>}
+                        </div>
+                        <div>
+                            <label htmlFor="note-content" className="block text-xs font-bold text-slate-600 dark:text-zinc-300 mb-1">Message</label>
+                            <textarea id="note-content" value={form.content} rows={10} onKeyDown={onKeyDown}
+                                      onChange={e => setForm(f => ({ ...f, content: e.target.value, errors: { ...f.errors, content: null } }))}
+                                      placeholder="What you noticed, and what to try next."
+                                      className={`${field} ${border(form.errors.content)} resize-y min-h-[10rem] font-[inherit]`} />
+                            {form.errors.content && <p className="text-xs text-red-600 dark:text-red-400 mt-1">{form.errors.content}</p>}
+                        </div>
+                        {form.errors.form && <p className="text-xs text-red-600 dark:text-red-400">{form.errors.form}</p>}
+                        <div className="flex items-center justify-between gap-3">
+                            <span className="text-[11px] text-slate-400 dark:text-zinc-500">Ctrl+Enter to save · Esc to cancel</span>
+                            <div className="flex gap-2">
+                                <button type="button" onClick={onClose} disabled={saving}
+                                        className="px-4 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-50">Cancel</button>
+                                <button type="button" onClick={onSave} disabled={saving}
+                                        className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold disabled:opacity-50">{saving ? 'Saving…' : 'Save'}</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>,
+                document.body
+            );
+        };
+
+        const NoteDeleteDialog = ({ note, deleting, onConfirm, onClose }) => {
+            const cancelRef = useRef(null);
+            useEffect(() => { cancelRef.current && cancelRef.current.focus(); }, []);
+            useEffect(() => {
+                const onKey = (e) => { if (e.key === 'Escape' && !deleting) onClose(); };
+                window.addEventListener('keydown', onKey);
+                return () => window.removeEventListener('keydown', onKey);
+            }, [deleting]);
+            return ReactDOM.createPortal(
+                <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" onMouseDown={e => { if (e.target === e.currentTarget && !deleting) onClose(); }}>
+                    <div role="alertdialog" aria-modal="true" aria-labelledby="note-delete-title" aria-describedby="note-delete-text"
+                         className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-xl p-5 space-y-3">
+                        <h2 id="note-delete-title" className="text-base font-bold text-slate-900 dark:text-white">Delete this note?</h2>
+                        <p id="note-delete-text" className="text-sm text-slate-600 dark:text-zinc-300">“{noteTitle(note)}” will be deleted for good.</p>
+                        <div className="flex justify-end gap-2 pt-1">
+                            <button ref={cancelRef} type="button" onClick={onClose} disabled={deleting}
+                                    className="px-4 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-50">Cancel</button>
+                            <button type="button" onClick={onConfirm} disabled={deleting}
+                                    className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-bold disabled:opacity-50">{deleting ? 'Deleting…' : 'Delete note'}</button>
+                        </div>
+                    </div>
+                </div>,
+                document.body
+            );
+        };
+
+        const NoteCard = ({ note, open, full, query, onToggle, onShowFull, onEdit, onDelete }) => {
+            const title = noteTitle(note);
+            const body = note.content || '';
+            const lines = body.split('\n');
+            const long = lines.length > _NOTE_PREVIEW_LINES || body.length > _NOTE_PREVIEW_CHARS;
+            const shown = long && !full ? lines.slice(0, _NOTE_PREVIEW_LINES).join('\n').slice(0, _NOTE_PREVIEW_CHARS) : body;
+            const needle = (query || '').toLowerCase();
+            const matchBelow = needle && long && !full && !shown.toLowerCase().includes(needle) && body.toLowerCase().includes(needle);
+            // Created and updated are stamped separately on insert -- only a real
+            // edit (a minute or more later) counts.
+            const edited = Date.parse(note.updated_at) - Date.parse(note.created_at) > 60000;
+            const bodyId = `note-body-${note.id}`, headId = `note-head-${note.id}`;
+            return (
+                <div className={`rounded-xl border bg-white dark:bg-zinc-900/60 transition-colors ${open ? 'border-slate-300 dark:border-zinc-700' : 'border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700'}`}>
+                    <h3 className="m-0">
+                        <button id={headId} type="button" aria-expanded={open} aria-controls={bodyId} onClick={onToggle}
+                                className="w-full flex items-center gap-3 px-4 py-3 text-left rounded-xl hover:bg-slate-50/70 dark:hover:bg-zinc-800/40 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50">
+                            <span className="min-w-0 flex-1">
+                                <span className="block text-sm font-bold text-slate-900 dark:text-white break-words"><Highlight text={title} query={query} /></span>
+                                <span className="block text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5 number">
+                                    {fmtNoteTime(note.created_at)}{edited ? ` · edited ${fmtNoteDay(note.updated_at)}` : ''}
+                                </span>
+                            </span>
+                            <svg className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${open ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7"/>
+                            </svg>
+                        </button>
+                    </h3>
+                    <div id={bodyId} role="region" aria-labelledby={headId}
+                         className="grid transition-[grid-template-rows] duration-200 ease-out"
+                         style={{ gridTemplateRows: open ? '1fr' : '0fr' }}
+                         {...(open ? {} : { inert: '' })}>
+                        <div className="overflow-hidden">
+                            <div className="border-t border-slate-100 dark:border-zinc-800 px-4 pt-3 pb-3">
+                                <div className="relative">
+                                    <p className="text-sm leading-relaxed text-slate-800 dark:text-zinc-200 whitespace-pre-wrap break-words m-0"><Highlight text={shown} query={query} /></p>
+                                    {long && !full && <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-white dark:from-zinc-900 to-transparent"></div>}
+                                </div>
+                                {long && !full && (
+                                    <button type="button" onClick={onShowFull} className="mt-2 text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:underline">
+                                        {matchBelow ? `Show full note — “${query}” appears further down` : `Show full note (${body.length.toLocaleString()} characters)`}
+                                    </button>
+                                )}
+                                <div className="flex justify-end gap-2 mt-3">
+                                    <button type="button" onClick={onEdit}
+                                            className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800">Edit</button>
+                                    <button type="button" onClick={onDelete}
+                                            className="px-3 py-1.5 rounded-lg border border-red-200 dark:border-red-500/25 text-xs font-bold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10">Delete</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            );
         };
 
         const TabNotes = ({ showToast }) => {
             const [notes, setNotes] = useState([]);
-            const [isLoading, setIsLoading] = useState(true);
-            const [newContent, setNewContent] = useState('');
-            const [isAdding, setIsAdding] = useState(false);
-            const [editingId, setEditingId] = useState(null);
-            const [editingContent, setEditingContent] = useState('');
-            const [isSaving, setIsSaving] = useState(false);
+            const [status, setStatus] = useState('loading');          // loading | ready | error
+            const [query, setQuery] = useState('');
+            const [sort, setSort] = useState('newest');
+            const [expanded, setExpanded] = useState(() => new Set());
+            const [fullShown, setFullShown] = useState(() => new Set());
+            const [form, setForm] = useState(null);                   // {mode, id, title, content, errors}
+            const [saving, setSaving] = useState(false);
+            const [toDelete, setToDelete] = useState(null);
+            const [deleting, setDeleting] = useState(false);
 
             const fetchNotes = async () => {
                 try {
                     const res = await fetch('http://localhost:8000/api/notes');
-                    if (res.ok) setNotes(await res.json());
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    setNotes(await res.json());
+                    setStatus('ready');
                 } catch (err) {
                     console.error('Notes fetch error:', err);
-                } finally {
-                    setIsLoading(false);
+                    setStatus(s => s === 'ready' ? 'ready' : 'error');   // keep showing notes already loaded
                 }
             };
-
             useEffect(() => {
                 fetchNotes();
                 const interval = setInterval(fetchNotes, 15000);
                 return () => clearInterval(interval);
             }, []);
 
-            const handleAdd = async () => {
-                const content = newContent.trim();
-                if (!content) return;
-                setIsAdding(true);
+            const q = query.trim();
+            const visible = useMemo(() => {
+                const needle = q.toLowerCase();
+                const list = needle
+                    ? notes.filter(n => noteTitle(n).toLowerCase().includes(needle) || (n.content || '').toLowerCase().includes(needle))
+                    : notes.slice();
+                const key = sort === 'edited' ? 'updated_at' : 'created_at';
+                list.sort((a, b) => sort === 'oldest' ? a[key].localeCompare(b[key]) : b[key].localeCompare(a[key]));
+                return list;
+            }, [notes, q, sort]);
+
+            const toggleIn = (setter, id) => setter(prev => {
+                const next = new Set(prev);
+                next.has(id) ? next.delete(id) : next.add(id);
+                return next;
+            });
+            const allOpen = visible.length > 0 && visible.every(n => expanded.has(n.id));
+            const toggleAll = () => setExpanded(allOpen ? new Set() : new Set(visible.map(n => n.id)));
+
+            const openAdd = () => setForm({ mode: 'add', id: null, title: '', content: '', errors: {} });
+            const openEdit = (note) => setForm({ mode: 'edit', id: note.id, title: noteTitle(note) === 'Untitled note' ? '' : (note.title || noteTitle(note)), content: note.content || '', errors: {} });
+
+            const save = async () => {
+                const errors = {};
+                if (!form.title.trim()) errors.title = 'Give the note a title.';
+                if (!form.content.trim()) errors.content = 'Write a message for the note.';
+                if (Object.keys(errors).length) { setForm(f => ({ ...f, errors })); return; }
+                setSaving(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/notes', {
-                        method: 'POST',
+                    const editing = form.mode === 'edit';
+                    const res = await fetch(`http://localhost:8000/api/notes${editing ? `/${form.id}` : ''}`, {
+                        method: editing ? 'PUT' : 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
-                        body: JSON.stringify({ content }),
+                        body: JSON.stringify({ title: form.title.trim(), content: form.content }),
                     });
                     if (res.ok) {
-                        const note = await res.json();
-                        setNotes(prev => [note, ...prev]);
-                        setNewContent('');
+                        const saved = await res.json();
+                        setNotes(prev => editing ? prev.map(n => n.id === saved.id ? saved : n) : [saved, ...prev]);
+                        if (!editing) setExpanded(prev => new Set(prev).add(saved.id));
+                        setForm(null);
+                        showToast(editing ? 'Note saved' : 'Note added');
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Failed to add note: set the Internal API Key first (top-right key icon).');
+                        setForm(f => ({ ...f, errors: { form: 'Couldn’t save: set the Internal API Key first (top-right key icon).' } }));
+                    } else if (res.status === 404) {
+                        setForm(f => ({ ...f, errors: { form: 'This note was deleted elsewhere. Copy your text, then add it as a new note.' } }));
                     } else {
-                        showToast('Failed to add note');
+                        setForm(f => ({ ...f, errors: { form: 'Couldn’t save the note. Try again.' } }));
                     }
                 } catch (err) {
-                    showToast('Error connecting to API');
+                    setForm(f => ({ ...f, errors: { form: 'Can’t reach the API. Check that it’s running, then try again.' } }));
                 } finally {
-                    setIsAdding(false);
+                    setSaving(false);
                 }
             };
 
-            const startEdit = (note) => { setEditingId(note.id); setEditingContent(note.content); };
-            const cancelEdit = () => { setEditingId(null); setEditingContent(''); };
-
-            const handleCopy = async (content) => {
+            const confirmDelete = async () => {
+                setDeleting(true);
                 try {
-                    if (navigator.clipboard && window.isSecureContext) {
-                        await navigator.clipboard.writeText(content);
-                    } else {
-                        // Fallback for a non-secure context (e.g. this file
-                        // opened directly as file:// rather than served over
-                        // http/https) -- navigator.clipboard is only
-                        // available in secure contexts.
-                        const textarea = document.createElement('textarea');
-                        textarea.value = content;
-                        textarea.style.position = 'fixed';
-                        textarea.style.opacity = '0';
-                        document.body.appendChild(textarea);
-                        textarea.focus();
-                        textarea.select();
-                        document.execCommand('copy');
-                        document.body.removeChild(textarea);
-                    }
-                    showToast('Note copied to clipboard');
-                } catch (err) {
-                    showToast('Failed to copy note');
-                }
-            };
-
-            const saveEdit = async (id) => {
-                const content = editingContent.trim();
-                if (!content) return;
-                setIsSaving(true);
-                try {
-                    const res = await fetch(`http://localhost:8000/api/notes/${id}`, {
-                        method: 'PUT',
-                        headers: authHeaders({ 'Content-Type': 'application/json' }),
-                        body: JSON.stringify({ content }),
-                    });
-                    if (res.ok) {
-                        const updated = await res.json();
-                        setNotes(prev => prev.map(n => n.id === id ? updated : n));
-                        cancelEdit();
-                    } else if (res.status === 401 || res.status === 403) {
-                        showToast('Failed to save: set the Internal API Key first (top-right key icon).');
-                    } else {
-                        showToast('Failed to save note');
-                    }
-                } catch (err) {
-                    showToast('Error connecting to API');
-                } finally {
-                    setIsSaving(false);
-                }
-            };
-
-            const handleDelete = async (id) => {
-                try {
-                    const res = await fetch(`http://localhost:8000/api/notes/${id}`, {
-                        method: 'DELETE',
-                        headers: authHeaders(),
-                    });
-                    if (res.ok) {
-                        setNotes(prev => prev.filter(n => n.id !== id));
+                    const res = await fetch(`http://localhost:8000/api/notes/${toDelete.id}`, { method: 'DELETE', headers: authHeaders() });
+                    if (res.ok || res.status === 404) {
+                        setNotes(prev => prev.filter(n => n.id !== toDelete.id));
+                        setToDelete(null);
                         showToast('Note deleted');
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Failed to delete: set the Internal API Key first (top-right key icon).');
+                        showToast('Couldn’t delete: set the Internal API Key first (top-right key icon).');
                     } else {
-                        showToast('Failed to delete note');
+                        showToast('Couldn’t delete the note. Try again.');
                     }
                 } catch (err) {
                     showToast('Error connecting to API');
+                } finally {
+                    setDeleting(false);
                 }
             };
 
             return (
-                <div className="space-y-5 pb-5">
-                    <div className="panel rounded-2xl p-5">
-                        <h2 className="text-sm font-bold text-slate-900 dark:text-white mb-3">New Note</h2>
-                        <textarea
-                            value={newContent}
-                            onChange={e => setNewContent(e.target.value)}
-                            placeholder="Jot down an idea or plan..."
-                            rows={3}
-                            className="w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-800 rounded-xl px-4 py-3 text-sm text-slate-900 dark:text-white outline-none focus:border-brand-purple transition-colors resize-y"
-                        />
-                        <div className="flex justify-end mt-3">
-                            <button
-                                onClick={handleAdd}
-                                disabled={isAdding || !newContent.trim()}
-                                className="px-5 py-2 rounded-xl bg-brand-purple hover:bg-indigo-500 text-white text-sm font-bold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                            >
-                                {isAdding ? 'Adding...' : 'Add Note'}
-                            </button>
-                        </div>
+                <div className="space-y-4 pb-5">
+                    <div className="flex flex-wrap items-end justify-between gap-3">
+                        <p className="text-xs text-slate-500 dark:text-zinc-400">
+                            Your trading notes, observations and strategy ideas.
+                            {status === 'ready' && <span className="ml-2 font-bold text-slate-700 dark:text-zinc-300 number">{notes.length} {notes.length === 1 ? 'note' : 'notes'}</span>}
+                        </p>
+                        <button type="button" onClick={openAdd}
+                                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5">
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v16m8-8H4"/></svg>
+                            Add note
+                        </button>
                     </div>
 
-                    {isLoading && <div className="text-center text-slate-500 dark:text-zinc-500 py-10">Loading notes...</div>}
-                    {!isLoading && notes.length === 0 && (
-                        <div className="text-center text-slate-500 dark:text-zinc-500 py-10">No notes yet — add your first idea above.</div>
+                    {notes.length > 0 && (
+                        <div className="flex flex-col sm:flex-row gap-2">
+                            <div className="relative flex-1">
+                                <svg className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-4.35-4.35M17 11a6 6 0 11-12 0 6 6 0 0112 0z"/></svg>
+                                <input id="notes-search" type="search" value={query} onChange={e => setQuery(e.target.value)} aria-label="Search notes"
+                                       placeholder="Search titles and messages"
+                                       className="w-full rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 pl-9 pr-3 py-2 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/40" />
+                            </div>
+                            <div className="flex gap-2">
+                                <ThemedSelect value={sort} onChange={setSort} options={_NOTE_SORTS} className="text-sm" />
+                                <button type="button" onClick={toggleAll} disabled={!visible.length}
+                                        className="px-3 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800 whitespace-nowrap disabled:opacity-50">
+                                    {allOpen ? 'Collapse all' : 'Expand all'}
+                                </button>
+                            </div>
+                        </div>
                     )}
 
-                    <div className="grid grid-cols-1 gap-4">
-                        {notes.map(note => {
-                            const isEditing = editingId === note.id;
-                            const created = fmtUtcAndIst(note.created_at);
-                            const wasEdited = note.updated_at !== note.created_at;
-                            const updated = wasEdited ? fmtUtcAndIst(note.updated_at) : null;
+                    {status === 'loading' && (
+                        <div className="space-y-2" aria-busy="true">
+                            {[0, 1, 2].map(i => <div key={i} className="h-[58px] rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900/60 animate-pulse"></div>)}
+                        </div>
+                    )}
+                    {status === 'error' && (
+                        <div className="panel rounded-xl p-6 text-center">
+                            <p className="text-sm text-slate-700 dark:text-zinc-300">Couldn’t load your notes. Check that the API is running.</p>
+                            <button type="button" onClick={fetchNotes} className="mt-3 px-4 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800">Try again</button>
+                        </div>
+                    )}
+                    {status === 'ready' && notes.length === 0 && (
+                        <div className="panel rounded-xl p-8 text-center">
+                            <p className="text-sm font-bold text-slate-900 dark:text-white">Start your first note</p>
+                            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1">Keep market observations, strategy ideas and things to try in one place.</p>
+                            <button type="button" onClick={openAdd} className="mt-4 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">Add note</button>
+                        </div>
+                    )}
+                    {status === 'ready' && notes.length > 0 && q && (
+                        <p className="text-xs text-slate-500 dark:text-zinc-400 number" aria-live="polite">
+                            {visible.length} of {notes.length} notes match “{q}”
+                        </p>
+                    )}
+                    {status === 'ready' && notes.length > 0 && q && visible.length === 0 && (
+                        <div className="panel rounded-xl p-6 text-center">
+                            <p className="text-sm text-slate-700 dark:text-zinc-300">No notes match “{q}”.</p>
+                            <button type="button" onClick={() => setQuery('')} className="mt-3 px-4 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800">Clear search</button>
+                        </div>
+                    )}
 
-                            return (
-                                <div key={note.id} className="panel rounded-xl p-4 flex flex-col">
-                                    {isEditing ? (
-                                        <textarea
-                                            value={editingContent}
-                                            onChange={e => setEditingContent(e.target.value)}
-                                            rows={4}
-                                            autoFocus
-                                            className="w-full bg-slate-50 dark:bg-zinc-900/50 border border-slate-200 dark:border-zinc-800 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white outline-none focus:border-brand-purple transition-colors resize-y break-words"
-                                        />
-                                    ) : (
-                                        <p className="text-sm text-slate-800 dark:text-zinc-200 whitespace-pre-wrap break-words flex-1">{note.content}</p>
-                                    )}
+                    {status === 'ready' && visible.length > 0 && (
+                        <div className="space-y-2">
+                            {visible.map(note => (
+                                <NoteCard key={note.id} note={note} query={q}
+                                          open={expanded.has(note.id)} full={fullShown.has(note.id)}
+                                          onToggle={() => toggleIn(setExpanded, note.id)}
+                                          onShowFull={() => toggleIn(setFullShown, note.id)}
+                                          onEdit={() => openEdit(note)} onDelete={() => setToDelete(note)} />
+                            ))}
+                        </div>
+                    )}
 
-                                    <div className="mt-3 pt-3 border-t border-slate-100 dark:border-zinc-800/80 text-[11px] text-slate-500 dark:text-zinc-500 space-y-0.5">
-                                        <div>Created: {created.utc} UTC · {created.ist} IST</div>
-                                        {updated && <div>Edited: {updated.utc} UTC · {updated.ist} IST</div>}
-                                    </div>
-
-                                    <div className="flex items-center gap-2 mt-3">
-                                        {isEditing ? (
-                                            <>
-                                                <button
-                                                    onClick={() => saveEdit(note.id)}
-                                                    disabled={isSaving || !editingContent.trim()}
-                                                    className="flex-1 py-1.5 rounded-lg bg-brand-purple hover:bg-indigo-500 text-white text-xs font-bold transition-colors disabled:opacity-50"
-                                                >
-                                                    {isSaving ? 'Saving...' : 'Save'}
-                                                </button>
-                                                <button onClick={cancelEdit} className="flex-1 py-1.5 rounded-lg bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white text-xs font-bold hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors">
-                                                    Cancel
-                                                </button>
-                                            </>
-                                        ) : (
-                                            <>
-                                                <button onClick={() => handleCopy(note.content)} className="flex-1 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 text-xs font-bold hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors flex items-center justify-center gap-1.5">
-                                                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/></svg>
-                                                    Copy
-                                                </button>
-                                                <button onClick={() => startEdit(note)} className="flex-1 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 text-xs font-bold hover:bg-slate-50 dark:hover:bg-zinc-800 transition-colors">
-                                                    Edit
-                                                </button>
-                                                <button onClick={() => handleDelete(note.id)} className="flex-1 py-1.5 rounded-lg border border-red-200 dark:border-red-500/25 text-red-600 dark:text-red-400 text-xs font-bold hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors">
-                                                    Delete
-                                                </button>
-                                            </>
-                                        )}
-                                    </div>
-                                </div>
-                            );
-                        })}
-                    </div>
+                    {form && <NoteModal form={form} setForm={setForm} saving={saving} onSave={save} onClose={() => setForm(null)} />}
+                    {toDelete && <NoteDeleteDialog note={toDelete} deleting={deleting} onConfirm={confirmDelete} onClose={() => setToDelete(null)} />}
                 </div>
             );
         };
