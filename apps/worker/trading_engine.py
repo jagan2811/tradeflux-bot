@@ -20,6 +20,7 @@ from core.alerting import require_alerts_in_live_mode, send_alert
 
 from database.connection import AsyncSessionLocal
 from risk.beta_tracker import BetaTracker
+from core.healthchecks import PING_EVERY_SECONDS, HealthcheckPinger, engine_problem
 
 from market_data.adapters.binance_ws import BinanceWebSocketAdapter
 from market_data.adapters.binance_symbol_validator import symbol_exists_on_binance
@@ -295,6 +296,11 @@ class TradingEngine:
         self.beta_tracker = BetaTracker(settings.binance_rest_base, lambda: [s.symbol for s in self._bot_map.values()])
         self.order_manager.beta_tracker = self.beta_tracker
         self._beta_task: Optional[asyncio.Task] = None
+        # Outside-in uptime check (core/healthchecks.py): pinged while candles
+        # arrive and broker reconciliation succeeds.
+        self._healthcheck = HealthcheckPinger("trading engine", settings.HEALTHCHECK_ENGINE_URL)
+        self._started_monotonic = time.monotonic()
+        self._last_candle_at: Optional[float] = None
 
         # Every evaluated signal, batched into the `signals` table for the
         # Signal Analytics tab (database/signal_store.py).
@@ -631,6 +637,25 @@ class TradingEngine:
             except Exception as e:
                 logger.error(f"Order-execution settings poll failed: {e}")
             await asyncio.sleep(5)
+
+    async def _ping_healthcheck(self):
+        """Every minute: healthy while candles arrive and broker
+        reconciliation succeeds; otherwise a failure with the reason."""
+        while self.is_running:
+            try:
+                now = time.monotonic()
+                reconciled = self.order_manager.last_broker_reconcile_at
+                problem = engine_problem(
+                    uptime=now - self._started_monotonic,
+                    candle_age=now - self._last_candle_at if self._last_candle_at is not None else None,
+                    reconcile_age=(utcnow() - reconciled).total_seconds() if reconciled is not None else None,
+                    entries_paused=self.order_manager.entries_paused_reason,
+                    account_block=self.order_manager.account_block_reason,
+                )
+                await self._healthcheck.ping(ok=problem is None, reason=problem)
+            except Exception as e:
+                logger.debug(f"Healthcheck ping failed: {e}")
+            await asyncio.sleep(PING_EVERY_SECONDS)
 
     async def _periodic_limit_entry_expiry(self):
         """Every 15 s, cancels limit entries past their timeout -- runs even
@@ -1440,6 +1465,7 @@ class TradingEngine:
 
                     self.quality_guard.validate_candle(symbol, open_, high, low, close, volume)
                     logger.info(f"[CANDLE CLOSED] {symbol} | Close: {close}")
+                    self._last_candle_at = time.monotonic()
 
                     candle_event = CandleEvent(
                         symbol=symbol,
@@ -1582,6 +1608,8 @@ class TradingEngine:
         asyncio.create_task(self._poll_risk_limits())         # ← bridges the Risk tab's position/margin controls
         asyncio.create_task(self._poll_order_execution())     # ← bridges the Risk tab's order types and exposure cap
         asyncio.create_task(self._periodic_limit_entry_expiry())  # ← cancels limit entries past their timeout
+        if self._healthcheck.enabled:
+            asyncio.create_task(self._ping_healthcheck())     # ← outside-in uptime check (healthchecks.io)
         asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
         asyncio.create_task(self._poll_bot_roster())         # ← picks up bots created/deleted/edited in the dashboard
         asyncio.create_task(self._poll_manual_close_requests())  # ← bridges the "Market Close Position" button

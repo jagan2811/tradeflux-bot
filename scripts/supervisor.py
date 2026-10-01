@@ -16,7 +16,11 @@ What it does:
   - ties the three to itself with a Windows job object, so stopping the
     supervisor (or it dying) stops them too -- no orphans left running
     beside the next supervisor's copies;
-  - refuses to run twice (a named mutex).
+  - refuses to run twice (a named mutex);
+  - pings its healthchecks.io check (HEALTHCHECK_SUPERVISOR_URL) every
+    minute from a background thread -- the check that catches the whole PC
+    going off, asleep or offline -- reporting a failure when a process has
+    been down for 2+ minutes (core/healthchecks.py).
 
 Started hidden at logon, and re-checked every 5 minutes, by the "Nexus
 Trading Bot" scheduled task -- install it with
@@ -28,6 +32,7 @@ import ctypes
 import os
 import subprocess
 import sys
+import threading
 import time
 from ctypes import wintypes
 from datetime import datetime
@@ -146,10 +151,32 @@ def _alert(title: str, message: str) -> None:
         log(f"Alert failed ({title}): {e}")
 
 
+def _healthcheck_thread(children: list) -> None:
+    """Pings the supervisor's uptime check every minute (a daemon thread, so a
+    slow ping never delays a restart)."""
+    try:
+        from core.config.settings import settings
+        from core.healthchecks import PING_EVERY_SECONDS, HealthcheckPinger, supervisor_problem
+    except Exception as e:
+        log(f"Healthcheck disabled: {e}")
+        return
+    pinger = HealthcheckPinger("supervisor", settings.HEALTHCHECK_SUPERVISOR_URL)
+    if not pinger.enabled:
+        return
+    log("Pinging the supervisor's uptime check every minute.")
+    while True:
+        now = time.monotonic()
+        problem = supervisor_problem({c.name: now - c.down_since for c in children if c.down_since is not None})
+        pinger.ping_sync(ok=problem is None, reason=problem)
+        time.sleep(PING_EVERY_SECONDS)
+
+
 class Child:
     def __init__(self, name: str, command: list):
         self.name, self.command = name, command
         self.proc = None
+        # When it went down (monotonic), None while running -- for the uptime check.
+        self.down_since = None
         self.started_at = 0.0
         self.failures = 0
         self.next_start = 0.0
@@ -166,6 +193,7 @@ class Child:
         if not kernel32.AssignProcessToJobObject(job, int(self.proc._handle)):
             log(f"{self.name}: couldn't add pid {self.proc.pid} to the job object (error {ctypes.get_last_error()}).")
         self.started_at = time.monotonic()
+        self.down_since = None
         log(f"Started {self.name} (pid {self.proc.pid}).")
 
     def check(self, job) -> None:
@@ -183,6 +211,7 @@ class Child:
         uptime = now - self.started_at
         pid = self.proc.pid
         self.proc = None
+        self.down_since = now
         if self.log_file:
             self.log_file.close()
         self.failures += 1
@@ -215,6 +244,7 @@ def main() -> None:
     children = [Child(name, command) for name, command in PROCESSES.items()]
     for i, child in enumerate(children):
         child.next_start = time.monotonic() + (3 if i else 0)   # the API first, the workers just after
+    threading.Thread(target=_healthcheck_thread, args=(children,), daemon=True, name="healthcheck").start()
     while True:
         for child in children:
             try:

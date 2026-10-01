@@ -1,12 +1,15 @@
 import asyncio
 import os
+import time
 from datetime import datetime
+from typing import Optional
 
 from sqlalchemy import text
 
 from core.logging import setup_logger, enable_dashboard_notifications
 from core.time_utils import trading_day_start
 from core.config.settings import settings
+from core.healthchecks import PING_EVERY_SECONDS, HealthcheckPinger
 from core.alerting import require_alerts_in_live_mode, send_alert
 from core.exceptions import ConfigurationError, EquityUnavailableError
 from core.singleton_lock import claim_singleton, heartbeat_loop, watch_heartbeat
@@ -49,6 +52,11 @@ class SystemMonitor:
         # Consecutive drawdown checks that couldn't read equity -- see
         # _check_global_drawdown's alert once this reaches EQUITY_ALERT_AFTER.
         self._equity_failures = 0
+        # Outside-in uptime check (core/healthchecks.py): pinged while the
+        # daily loss check runs; a failure with its reason when it can't.
+        self._healthcheck = HealthcheckPinger("drawdown monitor", settings.HEALTHCHECK_MONITOR_URL)
+        self._last_check_ok_at: Optional[float] = None
+        self._last_check_error: Optional[str] = None
 
     async def _get_equity(self, session) -> float:
         # get_risk_equity prefers the broker's real equity (live mode)
@@ -90,6 +98,7 @@ class SystemMonitor:
                 try:
                     current_equity = await self._get_equity(session)
                 except EquityUnavailableError as e:
+                    self._last_check_error = f"account equity can't be read from Binance ({e})"
                     self._equity_failures += 1
                     logger.error(f"Drawdown check skipped: {e}")
                     if self._equity_failures == self.EQUITY_ALERT_AFTER:
@@ -102,6 +111,7 @@ class SystemMonitor:
                 if self._equity_failures >= self.EQUITY_ALERT_AFTER:
                     await send_alert("Daily loss limit check restored", "Account equity can be read from Binance again.")
                 self._equity_failures = 0
+                self._last_check_ok_at, self._last_check_error = time.monotonic(), None
                 repo = TradingRepository(session)
                 baseline = await repo.get_or_create_daily_baseline(current_equity)
 
@@ -135,7 +145,20 @@ class SystemMonitor:
                         f"(limit {max_drawdown_pct * 100:.0f}%, equity=${current_equity:,.2f})"
                     )
         except Exception as e:
+            self._last_check_error = f"daily loss check failed: {e}"
             logger.error(f"Error checking global drawdown: {e}")
+
+    async def _ping_healthcheck(self):
+        """Every minute: healthy if the daily loss check succeeded within the
+        last minute, else a failure with the latest reason. Waits for the
+        first checks after a start before reporting."""
+        await asyncio.sleep(30)
+        while self.is_running:
+            age = time.monotonic() - self._last_check_ok_at if self._last_check_ok_at is not None else None
+            ok = age is not None and age <= PING_EVERY_SECONDS
+            reason = None if ok else (self._last_check_error or "the daily loss check hasn't run")
+            await self._healthcheck.ping(ok=ok, reason=reason)
+            await asyncio.sleep(PING_EVERY_SECONDS)
 
     async def _check_stale_orders(self):
         """
@@ -188,6 +211,8 @@ class SystemMonitor:
         logger.info("Starting System Monitor Loop...")
         asyncio.create_task(heartbeat_loop("monitor_loop", instance_id, lambda: self.is_running, on_lost=self._on_lock_lost))
         asyncio.create_task(self._anomaly_scan_loop())
+        if self._healthcheck.enabled:
+            asyncio.create_task(self._ping_healthcheck())
         asyncio.create_task(watch_heartbeat(
             "trading_engine", lambda: self.is_running,
             consequence="No signals are traded, missing take-profits aren't re-armed and fills aren't reconciled "

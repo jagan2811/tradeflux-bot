@@ -175,6 +175,13 @@ class Settings(BaseSettings):
     # not a hard dependency -- nothing in this app requires it to run.
     ALERT_WEBHOOK_URL: str = ""
 
+    # Outside-in uptime checks (core/healthchecks.py): each process pings its
+    # check's URL about once a minute while healthy, and healthchecks.io
+    # alerts when the pings stop. Empty = that check is off.
+    HEALTHCHECK_SUPERVISOR_URL: str = ""
+    HEALTHCHECK_ENGINE_URL: str = ""
+    HEALTHCHECK_MONITOR_URL: str = ""
+
     @property
     def binance_rest_base(self) -> str:
         """
