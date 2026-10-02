@@ -6,6 +6,8 @@ exact live arithmetic without importing the engine or a broker.
 """
 from typing import Optional, Tuple
 
+from core.config.settings import ROUND_TRIP_TAKER_FEE_PCT
+
 # Every strategy's own process_candle computes trade_capital as this same
 # fixed fraction of investment_amount (see e.g.
 # strategies/goal_hunter_strategy.py) -- compute_dynamic_investment_amount
@@ -84,6 +86,22 @@ def compute_exit_levels(
     if is_long:
         return entry * (1 + tp_pct), (entry * (1 - sl_pct)) if stop_loss_enabled else None
     return entry * (1 - tp_pct), (entry * (1 + sl_pct)) if stop_loss_enabled else None
+
+
+def max_quantity_for_risk(
+    price: float, stop_price: Optional[float], equity: float, max_risk_pct: float,
+) -> Optional[float]:
+    """
+    The largest quantity that loses at most max_risk_pct of `equity` if the
+    stop at `stop_price` is hit: the price move to the stop plus the
+    round-trip taker fee, per unit. None without a stop -- there's no loss to
+    measure (such a bot is bounded by the notional caps only). Slippage past
+    the stop isn't included: a stop is not a guaranteed exit price.
+    """
+    if stop_price is None or price <= 0 or equity <= 0:
+        return None
+    loss_per_unit = abs(price - stop_price) + price * ROUND_TRIP_TAKER_FEE_PCT / 100.0
+    return equity * max_risk_pct / loss_per_unit
 
 
 def exit_price_problem(leg: str, is_long: bool, new_price: float, current_price: Optional[float]) -> Optional[str]:

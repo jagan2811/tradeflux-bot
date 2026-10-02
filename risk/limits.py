@@ -41,6 +41,19 @@ def risk_settings_problem(values: Mapping[str, object]) -> Optional[str]:
     return f"Risk settings need saving on the Risk tab ({'; '.join(problems)}). New entries are blocked until then."
 
 
+MAX_RISK_PER_TRADE_PCT_BOUNDS = (0.0005, 0.02)
+
+
+def check_risk_per_trade_limit(value: float) -> None:
+    """Refuses to start on a MAX_RISK_PER_TRADE_PCT outside its bounds."""
+    lowest, highest = MAX_RISK_PER_TRADE_PCT_BOUNDS
+    if not lowest <= value <= highest:
+        raise ConfigurationError(
+            f"MAX_RISK_PER_TRADE_PCT={value:g} in .env is outside {lowest:g}-{highest:g} "
+            f"(the share of equity one trade may lose at its stop-loss)."
+        )
+
+
 def check_per_order_limit(value: float) -> None:
     """Refuses to start on a MAX_NOTIONAL_PER_ORDER_PCT outside its bounds."""
     lowest, highest = MAX_NOTIONAL_PER_ORDER_PCT_BOUNDS

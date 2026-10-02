@@ -70,6 +70,14 @@ class Settings(BaseSettings):
     MAX_AGGREGATE_NOTIONAL_PCT: float = 0.50
     MAX_DAILY_DRAWDOWN_PCT: float = 0.05
 
+    # Most of the account's equity one trade may lose if its stop-loss is hit
+    # (0.005 = 0.5%): an entry that would lose more is shrunk to fit -- never
+    # enlarged. Sizes are otherwise a fixed amount per bot, so a stopped
+    # trade's loss depended only on the coin's volatility. Bots without a
+    # stop-loss are bounded by the notional caps only. See
+    # OrderManager._cap_to_max_risk; checked at engine start.
+    MAX_RISK_PER_TRADE_PCT: float = 0.005
+
     # Global gate on OPENING short positions (a strategy signal that would
     # start a new short, not a SELL that closes an existing long -- see
     # OrderManager.submit_entry, which is only ever called for entries).

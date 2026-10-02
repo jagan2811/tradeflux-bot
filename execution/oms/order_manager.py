@@ -14,7 +14,7 @@ from core.exceptions import (
 )
 from core.logging import setup_logger, notify
 from core.alerting import send_alert
-from risk.position_rules import compute_exit_levels, exit_price_problem
+from risk.position_rules import compute_exit_levels, exit_price_problem, max_quantity_for_risk
 from risk.exposure_rules import btc_weighted_exposure, exposure_cap_allows
 from core.time_utils import trading_day, utcnow, utcfromtimestamp, to_epoch_ms
 from core.models.enums import OrderSide, OrderType, OrderStatus, PositionSide, PositionStatus, ExitReason
@@ -297,6 +297,7 @@ class OrderManager:
                 # called for its once-a-day push of the bot's leverage to Binance.
                 await self._get_bot_leverage(bot_id, symbol)
                 min_notional = await self.broker.get_min_notional(symbol)
+                qty = await self._cap_to_max_risk(signal, qty, min(equity_baseline, current_equity), min_notional)
 
                 # Check-and-reserve is one step across ALL bots. The lock
                 # above is per (bot, symbol), so without this two bots could
@@ -505,6 +506,40 @@ class OrderManager:
             await self._reconcile_one_order(order)
         elif order.position_id is None:
             self.position_store.clear_pending(order.bot_id, order.symbol, client_order_id)
+
+    async def _cap_to_max_risk(self, signal: SignalEvent, qty: float, equity: float, min_notional: float) -> float:
+        """
+        Shrinks an entry whose loss at its stop-loss would exceed
+        settings.MAX_RISK_PER_TRADE_PCT of `equity` (N3 in
+        SAFETY_AUDIT_2026-10-02_REVISED.md): sizes are a fixed amount per bot,
+        so how much a stopped trade lost depended only on the coin's
+        volatility. The stop measured is the one _place_exit_brackets will
+        place (compute_exit_levels, at the signal price). Never enlarges a
+        trade; a bot without a stop-loss is left to the notional caps.
+        Raises RiskViolationError when even the exchange's minimum order
+        would risk too much.
+        """
+        price = signal.suggested_price
+        async with AsyncSessionLocal() as session:
+            config = await TradingRepository(session).get_bot_config(signal.bot_id)
+        _, stop_price = compute_exit_levels(
+            price, signal.side == OrderSide.BUY, config, signal.take_profit_price, signal.stop_loss_price,
+            price, signal.recompute_exits_after_fill,
+        )
+        max_risk_pct = settings.MAX_RISK_PER_TRADE_PCT
+        max_qty = max_quantity_for_risk(price, stop_price, equity, max_risk_pct)
+        if max_qty is None or qty <= max_qty:
+            return qty
+        if max_qty * price < min_notional:
+            raise RiskViolationError(
+                f"even {signal.symbol}'s exchange minimum (${min_notional:g}) would lose more than "
+                f"{max_risk_pct * 100:g}% of ${equity:,.0f} equity at its stop-loss ({stop_price:g})"
+            )
+        logger.warning(
+            f"[RISK CAP] {signal.symbol} ({signal.strategy_id}): {qty:g} would lose more than "
+            f"{max_risk_pct * 100:g}% of ${equity:,.0f} equity at its stop-loss ({stop_price:g}) -- sending {max_qty:g}."
+        )
+        return max_qty
 
     async def _cap_to_max_quantity(self, symbol: str, order_type: str, qty: float, strategy_id: str) -> float:
         """

@@ -48,7 +48,9 @@ from strategies.confluence_strategy import TrendConfluenceStrategy
 from strategies.goal_hunter_strategy import GoalHunterStrategy
 
 from risk.risk_manager import RiskManager
-from risk.limits import RISK_SETTING_BOUNDS, RiskEngine, check_per_order_limit, risk_settings_problem
+from risk.limits import (
+    RISK_SETTING_BOUNDS, RiskEngine, check_per_order_limit, check_risk_per_trade_limit, risk_settings_problem,
+)
 from risk import emergency_events
 from risk.kill_switch import EmergencyKillSwitch
 
@@ -1757,6 +1759,7 @@ async def main():
     try:
         require_alerts_in_live_mode()
         check_per_order_limit(settings.MAX_NOTIONAL_PER_ORDER_PCT)
+        check_risk_per_trade_limit(settings.MAX_RISK_PER_TRADE_PCT)
     except ConfigurationError as e:
         logger.critical(f"Not starting: {e}")
         raise SystemExit(2)
