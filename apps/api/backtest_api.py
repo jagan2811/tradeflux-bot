@@ -243,23 +243,12 @@ async def delete_run(run_id: int, session: AsyncSession = Depends(get_db_session
 
 # --- Results ------------------------------------------------------------------------------
 
-@router.get("/runs/{run_id}/trades")
-async def get_trades(
-    run_id: int,
-    session: AsyncSession = Depends(get_db_session),
-    offset: int = Query(0, ge=0),
-    limit: int = Query(50, ge=1, le=10_000),
-    sort: str = "trade_no",
-    direction: str = Query("asc", pattern="^(asc|desc)$"),
-    search: str = "",
-    reason: str = "",
-    outcome: str = Query("", pattern="^(|win|loss)$"),
-):
-    await _get_run(session, run_id)
-    if sort not in _TRADE_SORTS:
-        raise HTTPException(status_code=422, detail=f"Can't sort by {sort!r}.")
+def _trade_filter(run_id: int, search: str = "", reason: str = "", outcome: str = "", side: str = "",
+                  start: str = "", end: str = ""):
+    """WHERE clause and parameters for a run's trades, shared by the list and
+    its CSV. start/end bound the entry time (end excluded)."""
     where = ["run_id = :id"]
-    params = {"id": run_id, "offset": offset, "limit": limit}
+    params = {"id": run_id}
     if search:
         where.append("symbol ILIKE :search")
         params["search"] = f"%{search.strip()}%"
@@ -268,14 +257,58 @@ async def get_trades(
         params["reason"] = reason
     if outcome:
         where.append("net_pnl > 0" if outcome == "win" else "net_pnl <= 0")
-    clause = " AND ".join(where)
-    total = (await session.execute(text(f"SELECT COUNT(*) FROM backtest_trades WHERE {clause}"), params)).scalar()
+    if side:
+        where.append("side > 0" if side == "long" else "side < 0")
+    if start:
+        where.append("entry_time >= :start")
+        params["start"] = _utc(start)
+    if end:
+        where.append("entry_time < :end")
+        params["end"] = _utc(end)
+    return " AND ".join(where), params
+
+
+_TRADE_FILTERS = dict(
+    search=Query(""), reason=Query(""), outcome=Query("", pattern="^(|win|loss)$"),
+    side=Query("", pattern="^(|long|short)$"), start=Query(""), end=Query(""),
+)
+
+
+@router.get("/runs/{run_id}/trades")
+async def get_trades(
+    run_id: int,
+    session: AsyncSession = Depends(get_db_session),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=10_000),
+    sort: str = "trade_no",
+    direction: str = Query("asc", pattern="^(asc|desc)$"),
+    search: str = _TRADE_FILTERS["search"],
+    reason: str = _TRADE_FILTERS["reason"],
+    outcome: str = _TRADE_FILTERS["outcome"],
+    side: str = _TRADE_FILTERS["side"],
+    start: str = _TRADE_FILTERS["start"],
+    end: str = _TRADE_FILTERS["end"],
+):
+    """A page of a run's trades, plus totals for every trade the filters match."""
+    await _get_run(session, run_id)
+    if sort not in _TRADE_SORTS:
+        raise HTTPException(status_code=422, detail=f"Can't sort by {sort!r}.")
+    clause, params = _trade_filter(run_id, search, reason, outcome, side, start, end)
+    summary = (await session.execute(text(f"""
+        SELECT COUNT(*) AS trades, COALESCE(SUM(net_pnl), 0) AS net,
+               AVG(CASE WHEN net_pnl > 0 THEN 100.0 ELSE 0.0 END) AS win_rate,
+               AVG(EXTRACT(EPOCH FROM (exit_time - entry_time)) / 60.0) AS avg_hold_minutes
+        FROM backtest_trades WHERE {clause}
+    """), params)).mappings().one()
     rows = (await session.execute(text(f"""
         SELECT * FROM backtest_trades WHERE {clause}
         ORDER BY {sort} {direction} NULLS LAST, trade_no OFFSET :offset LIMIT :limit
-    """), params)).mappings().fetchall()
-    return {"total": total, "rows": [{k: (_iso(v) if isinstance(v, datetime) else v) for k, v in r.items()
-                                       if k not in ("id", "run_id")} for r in rows]}
+    """), {**params, "offset": offset, "limit": limit})).mappings().fetchall()
+    return {
+        "total": summary["trades"],
+        "summary": {k: (float(v) if v is not None and k != "trades" else v) for k, v in summary.items()},
+        "rows": [{k: (_iso(v) if isinstance(v, datetime) else v) for k, v in r.items() if k not in ("id", "run_id")} for r in rows],
+    }
 
 
 @router.get("/runs/{run_id}/equity")
@@ -363,6 +396,36 @@ def _monthly(daily_rows) -> List[Dict]:
     return list(months.values())
 
 
+async def _costs(session, run_id: int, config: Dict) -> Dict:
+    """Where a run's costs went. Fees and funding are stored per trade;
+    slippage isn't, so it's estimated from the run's configured slippage on
+    its market fills (limit fills have none; positions still open haven't
+    paid an exit yet)."""
+    entry_slip = 0.0 if config.get("entry_order") == "limit" else (config.get("entry_slippage_pct") or 0.0) / 100.0
+    exit_slip = (config.get("exit_slippage_pct") or 0.0) / 100.0
+    tp_slip = 0.0 if config.get("take_profit_order") == "limit" else exit_slip
+    close_all_slip = (config.get("close_all_slippage_pct") or 0.0) / 100.0
+    r = (await session.execute(text("""
+        SELECT COALESCE(SUM(entry_fee), 0) AS entry_fees, COALESCE(SUM(exit_fee), 0) AS exit_fees,
+               COALESCE(SUM(funding), 0) AS funding,
+               COALESCE(SUM(qty * entry_price), 0) AS entry_value,
+               COALESCE(SUM(CASE WHEN exit_reason <> 'open' THEN qty * exit_price ELSE 0 END), 0) AS exit_value,
+               COALESCE(SUM(CASE WHEN gross_pnl > 0 THEN gross_pnl ELSE 0 END), 0) AS gross_profit,
+               COALESCE(SUM(CASE WHEN exit_reason = 'take_profit' THEN qty * exit_price ELSE 0 END), 0) AS tp_value,
+               COALESCE(SUM(CASE WHEN exit_reason IN ('stop_loss', 'trailing_stop', 'max_hold') THEN qty * exit_price ELSE 0 END), 0) AS market_exit_value,
+               COALESCE(SUM(CASE WHEN exit_reason IN ('drawdown', 'liquidation') THEN qty * exit_price ELSE 0 END), 0) AS close_all_value
+        FROM backtest_trades WHERE run_id = :id
+    """), {"id": run_id})).mappings().one()
+    r = {k: float(v) for k, v in r.items()}
+    slippage = (r["entry_value"] * entry_slip + r["tp_value"] * tp_slip
+                + r["market_exit_value"] * exit_slip + r["close_all_value"] * close_all_slip)
+    return {
+        "entry_fees": r["entry_fees"], "exit_fees": r["exit_fees"], "funding": r["funding"],
+        "slippage_estimate": slippage,
+        "traded_value": r["entry_value"] + r["exit_value"], "gross_profit": r["gross_profit"],
+    }
+
+
 @router.get("/runs/{run_id}/analytics")
 async def get_analytics(run_id: int, session: AsyncSession = Depends(get_db_session)):
     """Everything the Analytics view charts, computed from the stored run."""
@@ -408,6 +471,8 @@ async def get_analytics(run_id: int, session: AsyncSession = Depends(get_db_sess
         count = sum(1 for r in returns if (lo is None or r >= lo) and (hi is None or r < hi))
         distribution.append({"label": _bucket_label(lo, hi), "count": count, "positive": lo is not None and lo >= 0})
 
+    costs = await _costs(session, run_id, row["config"] or {})
+
     avg_win, avg_loss = m.get("avg_win"), m.get("avg_loss")
     payoff = avg_win / abs(avg_loss) if avg_win and avg_loss else None
     return {
@@ -427,6 +492,7 @@ async def get_analytics(run_id: int, session: AsyncSession = Depends(get_db_sess
         "hours": sorted(({"hour": h["hour"], "trades": h["trades"], "net": float(h["net"])} for h in hours), key=lambda h: h["hour"]),
         "distribution": distribution,
         "streaks": m.get("streaks"),
+        "costs": costs,
     }
 
 
@@ -484,14 +550,25 @@ def _csv_response(rows, columns: List[str], filename: str):
 
 
 @router.get("/runs/{run_id}/trades.csv")
-async def export_trades(run_id: int, session: AsyncSession = Depends(get_db_session)):
+async def export_trades(
+    run_id: int,
+    session: AsyncSession = Depends(get_db_session),
+    search: str = _TRADE_FILTERS["search"],
+    reason: str = _TRADE_FILTERS["reason"],
+    outcome: str = _TRADE_FILTERS["outcome"],
+    side: str = _TRADE_FILTERS["side"],
+    start: str = _TRADE_FILTERS["start"],
+    end: str = _TRADE_FILTERS["end"],
+):
+    """The trades as CSV -- the same filters as the list, all trades by default."""
     await _get_run(session, run_id)
+    clause, params = _trade_filter(run_id, search, reason, outcome, side, start, end)
     columns = ["trade_no", "symbol", "side", "entry_time", "entry_price", "exit_time", "exit_price", "qty", "leverage",
                "margin", "take_profit", "stop_loss", "initial_stop", "gross_pnl", "entry_fee", "exit_fee", "funding",
                "net_pnl", "return_pct", "adverse_pct", "exit_reason", "confidence"]
     rows = (await session.execute(text(
-        f"SELECT {', '.join(columns)} FROM backtest_trades WHERE run_id = :id ORDER BY trade_no"
-    ), {"id": run_id})).mappings().fetchall()
+        f"SELECT {', '.join(columns)} FROM backtest_trades WHERE {clause} ORDER BY trade_no"
+    ), params)).mappings().fetchall()
     return _csv_response(rows, columns, f"backtest-{run_id}-trades.csv")
 
 

@@ -7399,23 +7399,31 @@
             const [search, setSearch] = useState('');
             const [reason, setReason] = useState('');
             const [outcome, setOutcome] = useState('');
+            const [side, setSide] = useState('');
+            const [from, setFrom] = useState('');                    // entry date, UTC day
+            const [to, setTo] = useState('');                        // entry date, UTC day, included
             const [data, setData] = useState(null);
             const [selected, setSelected] = useState(null);
             const [columns, setColumns] = useState(() => btStore.get('nxs_backtest_columns_v1', _BT_TRADE_COLUMNS.filter(c => !c.hidden).map(c => c.key)));
             const [showCols, setShowCols] = useState(false);
             const pageSize = 50;
-            useEffect(() => { setPage(0); }, [search, reason, outcome, sort.key, sort.dir]);
+            // The filters as the API takes them (entry time; the end day is included).
+            const filters = { search, reason, outcome, side, start: from ? `${from}T00:00:00Z` : '', end: to ? btIsoDay(btDayMs(to) + _DAY_MS) + 'T00:00:00Z' : '' };
+            const filterKey = JSON.stringify(filters);
+            const filtering = !!(search || reason || outcome || side || from || to);
+            const clearFilters = () => { setSearch(''); setReason(''); setOutcome(''); setSide(''); setFrom(''); setTo(''); };
+            useEffect(() => { setPage(0); }, [filterKey, sort.key, sort.dir]);
             useEffect(() => {
                 let cancelled = false;
                 const t = setTimeout(async () => {
-                    const params = new URLSearchParams({ offset: page * pageSize, limit: pageSize, sort: sort.key, direction: sort.dir, search, reason, outcome });
+                    const params = new URLSearchParams({ offset: page * pageSize, limit: pageSize, sort: sort.key, direction: sort.dir, ...filters });
                     try {
                         const res = await fetch(`${BT_API}/runs/${runId}/trades?${params}`);
                         if (res.ok && !cancelled) setData(await res.json());
                     } catch (e) { /* offline */ }
                 }, search ? 250 : 0);
                 return () => { cancelled = true; clearTimeout(t); };
-            }, [runId, page, sort.key, sort.dir, search, reason, outcome]);
+            }, [runId, page, sort.key, sort.dir, filterKey]);
             const visible = _BT_TRADE_COLUMNS.filter(c => c.always || columns.includes(c.key));
             const pages = data ? Math.max(1, Math.ceil(data.total / pageSize)) : 1;
             const clickSort = (col) => {
@@ -7454,7 +7462,29 @@
                                       options={[{ value: '', label: 'All exits' }, ...Object.entries(_BT_EXIT_LABELS).map(([value, label]) => ({ value, label }))]} />
                         <ThemedSelect value={outcome} onChange={setOutcome} className="text-sm"
                                       options={[{ value: '', label: 'Won and lost' }, { value: 'win', label: 'Won' }, { value: 'loss', label: 'Lost' }]} />
+                        <ThemedSelect value={side} onChange={setSide} className="text-sm"
+                                      options={[{ value: '', label: 'Long and short' }, { value: 'long', label: 'Long' }, { value: 'short', label: 'Short' }]} />
+                        <div className="flex items-center gap-1.5">
+                            <label htmlFor="bt-trade-from" className="text-[11px] font-bold text-slate-500 dark:text-zinc-400">Entered</label>
+                            <input id="bt-trade-from" type="date" aria-label="Entered from (UTC)" value={from} max={to || undefined} onChange={e => setFrom(e.target.value)} className={`${_btInput} w-auto`} />
+                            <span className="text-slate-400" aria-hidden="true">→</span>
+                            <input id="bt-trade-to" type="date" aria-label="Entered to (UTC, included)" value={to} min={from || undefined} onChange={e => setTo(e.target.value)} className={`${_btInput} w-auto`} />
+                        </div>
+                        <div className="flex items-center gap-3 ml-auto">
+                            {filtering && <button type="button" onClick={clearFilters} className="text-[11px] font-bold text-slate-500 dark:text-zinc-400 hover:underline">Clear filters</button>}
+                            <a href={`${BT_API}/runs/${runId}/trades.csv?${new URLSearchParams(filters)}`} download
+                               className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:underline">{filtering ? 'Download these as CSV' : 'Download CSV'}</a>
+                        </div>
                     </div>
+                    {data && data.summary && (
+                        <div className="text-xs text-slate-500 dark:text-zinc-400 mb-3 number" aria-live="polite">
+                            {filtering ? <>Showing <strong className="text-slate-900 dark:text-white">{data.summary.trades.toLocaleString()}</strong> of {(total || 0).toLocaleString()} trades</>
+                                       : <><strong className="text-slate-900 dark:text-white">{data.summary.trades.toLocaleString()}</strong> trades</>}
+                            {' · net '}<span className={pnlTone(data.summary.net)}>{fmtSignedUsd(data.summary.net)}</span>
+                            {data.summary.win_rate != null ? ` · win rate ${data.summary.win_rate.toFixed(1)}%` : ''}
+                            {data.summary.avg_hold_minutes != null ? ` · average hold ${fmtHoldTime(data.summary.avg_hold_minutes * 60)}` : ''}
+                        </div>
+                    )}
                     <div className="overflow-x-auto no-scrollbar">
                         <table className="w-full text-xs number">
                             <thead>
@@ -7645,6 +7675,50 @@
             );
         };
 
+        // Where a run's costs went: fees and funding as stored, slippage
+        // estimated (the API's _costs). Funding paid is a cost; received isn't.
+        const BtCosts = ({ costs }) => {
+            const rows = [
+                { key: 'entry', label: 'Entry fees', value: costs.entry_fees, color: '#378ADD' },
+                { key: 'exit', label: 'Exit fees', value: costs.exit_fees, color: '#7F77DD' },
+                { key: 'slippage', label: 'Slippage (estimated)', value: costs.slippage_estimate, color: '#BA7517' },
+                { key: 'funding', label: costs.funding > 0 ? 'Funding (received)' : 'Funding paid', value: -costs.funding, color: '#888780' },
+            ];
+            const paid = rows.filter(r => r.value > 0);
+            const total = paid.reduce((s, r) => s + r.value, 0);
+            const pct = (v, of) => of > 0 ? `${(v / of * 100).toFixed(v / of < 0.001 ? 3 : 2)}%` : '—';
+            return (
+                <div className="panel rounded-2xl p-5">
+                    <AnalyticsPanelHeader icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z"/>}
+                                          title="Where the costs went" subtitle={`${fmtUsd2(total)} in fees, slippage and funding · ${pct(total, costs.gross_profit)} of gross profit`} />
+                    {total > 0 && (
+                        <div className="flex h-3 rounded-full overflow-hidden mb-3" role="img" aria-label="Share of each cost">
+                            {paid.map(r => <div key={r.key} style={{ width: `${r.value / total * 100}%`, backgroundColor: r.color }} title={r.label}></div>)}
+                        </div>
+                    )}
+                    <div className="overflow-x-auto no-scrollbar">
+                        <table className="w-full text-xs number">
+                            <thead><tr className="text-slate-400 dark:text-zinc-500">
+                                <th className="font-bold py-2 pr-3 text-left">Cost</th><th className="font-bold py-2 pr-3 text-right">Amount</th>
+                                <th className="font-bold py-2 pr-3 text-right">% of traded value</th><th className="font-bold py-2 text-right">Share of gross profit</th>
+                            </tr></thead>
+                            <tbody>
+                                {rows.map(r => (
+                                    <tr key={r.key} className="border-t border-slate-100 dark:border-zinc-800">
+                                        <td className="py-2 pr-3 text-slate-700 dark:text-zinc-200"><span className="inline-block w-2.5 h-2.5 rounded-sm mr-2 align-middle" style={{ backgroundColor: r.color }}></span>{r.label}</td>
+                                        <td className={`py-2 pr-3 text-right ${r.value < 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-900 dark:text-white'}`}>{r.value < 0 ? `+${fmtUsd2(-r.value)}` : fmtUsd2(r.value)}</td>
+                                        <td className="py-2 pr-3 text-right text-slate-500 dark:text-zinc-400">{r.key === 'funding' ? '—' : pct(r.value, costs.traded_value)}</td>
+                                        <td className="py-2 text-right text-slate-500 dark:text-zinc-400">{r.value > 0 ? pct(r.value, costs.gross_profit) : '—'}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                    <div className="text-[11px] text-slate-400 dark:text-zinc-500 mt-2">Slippage isn't stored per trade: it's estimated from this run's configured slippage on its market fills. Limit fills have none, and open positions haven't paid an exit yet.</div>
+                </div>
+            );
+        };
+
         const BtAnalytics = ({ runId, daily, equity, initial }) => {
             const { BarChart, Bar, Cell, AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, ReferenceLine } = window.Recharts;
             const [a, setA] = useState(null);
@@ -7705,6 +7779,7 @@
                             <AnalyticsStatRow label="Long · short" value={['long', 'short'].map(s => { const x = a.sides.find(v => v.side === s); return x ? `${x.trades.toLocaleString()} (${fmtSignedUsd(x.net)})` : '0'; }).join(' · ')} />
                         </div>
                     </div>
+                    {a.costs && <BtCosts costs={a.costs} />}
                     <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] gap-5">
                         <div className="panel rounded-2xl p-5">
                             <AnalyticsPanelHeader icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>}
@@ -8048,13 +8123,37 @@
         const BtCompare = ({ runs, ids, setIds }) => {
             const { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine, CartesianGrid, Legend } = window.Recharts;
             const [data, setData] = useState(null);
+            const [chart, setChart] = useState('equity');
+            const [coinNets, setCoinNets] = useState(null);         // {runId: {symbol: net}}
             const completed = runs.filter(r => ['completed', 'cancelled'].includes(r.status));
             useEffect(() => {
-                if (!ids.length) { setData([]); return; }
+                if (!ids.length) { setData([]); setCoinNets({}); return; }
                 let cancelled = false;
                 fetch(`${BT_API}/compare?ids=${ids.join(',')}`).then(r => r.ok ? r.json() : []).then(d => { if (!cancelled) setData(d); }).catch(() => setData([]));
+                // Each run's per-coin results, for the coin comparison.
+                Promise.all(ids.map(id => fetch(`${BT_API}/runs/${id}/analytics`).then(r => r.ok ? r.json() : null).catch(() => null)))
+                    .then(list => { if (!cancelled) setCoinNets(Object.fromEntries(ids.map((id, i) => [id, Object.fromEntries(((list[i] || {}).coins || []).map(c => [c.symbol, c.net]))]))); });
                 return () => { cancelled = true; };
             }, [ids.join(',')]);
+            // Drop from each run's own running peak, from its return series.
+            const drawdownOf = (equity) => {
+                let peak = -Infinity;
+                return equity.map(p => {
+                    const f = 1 + p.return_pct / 100;
+                    peak = Math.max(peak, f);
+                    return { t: Date.parse(p.t), ret: peak > 0 ? (f / peak - 1) * 100 : 0 };
+                });
+            };
+            // Coins whose results differ most between the runs.
+            const coinRows = (() => {
+                if (!coinNets || !data || data.length < 1) return [];
+                const symbols = Array.from(new Set(data.flatMap(r => Object.keys(coinNets[r.id] || {}))));
+                return symbols.map(sym => {
+                    const nets = data.map(r => (coinNets[r.id] || {})[sym]);
+                    const known = nets.filter(v => v != null);
+                    return { sym, nets, spread: known.length ? Math.max(...known) - Math.min(...known) : 0, size: Math.max(0, ...known.map(Math.abs)) };
+                }).sort((a, b) => (data.length > 1 ? b.spread - a.spread : 0) || b.size - a.size).slice(0, 15);
+            })();
             const addable = completed.filter(r => !ids.includes(r.id));
             const months = data ? Array.from(new Set(data.flatMap(r => r.monthly.map(m => m.month)))).sort() : [];
             const diff = data && data.length > 1 ? btConfigDiff(data) : [];
@@ -8090,7 +8189,11 @@
                     {data && data.length > 0 && (
                         <>
                             <div className="panel rounded-2xl p-5">
-                                <AnalyticsPanelHeader icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 3v18h18M7 15l4-4 3 3 5-6"/>} title="Equity" subtitle="Return from each run's own start, %" />
+                                <AnalyticsPanelHeader icon={<path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 3v18h18M7 15l4-4 3 3 5-6"/>}
+                                                      title={chart === 'equity' ? 'Equity' : 'Drawdown'}
+                                                      subtitle={chart === 'equity' ? "Return from each run's own start, %" : "Drop from each run's own peak, %"}
+                                                      right={<BtSeg value={chart} onChange={setChart} className="w-48 shrink-0"
+                                                                    options={[{ value: 'equity', label: 'Equity' }, { value: 'drawdown', label: 'Drawdown' }]} />} />
                                 <div className="h-[280px] w-full">
                                     <ResponsiveContainer width="100%" height="100%">
                                         <LineChart margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
@@ -8101,7 +8204,7 @@
                                             <Tooltip labelFormatter={ms => new Date(ms).toUTCString().slice(5, 16)} formatter={(v, name) => [`${v.toFixed(2)}%`, name]} />
                                             <ReferenceLine y={0} stroke="#94a3b8" strokeDasharray="4 4" />
                                             {data.map((r, i) => (
-                                                <Line key={r.id} name={`#${r.id}`} data={r.equity.map(p => ({ t: Date.parse(p.t), ret: p.return_pct }))} dataKey="ret"
+                                                <Line key={r.id} name={`#${r.id}`} data={chart === 'equity' ? r.equity.map(p => ({ t: Date.parse(p.t), ret: p.return_pct })) : drawdownOf(r.equity)} dataKey="ret"
                                                       stroke={_BT_RUN_COLORS[i]} strokeWidth={1.8} dot={false} isAnimationActive={false} />
                                             ))}
                                             <Legend />
@@ -8154,6 +8257,28 @@
                                     </div>
                                 </div>
                             )}
+                            {coinRows.length > 0 && (
+                                <div className="panel rounded-2xl p-5 overflow-x-auto no-scrollbar">
+                                    <div className="text-sm font-bold text-slate-900 dark:text-white mb-1">Coins side by side</div>
+                                    <div className="text-[11px] text-slate-400 mb-3">{data.length > 1 ? 'Net result per coin · the 15 coins whose results differ most between the runs' : 'Net result per coin · the 15 largest'}</div>
+                                    <table className="w-full min-w-[420px] text-xs number">
+                                        <thead>
+                                            <tr className="text-slate-400 dark:text-zinc-500">
+                                                <th className="text-left font-bold py-2 pr-3">Coin</th>
+                                                {data.map((r, i) => <th key={r.id} className="text-right font-bold py-2 pr-3"><span className="inline-block w-2 h-2 rounded-sm mr-1" style={{ backgroundColor: _BT_RUN_COLORS[i] }}></span>#{r.id}</th>)}
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {coinRows.map(row => (
+                                                <tr key={row.sym} className="border-t border-slate-100 dark:border-zinc-800/80">
+                                                    <td className="py-2 pr-3"><span className="inline-flex items-center gap-2 font-bold text-slate-700 dark:text-zinc-200"><CoinAvatar symbol={row.sym} size="w-4 h-4 text-[6px]" />{row.sym}</span></td>
+                                                    {row.nets.map((v, i) => <td key={i} className={`py-2 pr-3 text-right font-bold ${v == null ? 'text-slate-300 dark:text-zinc-600' : pnlTone(v)}`}>{v == null ? '—' : fmtSignedUsd(v)}</td>)}
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )}
                             {data.length > 1 && (
                                 <div className="panel rounded-2xl p-5 overflow-x-auto no-scrollbar">
                                     <div className="text-sm font-bold text-slate-900 dark:text-white mb-1">Settings that differ</div>
@@ -8183,12 +8308,30 @@
             const [query, setQuery] = useState('');
             const [strategy, setStrategy] = useState('');
             const [status, setStatus] = useState('');
+            const [ranOn, setRanOn] = useState('all');
+            const [sort, setSort] = useState({ key: 'id', dir: 'desc' });
             const [selected, setSelected] = useState([]);
             const [renaming, setRenaming] = useState(null);
             const [newName, setNewName] = useState('');
             const strategyIds = Array.from(new Set(runs.map(r => r.strategy_id)));
+            const cutoff = ranOn === 'all' ? 0 : Date.now() - Number(ranOn) * _DAY_MS;
+            // Sortable columns: the key read off each run; runs without a value sort last.
+            const sortValue = {
+                id: r => r.id, name: r => (r.name || '').toLowerCase(), return_pct: r => r.return_pct,
+                max_drawdown_pct: r => r.max_drawdown_pct, trades: r => r.trades, coins: r => r.coins,
+                run_on: r => Date.parse(r.finished_at || r.created_at || 0),
+            };
             const shown = runs.filter(r => (!query || r.name.toLowerCase().includes(query.toLowerCase()) || String(r.id) === query.replace('#', ''))
-                && (!strategy || r.strategy_id === strategy) && (!status || r.status === status));
+                && (!strategy || r.strategy_id === strategy) && (!status || r.status === status)
+                && Date.parse(r.created_at || r.finished_at || 0) >= cutoff)
+                .sort((a, b) => {
+                    const get = sortValue[sort.key], x = get(a), y = get(b);
+                    if (x == null && y == null) return 0;
+                    if (x == null) return 1;
+                    if (y == null) return -1;
+                    return (x < y ? -1 : x > y ? 1 : 0) * (sort.dir === 'asc' ? 1 : -1);
+                });
+            const clickSort = (key) => setSort(s => s.key === key ? { key, dir: s.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: key === 'name' ? 'asc' : 'desc' });
             const toggle = (id) => setSelected(s => s.includes(id) ? s.filter(x => x !== id) : s.length >= 4 ? s : [...s, id]);
             const rename = async (id) => {
                 const res = await fetch(`${BT_API}/runs/${id}`, { method: 'PATCH', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ name: newName }) });
@@ -8216,6 +8359,8 @@
                         <input id="bt-history-search" value={query} onChange={e => setQuery(e.target.value)} placeholder="Search runs" className={`${_btInput} max-w-[220px]`} />
                         <ThemedSelect value={strategy} onChange={setStrategy} className="text-sm" options={[{ value: '', label: 'All strategies' }, ...strategyIds.map(s => ({ value: s, label: strategyLabel(s) }))]} />
                         <ThemedSelect value={status} onChange={setStatus} className="text-sm" options={[{ value: '', label: 'Any status' }, ...['completed', 'running', 'queued', 'cancelled', 'failed'].map(s => ({ value: s, label: s[0].toUpperCase() + s.slice(1) }))]} />
+                        <ThemedSelect value={ranOn} onChange={setRanOn} className="text-sm" options={[{ value: 'all', label: 'Run on: any time' }, { value: '7', label: 'Run on: last 7 days' }, { value: '30', label: 'Run on: last 30 days' }]} />
+                        <span className="self-center text-[11px] text-slate-400 dark:text-zinc-500 number ml-auto">{shown.length} of {runs.length} runs</span>
                     </div>
                     {!shown.length ? <div className="text-sm text-slate-400 py-4">{runs.length ? 'No runs match.' : 'No backtests yet.'}</div> : (
                         <div className="overflow-x-auto no-scrollbar">
@@ -8223,7 +8368,14 @@
                                 <thead>
                                     <tr className="text-left text-slate-400 dark:text-zinc-500">
                                         <th className="py-2 pr-2"></th>
-                                        {['Name', 'Strategy', 'Coins', 'Period', 'Initial', 'Return', 'Max drawdown', 'Trades', 'Run on', 'Status', ''].map(h => <th key={h} className="font-bold py-2 pr-3">{h}</th>)}
+                                        {[['Name', 'name'], ['Strategy'], ['Coins', 'coins'], ['Period'], ['Initial'], ['Return', 'return_pct'], ['Max drawdown', 'max_drawdown_pct'],
+                                          ['Trades', 'trades'], ['Run on', 'run_on'], ['Status'], ['']].map(([h, key]) => key ? (
+                                            <th key={h} className="font-bold py-2 pr-3" aria-sort={sort.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : undefined}>
+                                                <button type="button" onClick={() => clickSort(key)} className={`font-bold hover:text-slate-700 dark:hover:text-zinc-200 ${sort.key === key ? 'text-slate-800 dark:text-zinc-100' : ''}`}>
+                                                    {h}{sort.key === key ? (sort.dir === 'asc' ? ' ↑' : ' ↓') : ''}
+                                                </button>
+                                            </th>
+                                        ) : <th key={h} className="font-bold py-2 pr-3">{h}</th>)}
                                     </tr>
                                 </thead>
                                 <tbody>

@@ -246,3 +246,36 @@ async def test_analytics_compare_and_exports(api):
     assert csv_text[0].startswith("trade_no,symbol,side") and len(csv_text) == trades + 1
     equity_csv = (await client.get(f"/api/backtest/runs/{first}/equity.csv")).text.strip().splitlines()
     assert equity_csv[0] == "t,equity,equity_min,open_positions,exposure" and len(equity_csv) > 1
+
+
+# --- Part B: trade filters, filtered totals, cost breakdown ---------------------------------
+
+async def test_trade_filters_totals_and_costs(api):
+    client, (start, end) = api
+    run_id = (await client.post("/api/backtest/runs", json=_payload(start, end, config={"allow_shorts": True}))).json()["id"]
+    await service.process_run(await service.claim_next_run())
+    base = f"/api/backtest/runs/{run_id}/trades"
+    everything = (await client.get(base, params={"limit": 10_000})).json()
+    rows = everything["rows"]
+    assert everything["summary"]["trades"] == len(rows) == everything["total"]
+    assert everything["summary"]["net"] == pytest.approx(sum(r["net_pnl"] for r in rows))
+
+    longs = (await client.get(base, params={"side": "long", "limit": 10_000})).json()
+    shorts = (await client.get(base, params={"side": "short", "limit": 10_000})).json()
+    assert all(r["side"] > 0 for r in longs["rows"]) and all(r["side"] < 0 for r in shorts["rows"])
+    assert longs["total"] + shorts["total"] == len(rows)
+
+    if rows:
+        cut = sorted(r["entry_time"] for r in rows)[len(rows) // 2]
+        later = (await client.get(base, params={"start": cut, "limit": 10_000})).json()
+        earlier = (await client.get(base, params={"end": cut, "limit": 10_000})).json()
+        assert later["total"] + earlier["total"] == len(rows)
+        assert all(r["entry_time"] >= cut for r in later["rows"])
+        csv_lines = (await client.get(f"{base}.csv", params={"start": cut})).text.strip().splitlines()
+        assert len(csv_lines) == later["total"] + 1
+    assert (await client.get(base, params={"side": "sideways"})).status_code == 422
+
+    costs = (await client.get(f"/api/backtest/runs/{run_id}/analytics")).json()["costs"]
+    assert costs["entry_fees"] == pytest.approx(sum(r["entry_fee"] for r in rows))
+    assert costs["exit_fees"] == pytest.approx(sum(r["exit_fee"] for r in rows))
+    assert costs["slippage_estimate"] >= 0 and costs["traded_value"] > 0 if rows else True
