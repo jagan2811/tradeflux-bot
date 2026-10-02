@@ -37,6 +37,9 @@ logger = setup_logger("OrderManager")
 # review_reason written on a limit entry the timeout sweep cancels -- marks a
 # partial fill that then got cancelled as expected, not an incident.
 LIMIT_ENTRY_TIMEOUT_REASON = "limit entry not filled in time"
+# review_reason written on a limit entry whose unfilled rest is cancelled as
+# soon as part of it fills (_settle_partial_limit_entry) -- also expected.
+PARTIAL_LIMIT_ENTRY_REASON = "rest of a partly filled limit entry cancelled"
 
 _ACK_STATUS_MAP = {
     "NEW": OrderStatus.NEW,
@@ -1032,10 +1035,12 @@ class OrderManager:
         # Side effects (in-memory ledger, brackets, cancelling siblings) run
         # only once the database change is durable.
         if new_status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) or entry_died_after_filling:
-            if entry_died_after_filling and (order_snapshot.review_reason or "") == LIMIT_ENTRY_TIMEOUT_REASON:
+            if entry_died_after_filling and (order_snapshot.review_reason or "") in (
+                LIMIT_ENTRY_TIMEOUT_REASON, PARTIAL_LIMIT_ENTRY_REASON,
+            ):
                 logger.info(
                     f"[LIMIT ENTRY PARTIAL] {event.client_order_id} ({order_snapshot.symbol}): filled "
-                    f"{event.filled_quantity} before its timeout -- opened a position for that quantity."
+                    f"{event.filled_quantity}, the rest cancelled -- opened a position for that quantity."
                 )
             elif entry_died_after_filling:
                 logger.critical(
@@ -1052,17 +1057,7 @@ class OrderManager:
             if after_commit is not None:
                 await after_commit()
             if new_status == OrderStatus.PARTIALLY_FILLED and is_entry:
-                # Entries are all MARKET orders in this codebase -- a
-                # partial MARKET fill is normally reported by Binance as a
-                # terminal FILLED with a reduced executedQty (handled by
-                # _book_entry_fill above), not as an intermediate
-                # PARTIALLY_FILLED. Nothing to do here but make it visible;
-                # no position exists yet by design (see the class
-                # docstring) until a confirmed FILLED.
-                logger.info(
-                    f"[PARTIAL FILL] {event.client_order_id} entry order partially filled "
-                    f"(cumulative {event.filled_quantity}) -- no position opened yet, waiting for FILLED."
-                )
+                await self._settle_partial_limit_entry(order_snapshot, event)
         elif exit_died_after_filling:
             logger.warning(
                 f"[EXIT PARTIAL THEN {new_status.value}] {event.client_order_id} ({order_snapshot.symbol}): "
@@ -1085,6 +1080,31 @@ class OrderManager:
                 # the next signal for this bot/symbol isn't blocked. See
                 # PositionStore.mark_pending/D8 in ORDER_LIFECYCLE_AUDIT.md.
                 self.position_store.clear_pending(order_snapshot.bot_id, order_snapshot.symbol, order_snapshot.client_order_id)
+
+    async def _settle_partial_limit_entry(self, order, event: ExecutionReportEvent) -> None:
+        """
+        An entry has partly filled. A position only opens once the entry
+        order ends, so the filled part is real exposure with no take-profit or
+        stop-loss for as long as the rest rests -- for a limit entry, up to
+        its timeout (#4 in SAFETY_AUDIT_2026-10-02_REVISED.md). The unfilled
+        rest is cancelled at once instead: the order then ends with its
+        filled quantity, and the cancel's read-back (_cancel_and_mark) opens
+        the position for it with its protective orders -- smaller than
+        planned, never unprotected. A market entry's partial fills complete
+        within moments, so it's left to finish. Runs under the (bot_id,
+        symbol) lock, like every _apply_execution_report caller.
+        """
+        if order.order_type != OrderType.LIMIT:
+            logger.info(f"[PARTIAL FILL] {event.client_order_id} market entry partially filled "
+                        f"(cumulative {event.filled_quantity}) -- waiting for it to finish.")
+            return
+        logger.warning(
+            f"[LIMIT ENTRY PARTIAL] {event.client_order_id} ({order.symbol}): {event.filled_quantity} of "
+            f"{order.quantity} filled -- cancelling the rest so that part gets its position and protection now."
+        )
+        async with AsyncSessionLocal() as session:
+            await TradingRepository(session).update_order(event.client_order_id, review_reason=PARTIAL_LIMIT_ENTRY_REASON)
+        await self._cancel_and_mark(order.symbol, event.client_order_id, "rest of a partly filled limit entry")
 
     async def _with_real_fill_price(self, event: ExecutionReportEvent) -> ExecutionReportEvent:
         """

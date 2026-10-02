@@ -111,6 +111,99 @@ async def test_a_partly_filled_limit_entry_opens_the_filled_part_at_timeout_with
     assert "Entry Order Partially Filled Then Died" not in alerts
 
 
+# A partial fill gets its position and take-profit/stop-loss at once, not at the
+# timeout (#4 in SAFETY_AUDIT_2026-10-02_REVISED.md).
+
+def _partial_fill(order, qty, price=99.0):
+    from core.models.events import ExecutionReportEvent
+    return ExecutionReportEvent(
+        order_id=order.exchange_order_id or "1", client_order_id=order.client_order_id, symbol="BTCUSDT",
+        side=OrderSide.BUY, status=OrderStatus.PARTIALLY_FILLED, filled_quantity=qty, average_price=price,
+        last_filled_quantity=qty, last_filled_price=price,
+    )
+
+
+def _exchange_ends_entry(broker, client_order_id, status, filled):
+    """The entry leaves the paper book as the exchange ended it: `filled` at 99."""
+    order = broker.resting_orders.pop(client_order_id)
+    broker.order_history[client_order_id] = {**order, "status": status, "executedQty": str(filled), "avgPrice": "99"}
+
+
+async def _protective_legs(db_session, position_id):
+    db_session.expire_all()
+    rows = await TradingRepository(db_session).get_recent_orders(limit=50)
+    return sorted(o.leg for o in rows if o.position_id == position_id and o.leg in ("TP", "SL") and o.status == OrderStatus.NEW)
+
+
+async def test_a_partly_filled_limit_entry_is_protected_at_once(om, db_session, monkeypatch):
+    alerts = []
+
+    async def fake_send_alert(title, message, level="critical"):
+        alerts.append(title)
+
+    monkeypatch.setattr("execution.oms.order_manager.send_alert", fake_send_alert)
+    om.limit_entries_enabled = True
+    await om.submit_entry(_signal(price=99.0))       # market is 100: rests
+    await _settle(om.broker)
+    order = await _entry(db_session)
+    real_cancel = om.broker.cancel_order
+
+    async def cancel_the_rest(symbol, client_order_id):
+        if client_order_id != order.client_order_id:
+            return await real_cancel(symbol, client_order_id)
+        _exchange_ends_entry(om.broker, client_order_id, "CANCELED", 0.4)
+        return {"status": "CANCELED"}
+
+    monkeypatch.setattr(om.broker, "cancel_order", cancel_the_rest)
+    await om.on_execution_report(_partial_fill(order, 0.4))
+    await _settle(om.broker)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None and snap.size == pytest.approx(0.4) and snap.avg_entry_price == pytest.approx(99.0)
+    assert await _protective_legs(db_session, snap.id) == ["SL", "TP"]
+    db_session.expire_all()
+    entry = await _entry(db_session)
+    assert entry.status == OrderStatus.CANCELED and entry.filled_quantity == pytest.approx(0.4)
+    assert "Entry Order Partially Filled Then Died" not in alerts
+
+
+async def test_an_entry_that_filled_completely_before_the_cancel_opens_in_full(om, db_session, monkeypatch):
+    from core.exceptions import OrderNotFoundError
+    om.limit_entries_enabled = True
+    await om.submit_entry(_signal(price=99.0))
+    await _settle(om.broker)
+    order = await _entry(db_session)
+    real_cancel = om.broker.cancel_order
+
+    async def already_filled(symbol, client_order_id):
+        if client_order_id != order.client_order_id:
+            return await real_cancel(symbol, client_order_id)
+        _exchange_ends_entry(om.broker, client_order_id, "FILLED", 1.0)
+        raise OrderNotFoundError('API HTTP Error: {"code":-2011,"msg":"Unknown order sent."}')
+
+    monkeypatch.setattr(om.broker, "cancel_order", already_filled)
+    await om.on_execution_report(_partial_fill(order, 0.4))
+    await _settle(om.broker)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap is not None and snap.size == pytest.approx(1.0)
+    assert await _protective_legs(db_session, snap.id) == ["SL", "TP"]
+
+
+async def test_a_market_entrys_partial_fill_is_left_to_finish(om, db_session, monkeypatch):
+    await om.submit_entry(_signal())
+    order = await _entry(db_session)
+    await TradingRepository(db_session).update_order(order.client_order_id, status=OrderStatus.NEW)
+    cancels = []
+
+    async def recording_cancel(symbol, client_order_id):
+        cancels.append(client_order_id)
+
+    monkeypatch.setattr(om.broker, "cancel_order", recording_cancel)
+    await om.on_execution_report(_partial_fill(order, 0.4))
+    assert cancels == []
+
+
 async def test_the_emergency_stop_cancels_a_resting_limit_entry(om, db_session):
     kill_switch = om.risk_manager.kill_switch
     kill_switch.attach_order_manager(om)
