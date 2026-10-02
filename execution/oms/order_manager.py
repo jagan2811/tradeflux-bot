@@ -787,8 +787,29 @@ class OrderManager:
             return
 
         # Confirmed: the broker has no position at all for this symbol.
-        # Whatever our ledger thinks is open, isn't -- close it here
-        # instead of retrying the same doomed reduce-only order forever.
+        # Whatever our ledger thinks is open, isn't. Most often it was closed
+        # a moment ago by its own take-profit or stop-loss, whose fill hasn't
+        # been applied yet -- book that real fill (or failing that, the
+        # closing trades from the broker's history) rather than closing it
+        # with no P&L and dropping the fill's report when it arrives (N6 in
+        # SAFETY_AUDIT_2026-10-02_REVISED.md). The caller holds the lock.
+        how = None
+        if await self._book_exits_that_already_filled(order.position_id, symbol, exclude=client_order_id):
+            how = "the position had already closed through its own exit order -- that fill is booked"
+        elif await self._recover_closed_position_locked(order.position_id):
+            how = "the position's close was booked from the broker's trade history"
+        if how:
+            logger.warning(f"[AUTO-RECONCILE] {client_order_id} (pos={order.position_id} {symbol}): reduce-only "
+                           f"rejected; {how}.")
+            async with AsyncSessionLocal() as session:
+                await TradingRepository(session).update_order(
+                    client_order_id, status=OrderStatus.REJECTED,
+                    review_reason=f"ReduceOnly rejected; {how}: {error}"[:255],
+                )
+            return
+
+        # Nothing explains it: close it here instead of retrying the same
+        # doomed reduce-only order forever.
         message = (
             f"pos={order.position_id} {symbol} bot={order.bot_id}: ReduceOnly order rejected ({error}) "
             f"and broker confirms 0 position. Auto-closing the stale local position (no real fill/PnL "
@@ -809,6 +830,31 @@ class OrderManager:
             )
 
         self.position_store.remove(order.bot_id, symbol)
+
+    async def _book_exits_that_already_filled(self, position_id: int, symbol: str, exclude: str) -> bool:
+        """
+        Reads back the position's exit orders still open in the ledger
+        (other than `exclude`) and applies any the broker reports filled --
+        a fill whose report hasn't arrived yet. True if that closed the
+        position. The caller holds the position's lock.
+        """
+        async with AsyncSessionLocal() as session:
+            rows = [o for o in await TradingRepository(session).get_open_orders(symbol=symbol)
+                    if o.position_id == position_id and o.client_order_id != exclude]
+        for row in rows:
+            try:
+                broker_state = await self.broker.get_order(symbol, row.client_order_id)
+            except Exception as e:
+                logger.warning(f"Couldn't read {row.client_order_id} back: {e}")
+                continue
+            if broker_state is None:
+                continue
+            event = await self._broker_state_event(row, broker_state)
+            if event is not None and event.filled_quantity > (row.filled_quantity or 0.0):
+                await self._apply_execution_report(event)
+        async with AsyncSessionLocal() as session:
+            position = await session.get(Position, position_id)
+        return position is not None and position.status != PositionStatus.OPEN
 
     async def _cancel_and_mark(self, symbol: str, client_order_id: str, context: str) -> None:
         """
@@ -2133,49 +2179,53 @@ class OrderManager:
         unexplained mismatch still goes to manual review.
         """
         async with self._locks.get(snap.bot_id, snap.symbol):
-            async with AsyncSessionLocal() as session:
-                position = await session.get(Position, snap.id)
-            if position is None or position.status != PositionStatus.OPEN or position.opened_at is None:
-                return False
+            return await self._recover_closed_position_locked(snap.id)
 
-            side = position.side.value if hasattr(position.side, "value") else position.side
-            trades = await self.broker.get_account_trades(position.symbol, to_epoch_ms(position.opened_at) - 5000)
-            closing = match_closing_fills(side, float(position.size), trades)
-            if closing is None:
-                return False
+    async def _recover_closed_position_locked(self, position_id: int) -> bool:
+        """recover_closed_position's work; the caller holds the position's lock."""
+        async with AsyncSessionLocal() as session:
+            position = await session.get(Position, position_id)
+        if position is None or position.status != PositionStatus.OPEN or position.opened_at is None:
+            return False
 
-            direction = 1.0 if side == PositionSide.LONG.value else -1.0
-            realized_delta = direction * (closing.avg_price - position.avg_entry_price) * closing.quantity - closing.fee
-            closed_at = utcfromtimestamp(closing.last_time_ms / 1000.0)
-            exit_side = OrderSide.SELL if side == PositionSide.LONG.value else OrderSide.BUY
+        side = position.side.value if hasattr(position.side, "value") else position.side
+        trades = await self.broker.get_account_trades(position.symbol, to_epoch_ms(position.opened_at) - 5000)
+        closing = match_closing_fills(side, float(position.size), trades)
+        if closing is None:
+            return False
 
-            async with AsyncSessionLocal() as session:
-                repo = TradingRepository(session)
-                await repo.create_pending_order({
-                    "client_order_id": IdempotencyKeyGenerator.generate_exit_order_id(position.id, "RECOVERED"),
-                    "exchange_order_id": ",".join(closing.order_ids)[:50],
-                    "bot_id": position.bot_id,
-                    "strategy_id": position.strategy_id,
-                    "symbol": position.symbol,
-                    "side": exit_side,
-                    "order_type": OrderType.MARKET,
-                    "status": OrderStatus.FILLED,
-                    "price": closing.avg_price,
-                    "quantity": closing.quantity,
-                    "filled_quantity": closing.quantity,
-                    "avg_fill_price": closing.avg_price,
-                    "commission_paid": closing.fee,
-                    "commission_asset": "USDT",
-                    "position_id": position.id,
-                    "leg": "RECOVERED",
-                    "review_reason": "exit fill recovered from broker trade history",
-                    "created_at": closed_at,
-                    "updated_at": closed_at,
-                })
-                await repo.close_position(position.id, realized_delta, closed_at=closed_at)
-            self.position_store.remove(snap.bot_id, snap.symbol)
-            # Still under the lock: cancelling applies each order's final state.
-            await self._cancel_position_leftovers(position.id, position.symbol)
+        direction = 1.0 if side == PositionSide.LONG.value else -1.0
+        realized_delta = direction * (closing.avg_price - position.avg_entry_price) * closing.quantity - closing.fee
+        closed_at = utcfromtimestamp(closing.last_time_ms / 1000.0)
+        exit_side = OrderSide.SELL if side == PositionSide.LONG.value else OrderSide.BUY
+
+        async with AsyncSessionLocal() as session:
+            repo = TradingRepository(session)
+            await repo.create_pending_order({
+                "client_order_id": IdempotencyKeyGenerator.generate_exit_order_id(position.id, "RECOVERED"),
+                "exchange_order_id": ",".join(closing.order_ids)[:50],
+                "bot_id": position.bot_id,
+                "strategy_id": position.strategy_id,
+                "symbol": position.symbol,
+                "side": exit_side,
+                "order_type": OrderType.MARKET,
+                "status": OrderStatus.FILLED,
+                "price": closing.avg_price,
+                "quantity": closing.quantity,
+                "filled_quantity": closing.quantity,
+                "avg_fill_price": closing.avg_price,
+                "commission_paid": closing.fee,
+                "commission_asset": "USDT",
+                "position_id": position.id,
+                "leg": "RECOVERED",
+                "review_reason": "exit fill recovered from broker trade history",
+                "created_at": closed_at,
+                "updated_at": closed_at,
+            })
+            await repo.close_position(position.id, realized_delta, closed_at=closed_at)
+        self.position_store.remove(position.bot_id, position.symbol)
+        # Still under the lock: cancelling applies each order's final state.
+        await self._cancel_position_leftovers(position.id, position.symbol)
 
         fee_note = f" (fees in {', '.join(closing.non_usd_fee_assets)} not included)" if closing.non_usd_fee_assets else ""
         message = (
