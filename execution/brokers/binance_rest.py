@@ -654,6 +654,16 @@ class BinanceRestClient:
         risk = await self.get_positions()
         return bool(dual.get("dualSidePosition")), {p["symbol"]: p.get("marginType", "") for p in risk}
 
+    async def get_account(self) -> dict:
+        """Account totals and per-asset margin (maintMargin, marginBalance, ...);
+        in single-asset mode the top-level totals cover USDT only."""
+        return await self._request("GET", "/fapi/v3/account", {}, retryable=True)
+
+    async def get_multi_assets_mode(self) -> bool:
+        """Whether Multi-Assets Mode is on (all margin assets shared as one)."""
+        result = await self._request("GET", "/fapi/v1/multiAssetsMargin", {}, retryable=True)
+        return bool(result.get("multiAssetsMargin"))
+
     async def get_account_trades(self, symbol: str, start_time_ms: int) -> List[dict]:
         """This account's fills for `symbol` since start_time_ms (Binance
         caps the window at 7 days), oldest first."""

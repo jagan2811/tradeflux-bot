@@ -40,6 +40,7 @@ from scripts.reset_local_state_after_exchange_reset import (
 )
 from risk import emergency_events, peak_drawdown
 from risk.limits import RISK_SETTING_BOUNDS
+from risk.margin import margin_level
 from risk.position_rules import exit_price_problem
 from execution.brokers.binance_rest import BinanceRestClient
 from market_data.adapters.binance_symbol_validator import is_well_formed_symbol, symbol_exists_on_binance, get_live_price
@@ -685,8 +686,18 @@ async def health_check(
 
         # A stop / close-all / resume the engine isn't carrying out -- shown
         # whether or not the engine looks up (the monitor alerts on it too).
-        # And the drawdown-from-peak limit, while it blocks entries.
+        # And the drawdown-from-peak limit, while it blocks entries, and a
+        # margin ratio the monitor read (in the last 5 minutes) as high.
         try:
+            margin = dict((await session.execute(text(
+                "SELECT key, value FROM system_settings WHERE key IN ('margin_ratio', 'margin_ratio_at')"
+            ))).fetchall())
+            fresh = margin.get("margin_ratio_at") and time.time() - margin["margin_ratio_at"] <= 300
+            if fresh and margin.get("margin_ratio") is not None and margin_level(margin["margin_ratio"]):
+                problems.append({"key": "margin_ratio", "text": (
+                    f"Margin ratio is {margin['margin_ratio']:.0%} -- Binance liquidates at 100%. "
+                    f"Close positions or add margin."
+                )})
             if (await peak_drawdown.read_state(session))["breached"]:
                 problems.append({"key": "peak_drawdown", "text": (
                     f"Equity hit the {settings.MAX_DRAWDOWN_FROM_PEAK_PCT * 100:g}% drawdown-from-peak limit. "

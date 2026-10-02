@@ -20,6 +20,7 @@ from execution.brokers.binance_rest import BinanceRestClient
 from monitoring import anomaly_scanner
 from risk import emergency_events, peak_drawdown
 from risk.limits import RISK_SETTING_BOUNDS, check_env_limits
+from risk.margin import margin_level, margin_ratio
 
 logger = setup_logger("MonitorLoop")
 
@@ -69,6 +70,11 @@ class SystemMonitor:
         # Its background loops, restarted (and alerted on) if one ever ends
         # while the monitor runs -- see core/task_supervisor.py.
         self._loops = TaskSupervisor("monitor_loop", lambda: self.is_running)
+        # The margin-ratio watch (_check_margin_ratio): the level last alerted
+        # ("warn"/"critical"/None), when, and the cached Multi-Assets Mode.
+        self._margin_level: Optional[str] = None
+        self._margin_alerted_at = 0.0
+        self._multi_assets: Optional[Tuple[bool, float]] = None
 
     async def _get_equity(self, session) -> float:
         # get_risk_equity prefers the broker's real equity (live mode)
@@ -241,6 +247,62 @@ class SystemMonitor:
         except Exception as e:
             logger.error(f"Error checking stale orders: {e}")
 
+    MARGIN_CHECK_SECONDS = 60
+    MARGIN_REMIND_SECONDS = 1800
+    MULTI_ASSETS_RECHECK_SECONDS = 600
+
+    async def _margin_watch_loop(self):
+        while self.is_running:
+            await self._check_margin_ratio()
+            await asyncio.sleep(self.MARGIN_CHECK_SECONDS)
+
+    async def _check_margin_ratio(self) -> None:
+        """
+        Reads how close the account is to liquidation (risk/margin.py), stores
+        it for the dashboard, and alerts once it reaches MARGIN_WARN_RATIO or
+        MARGIN_CRITICAL_RATIO: on reaching a level, every
+        MARGIN_REMIND_SECONDS while there, and once it's back below. Live
+        mode only; a failed read is logged and retried next time.
+        """
+        if self._rest_client is None:
+            return
+        try:
+            now = time.monotonic()
+            if self._multi_assets is None or now - self._multi_assets[1] > self.MULTI_ASSETS_RECHECK_SECONDS:
+                self._multi_assets = (await self._rest_client.get_multi_assets_mode(), now)
+            ratio, where = margin_ratio(await self._rest_client.get_account(), self._multi_assets[0])
+        except Exception as e:
+            logger.warning(f"Margin-ratio check failed (retried next minute): {e}")
+            return
+
+        try:
+            async with AsyncSessionLocal() as session:
+                for key, value in (("margin_ratio", min(ratio, 99.0)), ("margin_ratio_at", time.time())):
+                    await session.execute(text("""
+                        INSERT INTO system_settings (key, value) VALUES (:key, :value)
+                        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+                    """), {"key": key, "value": value})
+                await session.commit()
+        except Exception as e:
+            logger.warning(f"Couldn't record the margin ratio: {e}")
+
+        level, now = margin_level(ratio), time.monotonic()
+        if level is None:
+            if self._margin_level is not None:
+                self._margin_level = None
+                await send_alert("Margin ratio back to normal", f"Margin ratio is back to {ratio:.0%}.")
+            return
+        if level != self._margin_level or now - self._margin_alerted_at >= self.MARGIN_REMIND_SECONDS:
+            self._margin_level, self._margin_alerted_at = level, now
+            on = "the account" if where == "account" else f"{where} margin"
+            message = (
+                f"Margin ratio is {ratio:.0%} on {on} -- Binance liquidates at 100%. "
+                + ("Reduce exposure now: close positions or add margin." if level == "critical"
+                   else "Consider closing positions or adding margin.")
+            )
+            logger.critical(f"[MARGIN] {message}")
+            await send_alert("Margin ratio critical" if level == "critical" else "Margin ratio high", message)
+
     # The emergency-request watch: how often it looks, and how often it
     # reminds while a request still needs a human.
     EMERGENCY_WATCH_SECONDS = 5
@@ -322,6 +384,7 @@ class SystemMonitor:
         ))
         self._loops.start("anomaly_scan", self._anomaly_scan_loop)
         self._loops.start("emergency_watch", self._emergency_watch_loop)
+        self._loops.start("margin_watch", self._margin_watch_loop)
         if self._healthcheck.enabled:
             self._loops.start("healthcheck", self._ping_healthcheck)
         self._loops.start("watch_engine", lambda: watch_heartbeat(
