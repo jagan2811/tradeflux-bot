@@ -317,6 +317,8 @@ class TradingEngine:
         # _poll_position_reconciliation's grace period -- see
         # _update_mismatch_streaks and settings.POSITION_MISMATCH_ALERT_AFTER_CHECKS.
         self._position_mismatch_streaks: Dict[int, int] = {}
+        # Set while _resync_with_broker runs.
+        self._resync_running = False
         # symbol -> consecutive position checks it was seen untracked on
         # Binance (see _check_untracked_positions).
         self._untracked_streaks: Dict[str, int] = {}
@@ -1154,6 +1156,26 @@ class TradingEngine:
             except Exception as e:
                 logger.error(f"Naked-position guard sweep failed: {e}")
 
+    async def _resync_with_broker(self, reason: str) -> None:
+        """
+        Called by the fill stream when events may have been missed (it
+        reconnected -- Binance doesn't replay what a dropped connection
+        missed -- or a fill couldn't be applied): reconciles orders with
+        Binance now instead of at the next 15-30 s sweep. One at a time; a
+        request while one runs is covered by it.
+        """
+        if self._resync_running:
+            return
+        self._resync_running = True
+        logger.warning(f"[RESYNC] {reason} -- reconciling orders with Binance now.")
+        try:
+            await self.order_manager.reconcile_broker_state()
+            await self.order_manager.resolve_stale_orders()
+        except Exception as e:
+            logger.error(f"Reconciling after '{reason}' failed: {e}")
+        finally:
+            self._resync_running = False
+
     async def _periodic_broker_reconciliation(self):
         """
         Bidirectional broker-vs-DB order sweep -- see
@@ -1589,6 +1611,9 @@ class TradingEngine:
         await self._sync_kill_switch_flag()
         await self._check_account_modes()
         await self.order_manager.resolve_stale_orders()
+        # Only now, with the ledger loaded: a fill-stream reconnect reconciles
+        # at once (anything missed before this point, startup just resolved).
+        self.broker.set_resync_handler(self._resync_with_broker)
         await self._warm_up(self.active_strategies)
         await self._publish_roster()
 

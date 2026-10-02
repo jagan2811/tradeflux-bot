@@ -107,3 +107,27 @@ async def test_reconciliation_books_an_exit_that_was_cancelled_after_a_partial_f
     assert position.size == pytest.approx(0.6) and position.realized_pnl == pytest.approx(4.0)
     assert old.status == OrderStatus.CANCELED and old.filled_quantity == pytest.approx(0.4)
     assert om.position_store.get(999, "BTCUSDT").size == pytest.approx(0.6)
+
+
+# --- A partial fill whose report never arrived, on an exit still resting -------------
+# (After a dropped fill stream: Binance doesn't replay the events it missed.)
+
+from tests.test_order_manager_integration import scoped_broker_reconciliation  # noqa: E402,F401 -- the fixture
+
+
+async def test_the_broker_sweep_books_a_missed_partial_fill_on_a_resting_exit(om, db_session, scoped_broker_reconciliation):
+    snap, tp = await _open_with_limit_take_profit(om)
+    resting = om.broker.resting_orders[tp]
+    resting.update(status="PARTIALLY_FILLED", executedQty="0.4", avgPrice="110")
+
+    await om.reconcile_broker_state()
+    await om.reconcile_broker_state()                # nothing new: booked once
+    position, order = await _rows(db_session, snap.id, tp)
+    assert position.size == pytest.approx(0.6) and position.realized_pnl == pytest.approx(4.0)
+    assert order.status == OrderStatus.PARTIALLY_FILLED and order.filled_quantity == pytest.approx(0.4)
+
+    resting.update(executedQty="0.7")                # filled more, still resting
+    await om.reconcile_broker_state()
+    position, order = await _rows(db_session, snap.id, tp)
+    assert position.size == pytest.approx(0.3) and position.realized_pnl == pytest.approx(7.0)
+    assert om.position_store.get(999, "BTCUSDT").size == pytest.approx(0.3)

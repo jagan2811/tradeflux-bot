@@ -180,6 +180,7 @@ async def test_handle_message_parses_order_trade_update():
             "z": "0.01", "ap": "50000.0", "n": "0.02", "N": "USDT",
         },
     })
+    await client.drain()        # applied by the coin's worker, not inline
     assert len(received) == 1
     event = received[0]
     assert event.client_order_id == "NXS_test123"
@@ -188,3 +189,209 @@ async def test_handle_message_parses_order_trade_update():
     assert event.average_price == 50000.0
     assert event.commission_paid == 0.02
     assert event.commission_asset == "USDT"
+
+
+# --- Fills are queued per coin, never applied on the socket's reader (#1/#2 in
+# SAFETY_AUDIT_2026-10-02_REVISED.md), and anything missed is reconciled. ---------
+
+import json
+
+import market_data.adapters.binance_user_stream as user_stream_module
+from core.exceptions import ExecutionError
+
+
+def _order_update(client_order_id, symbol="BTCUSDT", status="FILLED"):
+    return {"e": "ORDER_TRADE_UPDATE", "o": {
+        "i": 1, "c": client_order_id, "s": symbol, "S": "SELL", "X": status, "z": "1", "ap": "100",
+    }}
+
+
+class _ScriptedWS:
+    """A socket that delivers `messages`, then closes (running `on_closed` first)."""
+    def __init__(self, messages, on_closed=lambda: None):
+        self.messages = list(messages)
+        self.on_closed = on_closed
+        self.closed = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def recv(self):
+        if self.messages:
+            return json.dumps(self.messages.pop(0))
+        self.on_closed()
+        raise websockets.exceptions.ConnectionClosed(None, None)
+
+    async def close(self):
+        self.closed = True
+
+
+def _no_waiting(monkeypatch):
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(_seconds):
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+
+def _recording_resyncs(client):
+    resyncs = []
+
+    async def resync(reason):
+        resyncs.append(reason)
+
+    client.set_resync_handler(resync)
+    return resyncs
+
+
+async def _settled(client):
+    await client.drain()
+    if client._background_tasks:
+        await asyncio.gather(*list(client._background_tasks))
+
+
+async def test_a_fill_that_fails_to_apply_neither_drops_the_socket_nor_later_fills(monkeypatch):
+    _no_waiting(monkeypatch)
+    client = BinanceUserStreamClient(_FakeRestClient())
+    client.is_running = True
+    attempts, applied = [], []
+
+    async def handler(event):
+        attempts.append(event.client_order_id)
+        if event.client_order_id == "bad":
+            raise RuntimeError("database unreachable")
+        applied.append(event.client_order_id)
+
+    client.set_execution_report_handler(handler)
+    resyncs = _recording_resyncs(client)
+    connects = []
+
+    def connect(url, **kwargs):
+        connects.append(url)
+        return _ScriptedWS([_order_update("bad"), _order_update("good")],
+                           on_closed=lambda: setattr(client, "is_running", False))
+
+    monkeypatch.setattr(websockets, "connect", connect)
+    await client._run()
+    await _settled(client)
+
+    assert len(connects) == 1, "the socket stayed up through the failure"
+    assert applied == ["good"]
+    assert attempts.count("bad") == user_stream_module._HANDLER_ATTEMPTS
+    assert resyncs == ["a BTCUSDT execution report couldn't be applied"]
+
+
+async def test_a_slow_coin_does_not_hold_up_another():
+    client = BinanceUserStreamClient(_FakeRestClient())
+    gate = asyncio.Event()
+    applied = []
+
+    async def handler(event):
+        if event.symbol == "BTCUSDT":
+            await gate.wait()           # e.g. placing a new position's take-profit
+        applied.append(event.client_order_id)
+
+    client.set_execution_report_handler(handler)
+    await client._handle_message(_order_update("btc-1", "BTCUSDT"))
+    await client._handle_message(_order_update("eth-1", "ETHUSDT"))
+    await asyncio.wait_for(client._queues["ETHUSDT"].join(), timeout=1)
+    assert applied == ["eth-1"]
+
+    gate.set()
+    await client.drain()
+    assert applied == ["eth-1", "btc-1"]
+
+
+async def test_one_coins_events_are_applied_in_the_order_they_arrived():
+    client = BinanceUserStreamClient(_FakeRestClient())
+    applied = []
+
+    async def handler(event):
+        if event.client_order_id == "first":
+            await asyncio.sleep(0.05)
+        applied.append(event.client_order_id)
+
+    client.set_execution_report_handler(handler)
+    await client._handle_message(_order_update("first", status="PARTIALLY_FILLED"))
+    await client._handle_message(_order_update("second"))
+    await client.drain()
+    assert applied == ["first", "second"]
+
+
+async def test_a_reconnect_asks_for_a_resync_but_the_first_connect_does_not(monkeypatch):
+    _no_waiting(monkeypatch)
+    client = BinanceUserStreamClient(_FakeRestClient())
+    client.is_running = True
+    resyncs = _recording_resyncs(client)
+    connects = []
+
+    def connect(url, **kwargs):
+        connects.append(url)
+        stop = (lambda: setattr(client, "is_running", False)) if len(connects) == 2 else (lambda: None)
+        return _ScriptedWS([], on_closed=stop)
+
+    monkeypatch.setattr(websockets, "connect", connect)
+    await client._run()
+    await _settled(client)
+
+    assert len(connects) == 2
+    assert resyncs == ["the fill stream reconnected"]
+
+
+async def test_listen_key_expired_reconnects_with_a_new_key_and_alerts(monkeypatch):
+    _no_waiting(monkeypatch)
+    rest_client = _FakeRestClient()
+    client = BinanceUserStreamClient(rest_client)
+    client.is_running = True
+    resyncs = _recording_resyncs(client)
+    alerts = []
+
+    async def fake_send_alert(title, message, level="critical"):
+        alerts.append(title)
+
+    monkeypatch.setattr("market_data.adapters.binance_user_stream.send_alert", fake_send_alert)
+    sockets = [
+        _ScriptedWS([{"e": "listenKeyExpired", "E": 1}]),
+        _ScriptedWS([], on_closed=lambda: setattr(client, "is_running", False)),
+    ]
+    urls = []
+
+    def connect(url, **kwargs):
+        urls.append(url)
+        return sockets.pop(0)
+
+    monkeypatch.setattr(websockets, "connect", connect)
+    await client._run()
+    await _settled(client)
+
+    assert [url.rsplit("/", 1)[1] for url in urls] == ["key-1", "key-2"]
+    assert alerts == ["Fill stream's key expired -- reconnecting"]
+    assert resyncs == ["the fill stream reconnected"]
+    assert client.connected is False
+
+
+async def test_a_failed_keepalive_retries_soon_and_a_vanished_key_forces_a_reconnect(monkeypatch):
+    class _Rest:
+        async def keepalive_listen_key(self):
+            raise ExecutionError('API HTTP Error: {"code":-1125,"msg":"This listenKey does not exist."}')
+
+    client = BinanceUserStreamClient(_Rest())
+    client.is_running = True
+    client.connected = True
+    client._ws = _ScriptedWS([])
+    waits = []
+
+    async def recording_sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            client.is_running = False
+
+    monkeypatch.setattr(asyncio, "sleep", recording_sleep)
+    await client._keepalive_loop()
+
+    assert waits == [user_stream_module._LISTEN_KEY_KEEPALIVE_INTERVAL_SECONDS, user_stream_module._KEEPALIVE_RETRY_SECONDS]
+    assert client._ws.closed and client.connected is False

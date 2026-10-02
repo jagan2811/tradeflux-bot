@@ -196,3 +196,30 @@ class TestComputeTrailingStopUpdate:
             is_long=True, entry_price=100.0, current_price=0.0,
             current_stop_loss_price=95.0, activation_pct=1.0, distance_pct=0.5,
         ) is None
+
+
+async def test_a_fill_stream_resync_runs_one_at_a_time():
+    """A resync asked for while one runs is covered by it, not stacked."""
+    import asyncio
+    from apps.worker.trading_engine import TradingEngine
+
+    engine = TradingEngine.__new__(TradingEngine)
+    engine._resync_running = False
+    calls = []
+    gate = asyncio.Event()
+
+    class _OrderManager:
+        async def reconcile_broker_state(self):
+            calls.append("broker")
+            await gate.wait()
+
+        async def resolve_stale_orders(self):
+            calls.append("stale")
+
+    engine.order_manager = _OrderManager()
+    first = asyncio.create_task(engine._resync_with_broker("the fill stream reconnected"))
+    await asyncio.sleep(0)
+    await engine._resync_with_broker("the fill stream reconnected")
+    gate.set()
+    await first
+    assert calls == ["broker", "stale"] and engine._resync_running is False

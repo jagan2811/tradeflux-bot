@@ -2515,7 +2515,12 @@ class OrderManager:
             )
 
         mapped_status = _map_status(broker_state.get("status"))
-        if mapped_status and mapped_status != order.status:
+        # Also a still-partly-filled order that has filled more since.
+        more_filled = (
+            mapped_status == order.status == OrderStatus.PARTIALLY_FILLED
+            and float(broker_state.get("executedQty", 0) or 0) > (order.filled_quantity or 0.0)
+        )
+        if mapped_status and (mapped_status != order.status or more_filled):
             logger.warning(
                 f"[RECONCILE] {order.client_order_id} was {order.status.value} in DB but "
                 f"broker reports {mapped_status.value} — applying the real status."
@@ -2581,6 +2586,9 @@ class OrderManager:
         broker_open_cids = {
             o.get("clientOrderId") for o in broker_orders if o.get("clientOrderId")
         }
+        broker_filled = {
+            o.get("clientOrderId"): float(o.get("executedQty") or 0) for o in broker_orders if o.get("clientOrderId")
+        }
 
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
@@ -2589,6 +2597,11 @@ class OrderManager:
         now = utcnow()
         for order in db_open:
             if order.client_order_id in broker_open_cids:
+                if broker_filled[order.client_order_id] > (order.filled_quantity or 0.0):
+                    # Still resting, but more of it has filled than is booked:
+                    # a partial fill whose report never arrived (a dropped
+                    # stream -- Binance doesn't replay those).
+                    await self._reconcile_one_order(order)
                 continue
             age_seconds = (now - order.created_at).total_seconds() if order.created_at else self._MIN_ORDER_AGE_SECONDS
             if age_seconds < self._MIN_ORDER_AGE_SECONDS:

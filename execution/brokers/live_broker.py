@@ -29,6 +29,9 @@ class LiveBrokerClient(BrokerClient):
         super().set_execution_report_handler(handler)
         self.user_stream.set_execution_report_handler(handler)
 
+    def set_resync_handler(self, handler) -> None:
+        self.user_stream.set_resync_handler(handler)
+
     async def start(self) -> None:
         await self.rest.start()
         await self.user_stream.start()

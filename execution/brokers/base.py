@@ -21,6 +21,11 @@ class BrokerClient(ABC):
         """Registers the callback the broker invokes on every fill/cancel/reject."""
         self._execution_report_handler = handler
 
+    def set_resync_handler(self, handler: Callable[[str], Awaitable[None]]) -> None:
+        """Registers what to call, with a reason, when fill notifications may
+        have been missed (a stream reconnect). A no-op for brokers whose
+        fills can't be missed (paper)."""
+
     async def _emit_execution_report(self, event: ExecutionReportEvent) -> None:
         handler = getattr(self, "_execution_report_handler", None)
         if handler is not None:
