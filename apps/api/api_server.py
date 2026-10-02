@@ -38,7 +38,7 @@ from scripts.reset_local_state_after_exchange_reset import (
     archive_and_clear_ledger, check_exchange_clear, exchange_balance_state, get_table_counts, kill_switch_is_active,
     ledger_start, rebase_after_balance_reset, wipe_refusal,
 )
-from risk import emergency_events
+from risk import emergency_events, peak_drawdown
 from risk.limits import RISK_SETTING_BOUNDS
 from risk.position_rules import exit_price_problem
 from execution.brokers.binance_rest import BinanceRestClient
@@ -685,7 +685,13 @@ async def health_check(
 
         # A stop / close-all / resume the engine isn't carrying out -- shown
         # whether or not the engine looks up (the monitor alerts on it too).
+        # And the drawdown-from-peak limit, while it blocks entries.
         try:
+            if (await peak_drawdown.read_state(session))["breached"]:
+                problems.append({"key": "peak_drawdown", "text": (
+                    f"Equity hit the {settings.MAX_DRAWDOWN_FROM_PEAK_PCT * 100:g}% drawdown-from-peak limit. "
+                    f"New entries are blocked until you reset it on the Risk tab."
+                )})
             now = utcnow()
             for event in await emergency_events.open_events(session):
                 found = emergency_events.request_problem(event, now)
@@ -1529,6 +1535,62 @@ async def set_risk_limits(
         "max_aggregate_notional_pct": payload.max_aggregate_notional_pct,
         "max_daily_drawdown_pct": payload.max_daily_drawdown_pct,
     }
+
+def _epoch_iso(epoch: Optional[float]) -> Optional[str]:
+    return utcfromtimestamp(float(epoch)).isoformat() + "Z" if epoch else None
+
+
+async def _current_risk_equity(session: AsyncSession) -> float:
+    cfg = get_current_settings()
+    return await TradingRepository(session).get_risk_equity(
+        _rest_client if cfg.TRADING_MODE == "live" else None, cfg.INITIAL_PAPER_BALANCE, use_live_prices=True,
+    )
+
+
+def _peak_drawdown_view(state: dict, equity: Optional[float]) -> dict:
+    peak = state["peak"]
+    return {
+        "limit_pct": settings.MAX_DRAWDOWN_FROM_PEAK_PCT,
+        "peak": peak,
+        "peak_at": _epoch_iso(state["peak_at"]),
+        "equity": equity,
+        "drawdown_pct": peak_drawdown.drawdown_from_peak(peak, equity) if equity is not None and peak else None,
+        "breached": state["breached"],
+        "breached_at": _epoch_iso(state["breached_at"]),
+    }
+
+
+@app.get("/api/risk/drawdown-from-peak")
+async def get_peak_drawdown(session: AsyncSession = Depends(get_db_session)):
+    """The Risk tab's drawdown-from-peak card (risk/peak_drawdown.py): the
+    limit, the equity peak, how far below it equity is, and whether entries
+    are blocked. equity is None when it can't be read right now."""
+    state = await peak_drawdown.read_state(session)
+    try:
+        equity = await _current_risk_equity(session)
+    except Exception as e:
+        logger.warning(f"Drawdown-from-peak: couldn't read equity: {e}")
+        equity = None
+    return _peak_drawdown_view(state, equity)
+
+
+@app.post("/api/risk/drawdown-from-peak/reset")
+async def reset_peak_drawdown(
+    session: AsyncSession = Depends(get_db_session),
+    _local:  None        = Depends(verify_local_access),
+    _key:    None        = Depends(verify_api_key),
+):
+    """Lifts the drawdown-from-peak block and starts the peak over from the
+    current equity -- the deliberate step the limit waits for."""
+    try:
+        equity = await _current_risk_equity(session)
+    except Exception as e:
+        logger.error(f"Drawdown-from-peak reset: couldn't read equity: {e}")
+        raise HTTPException(status_code=503, detail="Couldn't read your account equity from Binance. Nothing changed; try again.")
+    await peak_drawdown.reset(session, equity)
+    logger.warning(f"Drawdown-from-peak limit reset via dashboard: peak starts over at ${equity:,.2f}.")
+    return _peak_drawdown_view(await peak_drawdown.read_state(session), equity)
+
 
 @app.get("/api/settings/dynamic-sizing")
 async def get_dynamic_sizing(
@@ -3240,6 +3302,10 @@ async def _resume_checks(session: AsyncSession) -> list[dict]:
     running = [e for e in await emergency_events.open_events(session) if e["action"] != emergency_events.RESUME]
     if running:
         add("running", False, "An emergency action is still running. Wait for it to finish.")
+
+    if (await peak_drawdown.read_state(session))["breached"]:
+        add("peak_drawdown", False, f"Equity hit the {settings.MAX_DRAWDOWN_FROM_PEAK_PCT * 100:g}% drawdown-from-peak "
+                                    f"limit. Reset it on the Risk tab first.")
 
     baseline = (await session.execute(text(
         "SELECT starting_equity FROM daily_equity_snapshots WHERE trading_day = :day"

@@ -18,8 +18,15 @@ from core.exceptions import ConfigurationError
 from core.models.enums import OrderSide, OrderType
 from core.models.events import SignalEvent
 from database.repository import TradingRepository
-from risk.limits import RISK_SETTING_BOUNDS, RiskEngine, check_per_order_limit, risk_settings_problem
+from risk.limits import RISK_SETTING_BOUNDS, RiskEngine, check_env_limits, risk_settings_problem
 from tests.test_order_manager_integration import om  # noqa: F401 -- the fixture
+
+
+def _env(**overrides):
+    """.env-only limits at valid values, with `overrides`."""
+    from types import SimpleNamespace
+    values = {"MAX_NOTIONAL_PER_ORDER_PCT": 0.05, "MAX_RISK_PER_TRADE_PCT": 0.005, "MAX_DRAWDOWN_FROM_PEAK_PCT": 0.20}
+    return SimpleNamespace(**{**values, **overrides})
 
 _VALID = {"max_concurrent_positions": 50.0, "max_aggregate_notional_pct": 0.05, "max_daily_drawdown_pct": 0.10}
 
@@ -45,10 +52,10 @@ def test_a_missing_or_out_of_range_setting_is_a_problem(key, value, expected):
 @pytest.mark.parametrize("value, ok", [(0.05, True), (0.10, True), (0.0, False), (0.5, False)])
 def test_the_per_order_limit_in_env_is_checked_at_start(value, ok):
     if ok:
-        check_per_order_limit(value)
+        check_env_limits(_env(MAX_NOTIONAL_PER_ORDER_PCT=value))
     else:
         with pytest.raises(ConfigurationError, match="MAX_NOTIONAL_PER_ORDER_PCT"):
-            check_per_order_limit(value)
+            check_env_limits(_env(MAX_NOTIONAL_PER_ORDER_PCT=value))
 
 
 # --- The engine -------------------------------------------------------------------------------

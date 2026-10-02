@@ -17,8 +17,8 @@ from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
 from execution.brokers.binance_rest import BinanceRestClient
 from monitoring import anomaly_scanner
-from risk import emergency_events
-from risk.limits import RISK_SETTING_BOUNDS
+from risk import emergency_events, peak_drawdown
+from risk.limits import RISK_SETTING_BOUNDS, check_env_limits
 
 logger = setup_logger("MonitorLoop")
 
@@ -87,6 +87,28 @@ class SystemMonitor:
         uses), as naive UTC to compare with emergency_events.created_at."""
         return trading_day_start()
 
+    async def _check_peak_drawdown(self, session, equity: float) -> None:
+        """
+        Raises the stored equity peak, and blocks new entries (with an alert,
+        once) when equity has fallen settings.MAX_DRAWDOWN_FROM_PEAK_PCT
+        below it -- the multi-day limit the daily one can't be (see
+        risk/peak_drawdown.py). The block stays until it's reset from the
+        Risk tab. Never raises: the daily check runs either way.
+        """
+        try:
+            peak = await peak_drawdown.raise_peak(session, equity)
+            if (await peak_drawdown.read_state(session))["breached"]:
+                return
+            limit = settings.MAX_DRAWDOWN_FROM_PEAK_PCT
+            if peak_drawdown.breaches(peak, equity, limit):
+                await peak_drawdown.mark_breached(session)
+                message = peak_drawdown.breach_message(peak, equity, limit)
+                logger.critical(f"[DRAWDOWN LIMIT] {message}")
+                await send_alert("Drawdown limit hit -- entries blocked", message)
+        except Exception as e:
+            await session.rollback()
+            logger.error(f"Drawdown-from-peak check failed: {e}")
+
     def _drawdown_limit(self, saved) -> float:
         """
         The daily loss limit to check against: the Risk tab's, when it's set
@@ -143,6 +165,7 @@ class SystemMonitor:
                     await send_alert("Daily loss limit check restored", "Account equity can be read from Binance again.")
                 self._equity_failures = 0
                 self._last_check_ok_at, self._last_check_error = time.monotonic(), None
+                await self._check_peak_drawdown(session, current_equity)
                 repo = TradingRepository(session)
                 baseline = await repo.get_or_create_daily_baseline(current_equity)
 
@@ -319,6 +342,7 @@ class SystemMonitor:
 if __name__ == "__main__":
     try:
         require_alerts_in_live_mode()
+        check_env_limits(settings)
     except ConfigurationError as e:
         logger.critical(f"Not starting: {e}")
         raise SystemExit(2)

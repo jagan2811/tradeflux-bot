@@ -168,6 +168,11 @@ async def rebase_after_balance_reset(since) -> Optional[float]:
             repo = TradingRepository(session)
             equity = await repo.get_risk_equity(client, settings.INITIAL_PAPER_BALANCE)
             await repo.reset_daily_baseline(equity)
+            # The reset balance is a fresh start for the drawdown-from-peak
+            # limit too: measured against the old peak, it could look like a
+            # breach at once.
+            from risk import peak_drawdown
+            await peak_drawdown.reset(session, equity)
         finally:
             if client is not None:
                 await client.stop()

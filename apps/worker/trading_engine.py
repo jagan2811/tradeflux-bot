@@ -48,10 +48,8 @@ from strategies.confluence_strategy import TrendConfluenceStrategy
 from strategies.goal_hunter_strategy import GoalHunterStrategy
 
 from risk.risk_manager import RiskManager
-from risk.limits import (
-    RISK_SETTING_BOUNDS, RiskEngine, check_per_order_limit, check_risk_per_trade_limit, risk_settings_problem,
-)
-from risk import emergency_events
+from risk.limits import RISK_SETTING_BOUNDS, RiskEngine, check_env_limits, risk_settings_problem
+from risk import emergency_events, peak_drawdown
 from risk.kill_switch import EmergencyKillSwitch
 
 from execution.brokers.factory import create_broker
@@ -768,7 +766,18 @@ class TradingEngine:
         are refused (OrderManager.risk_settings_block_reason) instead of
         checked against the .env defaults, which allow more than the dashboard
         does. A failed read keeps the last good values.
+
+        Also reads the drawdown-from-peak limit's state (risk/peak_drawdown.py)
+        that OrderManager refuses entries on.
         """
+        try:
+            async with AsyncSessionLocal() as session:
+                peak_state = await peak_drawdown.read_state(session)
+            self.order_manager.equity_peak = peak_state["peak"]
+            self.order_manager.peak_drawdown_breached = peak_state["breached"]
+        except Exception as e:
+            logger.error(f"Drawdown-from-peak state read failed (keeping the last): {e}")
+
         try:
             async with AsyncSessionLocal() as session:
                 rows = {r[0]: r[1] for r in (await session.execute(text(
@@ -1758,8 +1767,7 @@ class TradingEngine:
 async def main():
     try:
         require_alerts_in_live_mode()
-        check_per_order_limit(settings.MAX_NOTIONAL_PER_ORDER_PCT)
-        check_risk_per_trade_limit(settings.MAX_RISK_PER_TRADE_PCT)
+        check_env_limits(settings)
     except ConfigurationError as e:
         logger.critical(f"Not starting: {e}")
         raise SystemExit(2)

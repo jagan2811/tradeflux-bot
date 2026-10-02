@@ -12,9 +12,16 @@ from core.exceptions import ConfigurationError
 from core.models.enums import OrderSide, OrderType
 from core.models.events import SignalEvent
 from database.repository import TradingRepository
-from risk.limits import check_risk_per_trade_limit
+from risk.limits import check_env_limits
 from risk.position_rules import max_quantity_for_risk
 from tests.test_order_manager_integration import om  # noqa: F401 -- the fixture
+
+
+def _env(**overrides):
+    """.env-only limits at valid values, with `overrides`."""
+    from types import SimpleNamespace
+    values = {"MAX_NOTIONAL_PER_ORDER_PCT": 0.05, "MAX_RISK_PER_TRADE_PCT": 0.005, "MAX_DRAWDOWN_FROM_PEAK_PCT": 0.20}
+    return SimpleNamespace(**{**values, **overrides})
 
 
 # --- The rule ---------------------------------------------------------------------------------
@@ -32,10 +39,10 @@ def test_without_a_stop_there_is_nothing_to_cap():
 @pytest.mark.parametrize("value, ok", [(0.005, True), (0.02, True), (0.0, False), (0.05, False)])
 def test_the_setting_is_checked_at_start(value, ok):
     if ok:
-        check_risk_per_trade_limit(value)
+        check_env_limits(_env(MAX_RISK_PER_TRADE_PCT=value))
     else:
         with pytest.raises(ConfigurationError, match="MAX_RISK_PER_TRADE_PCT"):
-            check_risk_per_trade_limit(value)
+            check_env_limits(_env(MAX_RISK_PER_TRADE_PCT=value))
 
 
 # --- The engine (bot 999: stop-loss 5%, take-profit 10%) --------------------------------------

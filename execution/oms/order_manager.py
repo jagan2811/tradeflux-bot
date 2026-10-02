@@ -16,6 +16,7 @@ from core.logging import setup_logger, notify
 from core.alerting import send_alert
 from risk.position_rules import compute_exit_levels, exit_price_problem, max_quantity_for_risk
 from risk.exposure_rules import btc_weighted_exposure, exposure_cap_allows
+from risk.peak_drawdown import BREACHED_FLAG as PEAK_DRAWDOWN_FLAG, breaches as peak_breaches, drawdown_from_peak
 from core.time_utils import trading_day, utcnow, utcfromtimestamp, to_epoch_ms
 from core.models.enums import OrderSide, OrderType, OrderStatus, PositionSide, PositionStatus, ExitReason
 from core.models.events import SignalEvent, ExecutionReportEvent
@@ -150,6 +151,11 @@ class OrderManager:
         # or one is missing or out of range: entries are refused rather than
         # checked against defaults (risk/limits.py risk_settings_problem).
         self.risk_settings_block_reason: Optional[str] = None
+        # The drawdown-from-peak limit's state (risk/peak_drawdown.py), read by
+        # TradingEngine with the risk settings: entries are refused while the
+        # monitor has flagged a breach, or when current equity is past it.
+        self.equity_peak: Optional[float] = None
+        self.peak_drawdown_breached = False
         # Order types and the correlated-exposure cap, set live from the Risk
         # tab (TradingEngine._poll_order_execution). All off = market orders
         # and no cap, the original behaviour.
@@ -297,6 +303,7 @@ class OrderManager:
                 # called for its once-a-day push of the bot's leverage to Binance.
                 await self._get_bot_leverage(bot_id, symbol)
                 min_notional = await self.broker.get_min_notional(symbol)
+                self._check_peak_drawdown(current_equity)
                 qty = await self._cap_to_max_risk(signal, qty, min(equity_baseline, current_equity), min_notional)
 
                 # Check-and-reserve is one step across ALL bots. The lock
@@ -460,8 +467,9 @@ class OrderManager:
 
     async def _entry_block_reason(self) -> Optional[str]:
         """Why an entry must not be sent now, or None. Checks the engine's own
-        emergency flag, then the database flag in case the engine hasn't caught
-        up yet; an unreadable flag blocks the entry (fail closed)."""
+        emergency flag, then the database flags (emergency stop, drawdown-from-
+        peak limit) in case the engine hasn't caught up yet; an unreadable flag
+        blocks the entry (fail closed)."""
         if self.entries_paused_reason:
             return self.entries_paused_reason
         if self.account_block_reason:
@@ -472,13 +480,17 @@ class OrderManager:
             return "emergency stop active"
         try:
             async with AsyncSessionLocal() as session:
-                row = (await session.execute(text(
-                    "SELECT value FROM system_flags WHERE key = 'kill_switch_active'"
-                ))).fetchone()
+                flags = dict((await session.execute(text(
+                    "SELECT key, value FROM system_flags WHERE key IN ('kill_switch_active', :peak)"
+                ), {"peak": PEAK_DRAWDOWN_FLAG})).fetchall())
         except Exception as e:
             logger.error(f"Couldn't read the emergency-stop flag, blocking this entry: {e}")
             return "couldn't read the emergency-stop flag"
-        return "emergency stop active" if row and row[0] else None
+        if flags.get("kill_switch_active"):
+            return "emergency stop active"
+        if flags.get(PEAK_DRAWDOWN_FLAG):
+            return "drawdown-from-peak limit hit"
+        return None
 
     async def mark_cancelled(self, client_order_id: str, reason: str) -> None:
         """
@@ -506,6 +518,23 @@ class OrderManager:
             await self._reconcile_one_order(order)
         elif order.position_id is None:
             self.position_store.clear_pending(order.bot_id, order.symbol, client_order_id)
+
+    def _check_peak_drawdown(self, current_equity: float) -> None:
+        """Raises RiskViolationError while the drawdown-from-peak limit is hit:
+        flagged by the monitor (it stays until reset from the Risk tab), or
+        current equity already past it -- so the limit holds with the monitor
+        down too."""
+        limit = settings.MAX_DRAWDOWN_FROM_PEAK_PCT
+        if self.peak_drawdown_breached:
+            raise RiskViolationError(
+                f"equity hit the {limit * 100:g}% drawdown-from-peak limit; new entries are blocked until "
+                f"it's reset on the Risk tab"
+            )
+        if peak_breaches(self.equity_peak, current_equity, limit):
+            raise RiskViolationError(
+                f"equity is {drawdown_from_peak(self.equity_peak, current_equity) * 100:.1f}% below its peak of "
+                f"${self.equity_peak:,.2f}, past the {limit * 100:g}% drawdown limit"
+            )
 
     async def _cap_to_max_risk(self, signal: SignalEvent, qty: float, equity: float, min_notional: float) -> float:
         """

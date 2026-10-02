@@ -4980,6 +4980,111 @@
             );
         };
 
+        // The drawdown-from-peak limit (risk/peak_drawdown.py): equity's
+        // highest point across days, how far below it equity is now, and --
+        // once the limit is hit -- the Reset that lets entries resume.
+        const PeakDrawdownCard = ({ showToast }) => {
+            const [state, setState] = useState(null);
+            const [confirming, setConfirming] = useState(false);
+            const [busy, setBusy] = useState(false);
+
+            const load = async () => {
+                try {
+                    const res = await fetch('http://localhost:8000/api/risk/drawdown-from-peak');
+                    if (res.ok) setState(await res.json());
+                } catch (err) {
+                    console.error('Drawdown-from-peak API error:', err);
+                }
+            };
+            useEffect(() => {
+                load();
+                const interval = setInterval(load, 15000);
+                return () => clearInterval(interval);
+            }, []);
+
+            const reset = async () => {
+                setBusy(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/risk/drawdown-from-peak/reset', {
+                        method: 'POST', headers: authHeaders(),
+                    });
+                    if (res.ok) {
+                        const data = await res.json();
+                        setState(data);
+                        showToast(`Drawdown limit reset — the peak starts over at ${fmtUsd2(data.peak)}.`);
+                    } else {
+                        showToast((await apiErrorDetail(res, 'Failed to reset the drawdown limit.')).message);
+                    }
+                } catch (err) {
+                    showToast('Error connecting to API');
+                } finally {
+                    setBusy(false);
+                    setConfirming(false);
+                }
+            };
+
+            const limitPct = state ? state.limit_pct * 100 : null;
+            const ddPct = state && state.drawdown_pct != null ? state.drawdown_pct * 100 : null;
+            const share = ddPct != null && limitPct ? Math.min(100, (ddPct / limitPct) * 100) : 0;
+            return (
+                <div className="panel rounded-xl p-5 space-y-3 mt-0!">
+                    <div className="flex items-start justify-between gap-4">
+                        <div className="min-w-0">
+                            <h2 className="text-sm font-bold text-slate-900 dark:text-white">Drawdown from Peak</h2>
+                            <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">
+                                Unlike the daily limit, this one doesn't start over at midnight: once equity falls {limitPct != null ? `${limitPct.toFixed(0)}%` : '…'} below its highest point, new entries stop until you reset it here. Open positions keep their take-profits and stop-losses.
+                            </p>
+                        </div>
+                        <span className={`shrink-0 px-2 py-1 rounded text-[10px] font-bold ${state?.breached ? 'bg-red-100 text-red-700 dark:bg-red-500/15 dark:text-red-400' : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400'}`}>
+                            {state == null ? '…' : state.breached ? 'ENTRIES BLOCKED' : 'OK'}
+                        </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-3 text-xs">
+                        <div>
+                            <div className="text-slate-500 dark:text-zinc-500">Peak</div>
+                            <div className="font-bold number text-slate-900 dark:text-white">{fmtUsd2(state?.peak)}</div>
+                            {state?.peak_at && <div className="text-[10px] text-slate-400 dark:text-zinc-500">{new Date(state.peak_at).toLocaleString()}</div>}
+                        </div>
+                        <div>
+                            <div className="text-slate-500 dark:text-zinc-500">Equity now</div>
+                            <div className="font-bold number text-slate-900 dark:text-white">{fmtUsd2(state?.equity)}</div>
+                        </div>
+                        <div>
+                            <div className="text-slate-500 dark:text-zinc-500">Below peak</div>
+                            <div className="font-bold number text-slate-900 dark:text-white">{ddPct == null ? '—' : `${ddPct.toFixed(1)}% of ${limitPct.toFixed(0)}%`}</div>
+                        </div>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden" aria-hidden="true">
+                        <div className={`h-full ${share >= 75 ? 'bg-red-500' : share >= 50 ? 'bg-amber-500' : 'bg-emerald-500'}`} style={{ width: `${share}%` }}></div>
+                    </div>
+                    {state?.breached && (
+                        <p className="text-xs text-red-700 dark:text-red-400 font-bold">
+                            Limit hit{state.breached_at ? ` at ${new Date(state.breached_at).toLocaleString()}` : ''}. Resetting starts the peak over from your current equity and allows entries again.
+                        </p>
+                    )}
+                    <div className="flex justify-end gap-2">
+                        {confirming ? (
+                            <>
+                                <button onClick={() => setConfirming(false)} disabled={busy}
+                                    className="px-3 h-8 rounded-lg text-xs font-bold bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors disabled:opacity-50">
+                                    Cancel
+                                </button>
+                                <button onClick={reset} disabled={busy}
+                                    className="px-3 h-8 rounded-lg text-xs font-bold bg-red-600 hover:bg-red-500 text-white transition-colors disabled:opacity-50">
+                                    {busy ? 'Resetting...' : 'Reset: start the peak over'}
+                                </button>
+                            </>
+                        ) : (
+                            <button onClick={() => setConfirming(true)} disabled={state == null}
+                                className="px-3 h-8 rounded-lg text-xs font-bold bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors disabled:opacity-50">
+                                Reset…
+                            </button>
+                        )}
+                    </div>
+                </div>
+            );
+        };
+
         const TabRisk = ({ showToast }) => {
             // Fraction 0-1 as stored/served by the API; the slider itself
             // works in whole percent (60/70/80/90/100).
@@ -5394,6 +5499,8 @@
                             </div>
                         </div>
                     </div>
+
+                    <PeakDrawdownCard showToast={showToast} />
 
                     <div className="panel rounded-xl p-5 space-y-4 mt-0!">
                         <div className="flex items-center justify-between gap-4">

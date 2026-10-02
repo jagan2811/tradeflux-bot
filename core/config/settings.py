@@ -78,6 +78,11 @@ class Settings(BaseSettings):
     # OrderManager._cap_to_max_risk; checked at engine start.
     MAX_RISK_PER_TRADE_PCT: float = 0.005
 
+    # How far equity may fall below its highest point -- across days, unlike
+    # the daily loss limit -- before new entries are blocked until reset from
+    # the Risk tab (0.20 = 20%). See risk/peak_drawdown.py; checked at start.
+    MAX_DRAWDOWN_FROM_PEAK_PCT: float = 0.20
+
     # Global gate on OPENING short positions (a strategy signal that would
     # start a new short, not a SELL that closes an existing long -- see
     # OrderManager.submit_entry, which is only ever called for entries).
