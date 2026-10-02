@@ -431,3 +431,40 @@ async def test_a_triggered_conditional_order_is_still_in_progress():
     client = _client_with_transport(handler)
     order = await client.get_order("BTCUSDT", "NXS_EXIT_1_TP")
     assert order["status"] == "NEW" and order["orderId"] == "123"
+
+
+# --- Conditional orders trigger on the mark price (#15 in SAFETY_AUDIT_2026-10-02_REVISED.md) ----
+
+_EXCHANGE_INFO = {"symbols": [{"symbol": "BTCUSDT", "filters": [
+    {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+    {"filterType": "LOT_SIZE", "stepSize": "0.001", "maxQty": "1000"},
+    {"filterType": "MIN_NOTIONAL", "notional": "5"},
+]}]}
+
+
+def _recording_client(sent):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fapi/v1/exchangeInfo":
+            return httpx.Response(200, json=_EXCHANGE_INFO)
+        sent.append((request.url.path, dict(request.url.params)))
+        return httpx.Response(200, json={"algoId": 1, "clientAlgoId": "x", "algoStatus": "NEW", "orderId": 2, "status": "NEW"})
+    return _client_with_transport(handler)
+
+
+@pytest.mark.parametrize("order_type", ["STOP_MARKET", "TAKE_PROFIT_MARKET"])
+async def test_a_conditional_order_triggers_on_the_mark_price(order_type):
+    sent = []
+    await _recording_client(sent).place_order("BTCUSDT", "SELL", order_type, 0.01, "NXS_EXIT_1_SL",
+                                              stop_price=95.0, reduce_only=True)
+    path, params = sent[0]
+    assert path == "/fapi/v1/algoOrder"
+    assert params["workingType"] == "MARK_PRICE"
+    assert "priceProtect" not in params, "left off: it can hold a stop-loss back in a crash"
+
+
+async def test_a_regular_order_carries_no_trigger_settings():
+    sent = []
+    await _recording_client(sent).place_order("BTCUSDT", "SELL", "LIMIT", 0.01, "NXS_EXIT_1_TP",
+                                              price=110.0, reduce_only=True)
+    path, params = sent[0]
+    assert path == "/fapi/v1/order" and "workingType" not in params

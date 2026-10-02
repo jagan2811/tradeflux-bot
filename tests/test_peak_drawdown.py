@@ -16,6 +16,7 @@ from core.models.events import SignalEvent
 from database.repository import TradingRepository
 from risk import peak_drawdown
 from risk.peak_drawdown import breaches, drawdown_from_peak
+from tests.test_limit_orders_live import _settle
 from tests.test_order_manager_integration import om  # noqa: F401 -- the fixture
 
 _KEYS = (peak_drawdown.PEAK_KEY, peak_drawdown.PEAK_AT_KEY, peak_drawdown.BREACHED_AT_KEY)
@@ -144,6 +145,7 @@ async def test_entries_go_through_within_the_limit(om, equity_now):
     om.equity_peak = 10_000.0
     equity_now["current"] = 9_000.0
     assert (await om.submit_entry(_signal())).client_order_id is not None
+    await _settle(om.broker)            # let the paper fill finish here, not during the next test
 
 
 async def test_the_flag_in_the_database_stops_an_entry_before_it_is_sent(om, db_session, equity_now, clean_state):
@@ -151,7 +153,7 @@ async def test_the_flag_in_the_database_stops_an_entry_before_it_is_sent(om, db_
     outcome = await om.submit_entry(_signal())
     assert outcome.blocked_reason == "drawdown-from-peak limit hit"
     rows = await TradingRepository(db_session).get_recent_orders(limit=20)
-    assert [o.status for o in rows if o.bot_id == 999] == [OrderStatus.CANCELED]
+    assert [o.status for o in rows if o.bot_id == 999 and o.leg == "ENTRY"] == [OrderStatus.CANCELED]
 
 
 # --- The API ----------------------------------------------------------------------------------

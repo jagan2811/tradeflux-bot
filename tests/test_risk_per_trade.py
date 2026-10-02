@@ -14,6 +14,7 @@ from core.models.events import SignalEvent
 from database.repository import TradingRepository
 from risk.limits import check_env_limits
 from risk.position_rules import max_quantity_for_risk
+from tests.test_limit_orders_live import _settle
 from tests.test_order_manager_integration import om  # noqa: F401 -- the fixture
 
 
@@ -48,7 +49,7 @@ def test_the_setting_is_checked_at_start(value, ok):
 # --- The engine (bot 999: stop-loss 5%, take-profit 10%) --------------------------------------
 
 @pytest.fixture
-def equity(om, monkeypatch):
+async def equity(om, monkeypatch):
     """Today's starting equity and the current equity the entry is checked against."""
     values = {"baseline": 10_000.0, "current": 9_000.0}
 
@@ -61,7 +62,8 @@ def equity(om, monkeypatch):
     monkeypatch.setattr(om, "_get_daily_equity_baseline", baseline)
     monkeypatch.setattr(om, "_get_current_equity", current)
     monkeypatch.setattr(settings, "MAX_RISK_PER_TRADE_PCT", 0.005)
-    return values
+    yield values
+    await _settle(om.broker)            # a paper fill finishes inside its own test, never during the next one
 
 
 def _signal(qty):

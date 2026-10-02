@@ -468,6 +468,12 @@ class BinanceRestClient:
                 "type": order_type,
                 "clientAlgoId": client_order_id,
                 "triggerPrice": stop_price,
+                # Triggered by the mark price, not the last trade (Binance's
+                # default): one stray print on a thin book could set a stop
+                # off (#15 in SAFETY_AUDIT_2026-10-02_REVISED.md). priceProtect
+                # stays off on purpose -- it holds a trigger back while mark
+                # and last price diverge, which is when a stop-loss matters most.
+                "workingType": "MARK_PRICE",
                 "quantity": quantity,
                 "reduceOnly": "true" if reduce_only else "false",
             }
