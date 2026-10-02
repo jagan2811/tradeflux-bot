@@ -2415,8 +2415,7 @@ async def test_untracked_duplicate_bracket_is_cancelled(om, db_session):
         "side": OrderSide.SELL, "order_type": OrderType.TAKE_PROFIT_MARKET, "status": OrderStatus.EXPIRED,
         "price": 110.0, "quantity": 1.0, "position_id": snap.id, "leg": "TP", "exchange_order_id": "stale-1",
     })
-    db_open = await repo.get_open_orders()
-    assert await om._repair_untracked_exit_order({"clientOrderId": stale_id, "symbol": "BTCUSDT"}, db_open) is True
+    assert await om._repair_untracked_exit_order({"clientOrderId": stale_id, "symbol": "BTCUSDT"}) is True
     await _drain(om.broker)
     db_session.expire_all()
     assert (await repo.get_order_by_client_id(stale_id)).status == OrderStatus.CANCELED
@@ -2428,8 +2427,7 @@ async def test_untracked_bracket_with_no_live_replacement_is_reopened(om, db_ses
     repo = TradingRepository(db_session)
     tp_id = f"NXS_EXIT_{snap.id}_TP"
     await repo.update_order(tp_id, status=OrderStatus.EXPIRED)
-    db_open = await repo.get_open_orders()
-    assert await om._repair_untracked_exit_order({"clientOrderId": tp_id, "symbol": "BTCUSDT"}, db_open) is True
+    assert await om._repair_untracked_exit_order({"clientOrderId": tp_id, "symbol": "BTCUSDT"}) is True
     db_session.expire_all()
     order = await repo.get_order_by_client_id(tp_id)
     assert order.status == OrderStatus.NEW and "reopened" in order.review_reason
@@ -2441,7 +2439,7 @@ async def test_untracked_bracket_for_a_closed_position_is_cancelled(om, db_sessi
     tp_id = f"NXS_EXIT_{snap.id}_TP"
     await repo.update_position(snap.id, status=PositionStatus.CLOSED)
     await repo.update_order(tp_id, status=OrderStatus.EXPIRED)
-    assert await om._repair_untracked_exit_order({"clientOrderId": tp_id, "symbol": "BTCUSDT"}, []) is True
+    assert await om._repair_untracked_exit_order({"clientOrderId": tp_id, "symbol": "BTCUSDT"}) is True
     await _drain(om.broker)
     db_session.expire_all()
     assert (await repo.get_order_by_client_id(tp_id)).status == OrderStatus.CANCELED
@@ -2449,7 +2447,7 @@ async def test_untracked_bracket_for_a_closed_position_is_cancelled(om, db_sessi
 
 
 async def test_foreign_untracked_order_is_left_for_the_alert(om):
-    assert await om._repair_untracked_exit_order({"clientOrderId": "web_manual_123", "symbol": "BTCUSDT"}, []) is False
+    assert await om._repair_untracked_exit_order({"clientOrderId": "web_manual_123", "symbol": "BTCUSDT"}) is False
 
 
 async def test_entry_above_the_exchange_max_quantity_is_capped(om, db_session):

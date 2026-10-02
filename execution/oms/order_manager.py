@@ -713,33 +713,94 @@ class OrderManager:
 
     async def _cancel_and_mark(self, symbol: str, client_order_id: str, context: str) -> None:
         """
-        Cancels a resting order and immediately reflects the outcome in
-        our own DB, instead of leaving that to the next reconciliation
-        cycle (up to RECONCILE_INTERVAL_SECONDS later) to discover.
-        Previously every cancel call site here fired-and-forgot: on
-        success, the DB row stayed NEW until some later reconciliation
-        pass happened to re-check it and see it gone — an unnecessary gap
-        where our own state was already stale the moment we caused it.
+        Cancels a resting order and records how it really ended, instead of
+        leaving that to the next reconciliation cycle. The caller must hold
+        this order's (bot_id, symbol) lock: the outcome is applied through
+        _apply_execution_report.
 
-        OrderNotFoundError (Binance positively confirming the order is
-        already gone, not just "we couldn't check") is treated the same
-        as a successful cancel: either way there's nothing left to
-        cancel, and no further action is needed. Any other exception
-        (rate limit exhausted, network error, unexpected failure) leaves
-        the DB row untouched — still NEW, so the normal reconciliation
-        loop will keep trying rather than this call silently giving up.
+        The final state is read back from the broker, not assumed. A limit
+        exit can fill partly (or fully) in the moment before the cancel
+        lands; recording it CANCELED blind lost that fill -- its own report
+        then arrived for a CANCELED row and was rejected as out-of-order, so
+        the ledger kept a size Binance no longer held (N1 in
+        SAFETY_AUDIT_2026-10-02_REVISED.md). OrderNotFoundError means the
+        order is already gone -- cancelled, or filled -- so it's read back
+        the same way.
+
+        Any other cancel failure (rate limit exhausted, network error)
+        leaves the row untouched, so the normal reconciliation loop keeps
+        trying rather than this call silently giving up.
         """
         try:
             await self.broker.cancel_order(symbol, client_order_id)
         except OrderNotFoundError:
-            logger.debug(f"{context} {client_order_id}: already gone (not an error) — marking canceled.")
+            logger.debug(f"{context} {client_order_id}: already gone (not an error) — reading back how it ended.")
         except Exception as e:
             logger.warning(f"Failed to cancel {context} {client_order_id}: {e}")
             return
+        await self._settle_cancelled_order(client_order_id, context)
 
+    async def _settle_cancelled_order(self, client_order_id: str, context: str) -> None:
+        """Applies a just-cancelled order's real final state (see
+        _cancel_and_mark). If it can't be read, the row is left open:
+        reconciliation re-reads any order the broker no longer lists."""
         async with AsyncSessionLocal() as session:
-            repo = TradingRepository(session)
-            await repo.update_order(client_order_id, status=OrderStatus.CANCELED)
+            order = await TradingRepository(session).get_order_by_client_id(client_order_id)
+        if order is None or order.status in (OrderStatus.FILLED, OrderStatus.REJECTED):
+            return
+        try:
+            broker_state = await self.broker.get_order(order.symbol, client_order_id)
+        except Exception as e:
+            logger.warning(f"Cancelled {context} {client_order_id} but couldn't read how it ended ({e}); "
+                           f"reconciliation will settle it.")
+            return
+        if broker_state is None:
+            # The broker has no record of it at all: it never reached the
+            # book, so nothing can have filled.
+            async with AsyncSessionLocal() as session:
+                await TradingRepository(session).update_order(client_order_id, status=OrderStatus.CANCELED)
+            return
+        event = await self._broker_state_event(order, broker_state)
+        if event is None or not OrderStateMachine.is_terminal(event.status):
+            return      # not reported finished yet -- its own report, or reconciliation, settles it
+
+        if not OrderStateMachine.is_terminal(order.status):
+            await self._apply_execution_report(event)
+        elif event.status == OrderStatus.FILLED:
+            # A row already marked EXPIRED/CANCELED (a leftover, or wrongly
+            # terminalized) whose order actually filled: reopen and book it,
+            # as reconciliation would.
+            await self._apply_execution_report(event, allow_reconcile_reopen=True)
+        else:
+            if event.filled_quantity > (order.filled_quantity or 0.0):
+                logger.error(
+                    f"{context} {client_order_id} filled {event.filled_quantity} before it was cancelled, but its "
+                    f"row was already {order.status.value} -- that part isn't booked; the position check flags "
+                    f"any size difference."
+                )
+            async with AsyncSessionLocal() as session:
+                await TradingRepository(session).update_order(client_order_id, status=event.status)
+
+    async def _broker_state_event(self, order, broker_state: dict) -> Optional[ExecutionReportEvent]:
+        """An execution report built from the broker's answer to get_order()
+        for `order`, with the fee from its trades when it filled anything; None
+        for a status this OMS doesn't know."""
+        mapped_status = _map_status(broker_state.get("status"))
+        if mapped_status is None:
+            return None
+        event = ExecutionReportEvent(
+            order_id=str(broker_state.get("exchange_order_id") or broker_state.get("orderId") or order.exchange_order_id or ""),
+            client_order_id=order.client_order_id,
+            symbol=order.symbol,
+            side=order.side if isinstance(order.side, OrderSide) else OrderSide(order.side),
+            status=mapped_status,
+            filled_quantity=float(broker_state.get("executedQty", 0) or 0),
+            average_price=float(broker_state.get("avgPrice", 0) or 0),
+        )
+        if event.filled_quantity > 0:
+            # Includes a cancelled limit order that partly filled first.
+            event = await self._with_trade_fees(event, order)
+        return event
 
     # ------------------------------------------------------------------
     # Fill / cancel / reject handling — the ONLY place position state changes
@@ -906,7 +967,12 @@ class OrderManager:
                 try:
                     new_status = OrderStateMachine.transition(current_status, event.status)
                 except ExecutionError as e:
-                    logger.error(f"Rejected out-of-order execution report for {event.client_order_id}: {e}")
+                    if OrderStateMachine.is_terminal(current_status) and event.filled_quantity <= previous_filled_quantity:
+                        # A late report the order's final state (read back
+                        # when it was cancelled) already includes.
+                        logger.debug(f"Late execution report for {event.client_order_id} already reflected: {e}")
+                    else:
+                        logger.error(f"Rejected out-of-order execution report for {event.client_order_id}: {e}")
                     return
 
             order_commission = (order.commission_paid or 0.0) + (event.commission_paid or 0.0)
@@ -914,6 +980,14 @@ class OrderManager:
             entry_died_after_filling = (
                 new_status in (OrderStatus.REJECTED, OrderStatus.EXPIRED, OrderStatus.CANCELED)
                 and is_entry and (event.filled_quantity or 0) > 0
+            )
+            # An exit (a limit take-profit or close) cancelled or expired after
+            # filling more than is already booked -- e.g. a part filled just
+            # before a TP edit cancelled it, and that fill's own report hasn't
+            # been applied. That part really did reduce the position.
+            exit_died_after_filling = (
+                new_status in (OrderStatus.EXPIRED, OrderStatus.CANCELED) and not is_entry
+                and self._incremental_fill(event, previous_filled_quantity)[0] > 0
             )
             await repo.update_order(
                 event.client_order_id,
@@ -938,7 +1012,9 @@ class OrderManager:
             # terminal) with no position opened or closed for it.
             if (new_status == OrderStatus.FILLED and is_entry) or entry_died_after_filling:
                 after_commit = await self._book_entry_fill(session, order, event, order_commission)
-            elif new_status == OrderStatus.FILLED:
+            elif new_status == OrderStatus.FILLED or exit_died_after_filling:
+                # (_book_exit_fill shrinks the position for a part, or
+                # closes it if the part was all of it.)
                 after_commit = await self._book_exit_fill(session, order, event, previous_filled_quantity)
             elif new_status == OrderStatus.PARTIALLY_FILLED and not is_entry:
                 after_commit = await self._book_exit_partial_fill(session, order, event, previous_filled_quantity)
@@ -978,11 +1054,19 @@ class OrderManager:
                     f"[PARTIAL FILL] {event.client_order_id} entry order partially filled "
                     f"(cumulative {event.filled_quantity}) -- no position opened yet, waiting for FILLED."
                 )
+        elif exit_died_after_filling:
+            logger.warning(
+                f"[EXIT PARTIAL THEN {new_status.value}] {event.client_order_id} ({order_snapshot.symbol}): "
+                f"filled {event.filled_quantity} in all before it ended -- the unbooked part is booked now."
+            )
+            if after_commit is not None:
+                await after_commit()
         elif new_status in (OrderStatus.REJECTED, OrderStatus.EXPIRED, OrderStatus.CANCELED):
             # (An entry that died AFTER filling some quantity was booked as a
             # position above -- discarding it would leave real exchange
             # exposure with no record in this app at all.)
-            logger.warning(
+            log = logger.info if order_snapshot.position_id is not None else logger.warning
+            log(
                 f"Order {event.client_order_id} ended in {new_status.value} — "
                 f"no position change (nothing marks a position open except a confirmed FILL)."
             )
@@ -1974,8 +2058,9 @@ class OrderManager:
                 })
                 await repo.close_position(position.id, realized_delta, closed_at=closed_at)
             self.position_store.remove(snap.bot_id, snap.symbol)
+            # Still under the lock: cancelling applies each order's final state.
+            await self._cancel_position_leftovers(position.id, position.symbol)
 
-        await self._cancel_position_leftovers(position.id, position.symbol)
         fee_note = f" (fees in {', '.join(closing.non_usd_fee_assets)} not included)" if closing.non_usd_fee_assets else ""
         message = (
             f"pos={position.id} {position.symbol} bot={position.bot_id}: broker closed it at "
@@ -1992,7 +2077,8 @@ class OrderManager:
         a non-terminal state, plus broker-side orders in the position's
         NXS_EXIT_{id}_ id family that our DB no longer tracks as open (the
         wrongly-EXPIRED ones) -- all reduce-only, but left resting they
-        would act on the next position opened in the same symbol."""
+        would act on the next position opened in the same symbol. The
+        caller holds the position's lock (see _cancel_and_mark)."""
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
             db_open = [o for o in await repo.get_open_orders(symbol=symbol) if o.position_id == position_id]
@@ -2434,18 +2520,7 @@ class OrderManager:
                 f"[RECONCILE] {order.client_order_id} was {order.status.value} in DB but "
                 f"broker reports {mapped_status.value} — applying the real status."
             )
-            event = ExecutionReportEvent(
-                order_id=str(broker_state.get("exchange_order_id") or broker_state.get("orderId") or order.exchange_order_id or ""),
-                client_order_id=order.client_order_id,
-                symbol=order.symbol,
-                side=order.side if isinstance(order.side, OrderSide) else OrderSide(order.side),
-                status=mapped_status,
-                filled_quantity=float(broker_state.get("executedQty", 0) or 0),
-                average_price=float(broker_state.get("avgPrice", 0) or 0),
-            )
-            if event.filled_quantity > 0:
-                # Includes a cancelled limit entry that partly filled first.
-                event = await self._with_trade_fees(event, order)
+            event = await self._broker_state_event(order, broker_state)
             # allow_reconcile_reopen=True: this call has just positively
             # confirmed the broker's real state via get_order() above, so
             # if `order.status` was already terminal (a wrongly-EXPIRED/
@@ -2526,7 +2601,7 @@ class OrderManager:
 
         db_open_cids = {o.client_order_id for o in db_open}
         untracked = [o for o in broker_orders if o.get("clientOrderId") not in db_open_cids]
-        untracked = [o for o in untracked if not await self._repair_untracked_exit_order(o, db_open)]
+        untracked = [o for o in untracked if not await self._repair_untracked_exit_order(o)]
         # For the Resume check: the broker's order book was read and compared.
         self.last_broker_reconcile_at = utcnow()
 
@@ -2547,7 +2622,7 @@ class OrderManager:
             logger.critical(f"[UNTRACKED ORDER] {message}")
             await send_alert("Untracked Broker Order Detected", message)
 
-    async def _repair_untracked_exit_order(self, broker_order: dict, db_open) -> bool:
+    async def _repair_untracked_exit_order(self, broker_order: dict) -> bool:
         """
         Resolves a broker-resting order the DB doesn't track as open when it
         is one of our own bracket legs (NXS_EXIT_{position_id}_{SL|TP}...),
@@ -2572,18 +2647,43 @@ class OrderManager:
         symbol = broker_order.get("symbol")
 
         async with AsyncSessionLocal() as session:
-            repo = TradingRepository(session)
             position = await session.get(Position, position_id)
-            row = await repo.get_order_by_client_id(client_order_id)
+            row = await TradingRepository(session).get_order_by_client_id(client_order_id)
+        bot_id = position.bot_id if position is not None else (row.bot_id if row is not None else None)
+        if bot_id is None:
+            # Neither the position nor the order is on file: a leftover, with
+            # no ledger row the cancel could change.
+            logger.warning(f"[UNTRACKED ORDER] {client_order_id} rests for unknown position {position_id} -- cancelling.")
+            await self._cancel_and_mark(symbol, client_order_id, "leftover exit order for an unknown position")
+            return True
 
+        # Under the position's lock (this sweep runs outside it): a cancel
+        # applies the order's final state, and a fill or edit may be under way.
+        async with self._locks.get(bot_id, symbol):
+            async with AsyncSessionLocal() as session:
+                repo = TradingRepository(session)
+                position = await session.get(Position, position_id)
+                row = await repo.get_order_by_client_id(client_order_id)
+                db_open = await repo.get_open_orders(symbol=symbol)
+            return await self._repair_untracked_exit_order_locked(
+                client_order_id, symbol, leg, position_id, position, row, db_open,
+            )
+
+    async def _repair_untracked_exit_order_locked(
+        self, client_order_id: str, symbol: str, leg: str, position_id: int, position, row, db_open,
+    ) -> bool:
         if position is None or position.status != PositionStatus.OPEN:
             logger.warning(f"[UNTRACKED ORDER] {client_order_id} rests for closed position {position_id} -- cancelling.")
             await self._cancel_and_mark(symbol, client_order_id, "leftover exit order for a closed position")
             return True
 
+        if row is not None and not OrderStateMachine.is_terminal(row.status):
+            return True     # tracked as open again since the sweep's snapshot -- nothing to repair
+
         covering = [
             o for o in db_open
-            if o.position_id == position_id and self._leg_from_client_order_id(o.client_order_id) == leg
+            if o.position_id == position_id and o.client_order_id != client_order_id
+            and self._leg_from_client_order_id(o.client_order_id) == leg
         ]
         if covering:
             logger.warning(
