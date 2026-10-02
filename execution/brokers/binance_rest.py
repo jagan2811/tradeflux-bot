@@ -537,7 +537,10 @@ class BinanceRestClient:
             pass  # expected for an algo-type order looked up on the wrong book — fall through
 
         algo_params = {"symbol": symbol.upper(), "clientAlgoId": client_order_id}
-        return await self._request("DELETE", "/fapi/v1/algoOrder", algo_params)
+        # quiet: an order that's gone from both books (it just filled, or was
+        # already cancelled) is routine for callers, who treat
+        # OrderNotFoundError as "already gone" and log any real failure.
+        return await self._request("DELETE", "/fapi/v1/algoOrder", algo_params, quiet=True)
 
     async def cancel_all_orders(self, symbol: str) -> dict:
         params = {"symbol": symbol.upper()}

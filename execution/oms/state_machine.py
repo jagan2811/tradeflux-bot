@@ -83,7 +83,12 @@ class OrderStateMachine:
             return current
 
         if not cls.can_transition(current, next_state):
-            logger.error(
+            # The caller decides whether this is an error: a late fill report
+            # that the order's final state already includes is expected (e.g.
+            # partial-fill reports queued behind a read-back that found the
+            # order FILLED) and isn't worth an ERROR line -- these used to
+            # reach the dashboard's notification bell dozens at a time.
+            logger.debug(
                 f"Invalid order state transition: {current.value} → {next_state.value}"
             )
             raise ExecutionError(
