@@ -204,6 +204,48 @@ async def test_a_market_entrys_partial_fill_is_left_to_finish(om, db_session, mo
     assert cancels == []
 
 
+# An entry sent as the emergency stop is pressed doesn't rest on (#12 in
+# SAFETY_AUDIT_2026-10-02_REVISED.md).
+
+async def test_an_entry_sent_as_the_stop_is_pressed_is_cancelled_at_once(om, db_session, monkeypatch):
+    kill_switch = om.risk_manager.kill_switch
+    om.limit_entries_enabled = True
+    real_place = om.broker.place_order
+
+    async def stop_pressed_while_sending(*args, **kwargs):
+        ack = await real_place(*args, **kwargs)
+        kill_switch.is_active = True                  # pressed after the check, before the ack came back
+        return ack
+
+    monkeypatch.setattr(om.broker, "place_order", stop_pressed_while_sending)
+    try:
+        await om.submit_entry(_signal(price=99.0))    # market is 100: would rest
+        await _settle(om.broker)
+        entry = await _entry(db_session)
+        assert entry.status == OrderStatus.CANCELED
+        assert entry.client_order_id not in om.broker.resting_orders
+        assert om.position_store.is_flat(999, "BTCUSDT")
+    finally:
+        kill_switch.is_active = False
+
+
+async def test_while_stopped_the_sweep_cancels_resting_entries_at_once(om, db_session):
+    kill_switch = om.risk_manager.kill_switch
+    om.limit_entries_enabled = True
+    await om.submit_entry(_signal(price=99.0))        # rests, well inside its timeout
+    await _settle(om.broker)
+    kill_switch.is_active = True
+    try:
+        await om.cancel_expired_limit_entries()
+        await _settle(om.broker)
+        db_session.expire_all()
+        entry = await _entry(db_session)
+        assert entry.status == OrderStatus.CANCELED and entry.review_reason == "cancelled: emergency stop active"
+        assert entry.client_order_id not in om.broker.resting_orders
+    finally:
+        kill_switch.is_active = False
+
+
 async def test_the_emergency_stop_cancels_a_resting_limit_entry(om, db_session):
     kill_switch = om.risk_manager.kill_switch
     kill_switch.attach_order_manager(om)

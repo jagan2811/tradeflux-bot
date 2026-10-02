@@ -401,3 +401,33 @@ async def test_would_immediately_trigger_raises_its_own_rejection():
         await client._request("POST", "/fapi/v1/algoOrder", {"symbol": "BTCUSDT"})
     assert isinstance(exc.value, OrderRejectedError)  # still a definitive rejection
 
+
+
+# --- Algo order statuses (#11 in SAFETY_AUDIT_2026-10-02_REVISED.md) -------------------
+
+@pytest.mark.parametrize("algo, expected", [
+    ({"algoStatus": "NEW"}, "NEW"),
+    ({"algoStatus": "TRIGGERING"}, "NEW"),
+    ({"algoStatus": "TRIGGERED", "actualQty": "0"}, "NEW"),         # its market order is sent, not filled
+    ({"algoStatus": "FINISHED", "actualQty": "1.5"}, "FILLED"),
+    ({"algoStatus": "FINISHED", "actualQty": "0"}, "EXPIRED"),      # done without executing anything
+    ({"algoStatus": "CANCELED"}, "CANCELED"),
+    ({"algoStatus": "EXPIRED"}, "EXPIRED"),
+])
+def test_an_algo_status_maps_to_what_the_order_really_is(algo, expected):
+    from execution.brokers.binance_rest import _algo_order_status
+    assert _algo_order_status(algo) == expected
+
+
+async def test_a_triggered_conditional_order_is_still_in_progress():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fapi/v1/order":
+            return httpx.Response(400, json={"code": -2013, "msg": "Order does not exist."})
+        return httpx.Response(200, json={
+            "algoId": 7, "clientAlgoId": "NXS_EXIT_1_TP", "algoStatus": "TRIGGERED",
+            "actualOrderId": "123", "actualQty": "0", "actualPrice": "0",
+        })
+
+    client = _client_with_transport(handler)
+    order = await client.get_order("BTCUSDT", "NXS_EXIT_1_TP")
+    assert order["status"] == "NEW" and order["orderId"] == "123"

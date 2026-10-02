@@ -2852,3 +2852,15 @@ async def test_an_unconfirmed_edit_that_never_reached_the_exchange_is_retried(om
     position = await _position_row(db_session, snap.id)
     assert position.take_profit_price == pytest.approx(115.0) and position.pending_take_profit_price is None
 
+
+
+async def test_a_filled_row_the_broker_shows_resting_is_left_for_the_alert(om, db_session):
+    """#13 in SAFETY_AUDIT_2026-10-02_REVISED.md: the untracked-order repair
+    reopens only a row marked EXPIRED or CANCELED -- never overwrites FILLED."""
+    snap = await _open_position_for_repair(om)
+    repo = TradingRepository(db_session)
+    tp_id = f"NXS_EXIT_{snap.id}_TP"
+    await repo.update_order(tp_id, status=OrderStatus.FILLED)
+    assert await om._repair_untracked_exit_order({"clientOrderId": tp_id, "symbol": "BTCUSDT"}) is False
+    db_session.expire_all()
+    assert (await repo.get_order_by_client_id(tp_id)).status == OrderStatus.FILLED

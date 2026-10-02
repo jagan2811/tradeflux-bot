@@ -40,6 +40,9 @@ LIMIT_ENTRY_TIMEOUT_REASON = "limit entry not filled in time"
 # review_reason written on a limit entry whose unfilled rest is cancelled as
 # soon as part of it fills (_settle_partial_limit_entry) -- also expected.
 PARTIAL_LIMIT_ENTRY_REASON = "rest of a partly filled limit entry cancelled"
+# review_reason on a resting limit entry the sweep cancels because the
+# emergency stop is on (cancel_expired_limit_entries).
+EMERGENCY_STOP_ENTRY_REASON = "cancelled: emergency stop active"
 
 _ACK_STATUS_MAP = {
     "NEW": OrderStatus.NEW,
@@ -366,8 +369,22 @@ class OrderManager:
                 f"[SIGNAL] {symbol} {signal.side.value} qty={qty} strategy={signal.strategy_id} client_order_id={client_order_id}"
                 + (f" LIMIT @ {price}" if limit_entry else "")
             )
-            await self._place_and_track(client_order_id, symbol, signal.side.value, order_type.value, qty,
-                                        price=price if limit_entry else None)
+            placed = await self._place_and_track(client_order_id, symbol, signal.side.value, order_type.value, qty,
+                                                 price=price if limit_entry else None)
+            if placed and limit_entry:
+                # The emergency stop may have been pressed while this was on
+                # its way. A halt sweeps the order book once, so an entry that
+                # reached the book just after that rested on, and could fill,
+                # under a banner saying entries were stopped (#12 in
+                # SAFETY_AUDIT_2026-10-02_REVISED.md). Checked again now it's
+                # acknowledged: anything unfilled is cancelled at once; a part
+                # already filled becomes a protected position (a halt doesn't
+                # close positions).
+                late_block = await self._entry_block_reason()
+                if late_block:
+                    logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): {late_block} -- "
+                                   f"cancelling the entry just sent.")
+                    await self._cancel_and_mark(symbol, client_order_id, f"entry sent as entries were blocked ({late_block})")
             return EntryOutcome(client_order_id=client_order_id)
 
     def _beta(self, symbol: str) -> Optional[float]:
@@ -402,11 +419,16 @@ class OrderManager:
         """
         Cancels limit entries still unfilled after limit_entry_timeout_minutes
         (also ones placed before a restart, or before the setting was turned
-        off). The order's real final state is then read back from Binance and
+        off) -- or every one, at once, while the emergency stop is on. The order's real final state is then read back from Binance and
         applied, so a partial fill becomes a position for the filled quantity
         (with its take-profit) instead of being lost.
         """
-        cutoff = utcnow() - timedelta(minutes=self.limit_entry_timeout_minutes)
+        # While the emergency stop is on, every resting limit entry goes now,
+        # not at its timeout -- a backstop for one acknowledged too late for
+        # the halt's own sweep and for submit_entry's re-check.
+        stopped = self.risk_manager.kill_switch.is_active
+        reason = EMERGENCY_STOP_ENTRY_REASON if stopped else LIMIT_ENTRY_TIMEOUT_REASON
+        cutoff = utcnow() - (timedelta(0) if stopped else timedelta(minutes=self.limit_entry_timeout_minutes))
         async with AsyncSessionLocal() as session:
             rows = (await session.execute(text("""
                 SELECT client_order_id, bot_id, symbol FROM order_executions
@@ -420,7 +442,7 @@ class OrderManager:
                     order = await repo.get_order_by_client_id(client_order_id)
                     if order is None or OrderStateMachine.is_terminal(order.status):
                         continue
-                    await repo.update_order(client_order_id, review_reason=LIMIT_ENTRY_TIMEOUT_REASON)
+                    await repo.update_order(client_order_id, review_reason=reason)
                 try:
                     await self.broker.cancel_order(symbol, client_order_id)
                 except OrderNotFoundError:
@@ -428,8 +450,9 @@ class OrderManager:
                 except Exception as e:
                     logger.warning(f"Couldn't cancel expired limit entry {client_order_id} ({symbol}): {e}")
                     continue
-                logger.info(f"[LIMIT ENTRY EXPIRED] {client_order_id} {symbol}: not filled within "
-                            f"{self.limit_entry_timeout_minutes:g} min -- cancelled.")
+                logger.info(f"[LIMIT ENTRY EXPIRED] {client_order_id} {symbol}: " + (
+                    "emergency stop active" if stopped else f"not filled within {self.limit_entry_timeout_minutes:g} min"
+                ) + " -- cancelled.")
                 async with AsyncSessionLocal() as session:
                     order = await TradingRepository(session).get_order_by_client_id(client_order_id)
                 await self._reconcile_one_order_locked(order)
@@ -2735,8 +2758,11 @@ class OrderManager:
             await self._cancel_and_mark(symbol, client_order_id, f"duplicate {leg} order")
             return True
 
-        if row is None:
-            return False  # no DB row to reopen -- leave it to the alert
+        if row is None or not OrderStateMachine.can_reconcile_reopen(row.status, OrderStatus.NEW):
+            # No row to reopen, or one that is FILLED or REJECTED while the
+            # broker shows the order resting -- a contradiction for a human,
+            # not something to overwrite: left to the untracked-order alert.
+            return False
         async with AsyncSessionLocal() as session:
             repo = TradingRepository(session)
             await repo.update_order(

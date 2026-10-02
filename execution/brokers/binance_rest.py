@@ -125,6 +125,22 @@ def _error_code(response: httpx.Response) -> Optional[int]:
 # instead — see place_order/cancel_order/get_order below.
 _ALGO_ORDER_TYPES = {"STOP_MARKET", "TAKE_PROFIT_MARKET"}
 
+# An algo order's status as the regular order status the OMS knows. TRIGGERED
+# means the trigger fired and the market order it creates was sent -- not that
+# it filled -- so it's still in progress; that order's fill arrives as an
+# ORDER_TRADE_UPDATE under the same client id. It used to read as FILLED, so
+# the order went terminal before any price or quantity existed (#11 in
+# SAFETY_AUDIT_2026-10-02_REVISED.md). FINISHED is that order done.
+_ALGO_STATUS = {"NEW": "NEW", "TRIGGERING": "NEW", "TRIGGERED": "NEW", "FINISHED": "FILLED",
+                "CANCELED": "CANCELED", "REJECTED": "REJECTED", "EXPIRED": "EXPIRED"}
+
+
+def _algo_order_status(algo: dict) -> Optional[str]:
+    status = algo.get("algoStatus")
+    if status == "FINISHED" and not float(algo.get("actualQty") or 0):
+        return "EXPIRED"            # done without executing anything
+    return _ALGO_STATUS.get(status, status)
+
 
 class BinanceRestClient:
     """
@@ -559,12 +575,10 @@ class BinanceRestClient:
             return None
 
         # Normalize to the same shape a regular order query returns.
-        status_map = {"NEW": "NEW", "TRIGGERING": "NEW", "TRIGGERED": "FILLED",
-                      "FINISHED": "FILLED", "CANCELED": "CANCELED", "REJECTED": "REJECTED"}
         return {
             "orderId": algo.get("actualOrderId") or algo.get("algoId"),
             "clientOrderId": algo.get("clientAlgoId"),
-            "status": status_map.get(algo.get("algoStatus"), algo.get("algoStatus")),
+            "status": _algo_order_status(algo),
             "executedQty": algo.get("actualQty") or "0",
             "avgPrice": algo.get("actualPrice") or "0",
         }
@@ -607,8 +621,6 @@ class BinanceRestClient:
         if symbol:
             algo_list = [a for a in algo_list if (a.get("symbol") or "").upper() == symbol.upper()]
 
-        status_map = {"NEW": "NEW", "TRIGGERING": "NEW", "TRIGGERED": "FILLED",
-                      "FINISHED": "FILLED", "CANCELED": "CANCELED", "REJECTED": "REJECTED"}
         normalized_algo = [
             {
                 "orderId": a.get("actualOrderId") or a.get("algoId"),
@@ -616,7 +628,7 @@ class BinanceRestClient:
                 "symbol": a.get("symbol"),
                 "side": a.get("side"),
                 "type": a.get("orderType") or a.get("type"),
-                "status": status_map.get(a.get("algoStatus"), a.get("algoStatus")),
+                "status": _algo_order_status(a),
                 "stopPrice": a.get("triggerPrice"),
                 "reduceOnly": a.get("reduceOnly"),
                 "executedQty": a.get("actualQty") or "0",
