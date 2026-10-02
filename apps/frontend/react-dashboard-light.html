@@ -3760,6 +3760,46 @@
             try { return localStorage.getItem(_POSITIONS_VIEW_KEY) === 'list' ? 'list' : 'grid'; } catch (e) { return 'grid'; }
         };
 
+        // A position's price since it opened, on its card: the stored closes
+        // (/api/positions/sparklines) plus the live mark as the last point,
+        // with the entry price dashed. Green while the position is in profit.
+        const PositionSparkline = ({ id, points, entry, mark, isLong }) => {
+            const series = (points || []).map(p => p[1]);
+            if (mark != null && series.length) series.push(mark);
+            const W = 300, H = 56, PAD = 4;
+            if (series.length < 2) {
+                return (
+                    <div className="h-14 flex items-center justify-center rounded-lg bg-slate-50 dark:bg-zinc-900/40 text-[10px] text-slate-400 dark:text-zinc-500">
+                        Price history appears after the first minute
+                    </div>
+                );
+            }
+            const lo = Math.min(entry, ...series), hi = Math.max(entry, ...series);
+            const span = hi - lo || hi * 0.001 || 1;
+            const x = (i) => (i / (series.length - 1)) * W;
+            const y = (v) => PAD + (1 - (v - lo) / span) * (H - 2 * PAD);
+            const line = series.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+            const profit = isLong ? mark >= entry : mark <= entry;
+            const color = profit ? '#10b981' : '#ef4444';
+            const gid = `pos-spark-${id}`;
+            const first = series[0], last = series[series.length - 1];
+            return (
+                <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="w-full h-14 block" role="img"
+                     aria-label={`Price since the position opened: ${first} to ${last}, entry ${entry}`}>
+                    <defs>
+                        <linearGradient id={gid} x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stopColor={color} stopOpacity="0.28" />
+                            <stop offset="100%" stopColor={color} stopOpacity="0" />
+                        </linearGradient>
+                    </defs>
+                    <path d={`${line} L${W},${H} L0,${H} Z`} fill={`url(#${gid})`} />
+                    <line x1="0" x2={W} y1={y(entry)} y2={y(entry)} stroke="#94a3b8" strokeOpacity="0.6" strokeDasharray="4 4" vectorEffect="non-scaling-stroke" />
+                    <path d={line} fill="none" stroke={color} strokeWidth="1.6" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+                    <circle cx={x(series.length - 1)} cy={y(last)} r="2.5" fill={color} />
+                </svg>
+            );
+        };
+
         const TabPositions = ({ showToast, prices }) => {
             const { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine, PieChart, Pie, Cell } = window.Recharts;
             const [positions, setPositions] = useState([]);
@@ -3772,6 +3812,19 @@
             const [view, setView] = useState(readStoredView);
             const [trendRange, setTrendRange] = useState('24H');
             const [trend, setTrend] = useState(null);
+            const [sparks, setSparks] = useState({});              // position id -> [[ms, close], ...]
+            useEffect(() => {
+                let stop = false;
+                const load = async () => {
+                    try {
+                        const res = await fetch('http://localhost:8000/api/positions/sparklines');
+                        if (res.ok && !stop) setSparks(await res.json());
+                    } catch (e) { /* API offline: keep the last graphs */ }
+                };
+                load();
+                const t = setInterval(load, 60000);
+                return () => { stop = true; clearInterval(t); };
+            }, []);
             const [menuFor, setMenuFor] = useState(null);          // position id whose ⋮ menu is open
             const [confirmClose, setConfirmClose] = useState(null); // position awaiting market-close confirmation
             const [limitCloseFor, setLimitCloseFor] = useState(null); // position in the limit-close dialog
@@ -4211,6 +4264,7 @@
                             </div>
                             {menu(r)}
                         </div>
+                        {!r.isPending && <PositionSparkline id={r.pos.id} points={sparks[String(r.pos.id)]} entry={r.pos.avg_entry} mark={r.mark} isLong={r.isLong} />}
                         <div className="grid grid-cols-2 gap-x-4 gap-y-2.5 pt-3 border-t border-slate-100 dark:border-zinc-800/80">
                             {kv(r.isPending ? 'Requested price' : 'Entry price', `$${r.pos.avg_entry.toFixed(4)}`)}
                             {kv('Mark price', <div className={`text-sm font-bold number ${r.mark > r.pos.avg_entry ? 'text-emerald-600 dark:text-emerald-400' : r.mark < r.pos.avg_entry ? 'text-red-600 dark:text-red-400' : 'text-slate-900 dark:text-white'}`}>${r.mark.toFixed(4)}</div>)}

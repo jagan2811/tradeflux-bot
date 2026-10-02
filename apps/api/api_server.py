@@ -2661,6 +2661,47 @@ async def get_signal_analytics_coin(
     return await signal_analytics.coin_detail(session, f, limit=max(1, min(limit, 500)), offset=max(0, offset))
 
 
+_SPARKLINE_CACHE: dict = {"at": 0.0, "points": None, "data": None}
+_SPARKLINE_TTL_SECONDS = 30
+
+
+@app.get("/api/positions/sparklines")
+async def get_position_sparklines(
+    session: AsyncSession = Depends(get_db_session),
+    points: int = Query(60, ge=10, le=240),
+):
+    """
+    Each open position's price since it opened, for the performance graph on
+    its card: the stored 1-minute closes in `points` equal time buckets (the
+    last close of each), oldest first, as {position_id: [[epoch_ms, close],
+    ...]}. The card appends the live mark itself. Cached for 30 s -- every
+    open card asks at once.
+    """
+    now_mono = time.monotonic()
+    cache = _SPARKLINE_CACHE
+    if cache["data"] is not None and cache["points"] == points and now_mono - cache["at"] < _SPARKLINE_TTL_SECONDS:
+        return cache["data"]
+    rows = (await session.execute(text("""
+        SELECT p.id, b.bucket, b.close
+        FROM positions p
+        CROSS JOIN LATERAL (
+            SELECT date_bin(make_interval(secs => GREATEST(60, EXTRACT(EPOCH FROM (:now - p.opened_at)) / :points)),
+                            c.timestamp, p.opened_at) AS bucket,
+                   (array_agg(c.close ORDER BY c.timestamp DESC))[1] AS close
+            FROM candlesticks c
+            WHERE c.symbol = p.symbol AND c.interval = '1m' AND c.timestamp >= p.opened_at
+            GROUP BY 1
+        ) b
+        WHERE p.status = 'OPEN'
+        ORDER BY p.id, b.bucket
+    """), {"now": utcnow(), "points": points})).fetchall()
+    data: dict = {}
+    for position_id, bucket, close in rows:
+        data.setdefault(str(position_id), []).append([to_epoch_ms(bucket), float(close)])
+    cache.update(at=now_mono, points=points, data=data)
+    return data
+
+
 # Positions tab trend window -> bucket size (seconds).
 _POSITIONS_TREND_RANGES = {"24H": (timedelta(hours=24), 900), "7D": (timedelta(days=7), 7200)}
 
