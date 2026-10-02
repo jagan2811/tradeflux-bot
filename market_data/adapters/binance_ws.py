@@ -1,7 +1,7 @@
 import asyncio
 import json
 import websockets
-from typing import Callable, Awaitable, Any
+from typing import Callable, Awaitable, Any, Optional
 
 from core.logging import setup_logger
 from core.config.settings import settings
@@ -42,6 +42,14 @@ class BinanceWebSocketAdapter(WebSocketAdapter):
         self.is_running = False
         self._symbols_changed = False
         self._consecutive_failures = 0
+        self._connections = 0
+        # Awaited on every connection after the first, before any message is
+        # read: candles that closed while the socket was down are never
+        # delivered (Binance doesn't replay a stream), so the engine fills
+        # them in from REST first (TradingEngine._backfill_missed_candles).
+        # The new socket buffers live messages meanwhile, and a live candle
+        # already filled in is skipped as a duplicate.
+        self.on_reconnected: Optional[Callable[[], Awaitable[None]]] = None
 
     def _build_stream_url(self) -> str:
         """
@@ -100,6 +108,12 @@ class BinanceWebSocketAdapter(WebSocketAdapter):
                     url, ping_interval=_PING_INTERVAL_SECONDS, ping_timeout=_PING_TIMEOUT_SECONDS
                 ) as ws:
                     logger.info(f"Connected to Binance WS: {url}")
+                    self._connections += 1
+                    if self._connections > 1 and self.on_reconnected is not None:
+                        try:
+                            await self.on_reconnected()
+                        except Exception as e:
+                            logger.error(f"Filling in candles missed during the reconnect failed: {e}")
                     while self.is_running:
                         msg = await ws.recv()
                         self._consecutive_failures = 0

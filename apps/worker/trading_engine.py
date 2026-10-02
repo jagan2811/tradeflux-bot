@@ -1028,6 +1028,54 @@ class TradingEngine:
         await asyncio.gather(*(warm(sym, grp) for sym, grp in by_symbol.items()))
         logger.info(f"[WARM-UP] {warmed}/{sum(len(g) for g in by_symbol.values())} strategies warmed from recent 1m candles.")
 
+    async def _backfill_missed_candles(self) -> None:
+        """
+        Runs when the market-data socket reconnects, before it reads anything
+        (BinanceWebSocketAdapter.on_reconnected): candles that closed while it
+        was down are never delivered, so every strategy's indicators would
+        silently run on history with a gap (#19 in
+        SAFETY_AUDIT_2026-10-02_REVISED.md). Each strategy is fed the closed
+        1m candles newer than its last one, the way _warm_up does -- signals
+        from them are discarded, they're old. A gap longer than
+        _WARMUP_CANDLES minutes is refilled from the newest _WARMUP_CANDLES,
+        more than any strategy's lookback.
+        """
+        by_symbol: Dict[str, List[BaseStrategy]] = {}
+        for strategy in self.active_strategies:
+            if getattr(strategy, "needs_warmup", True) and getattr(strategy, "last_candle_ts", None) is not None:
+                by_symbol.setdefault(strategy.symbol, []).append(strategy)
+        if not by_symbol:
+            return
+
+        semaphore = asyncio.Semaphore(_WARMUP_CONCURRENCY)
+        filled: Dict[str, int] = {}
+        unavailable: List[str] = []
+
+        async def fill(symbol: str, group: List[BaseStrategy]) -> None:
+            async with semaphore:
+                candles = await fetch_closed_klines(symbol, "1m", _WARMUP_CANDLES)
+            if not candles:
+                unavailable.append(symbol)
+                return
+            for strategy in group:
+                missed = [c for c in candles if c.timestamp > strategy.last_candle_ts]
+                if not missed:
+                    continue
+                try:
+                    await strategy.warm_up(missed)
+                    strategy.last_candle_ts = missed[-1].timestamp
+                    filled[symbol] = len(missed)
+                except Exception as e:
+                    logger.error(f"Filling in missed candles failed for bot {strategy.bot_id} ({symbol}): {e}")
+
+        await asyncio.gather(*(fill(symbol, group) for symbol, group in by_symbol.items()))
+        if filled:
+            logger.warning(f"[BACKFILL] Filled in {sum(filled.values())} missed candle(s) on {len(filled)} coin(s) "
+                           f"after the market-data reconnect.")
+        if unavailable:
+            logger.warning(f"[BACKFILL] Couldn't fetch missed candles for {', '.join(sorted(unavailable))} -- "
+                           f"their indicators may skip the reconnect's minutes.")
+
     # ------------------------------------------------------------------
     # MANUAL CLOSE POLLING  (bridges the "Market/Limit Close Position" buttons)
     # ------------------------------------------------------------------
@@ -1756,6 +1804,7 @@ class TradingEngine:
         self._loops.start("dashboard_publisher", self._publish_to_dashboard)  # ← ticks/signals/logs to the dashboard
         self._loops.start("live_price_writer", self._write_live_prices)  # ← live_prices, all coins every 2 s            # ← acts on signals off the market-data socket
 
+        self.ws_adapter.on_reconnected = self._backfill_missed_candles
         await self.ws_adapter.connect(self.handle_message)
 
     async def _on_lock_lapse(self, lapsed: bool) -> None:
