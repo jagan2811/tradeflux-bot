@@ -39,6 +39,7 @@ from scripts.reset_local_state_after_exchange_reset import (
     last_local_activity, wipe_tables,
 )
 from risk import emergency_events
+from risk.position_rules import exit_price_problem
 from execution.brokers.binance_rest import BinanceRestClient
 from market_data.adapters.binance_symbol_validator import is_well_formed_symbol, symbol_exists_on_binance, get_live_price
 from core.ws_manager import manager
@@ -2986,6 +2987,21 @@ async def request_close_position(
         "message": message,
     }
 
+async def _refuse_wrong_side_exit_price(session: AsyncSession, position_id: int, leg: str, new_price: float) -> None:
+    """400 when a new take-profit/stop-loss is on the wrong side of the
+    current price (see exit_price_problem), before the request is queued.
+    With no open position or no fresh price this passes; the trading engine
+    checks again before sending anything."""
+    row = (await session.execute(text(
+        "SELECT symbol, CAST(side AS TEXT) AS side FROM positions WHERE id = :id AND status = 'OPEN'"
+    ), {"id": position_id})).mappings().fetchone()
+    if row is None:
+        return
+    current = await TradingRepository(session).get_live_price(row["symbol"])
+    problem = exit_price_problem(leg, row["side"] == "LONG", new_price, current)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+
 @app.post("/api/positions/{position_id}/take-profit", dependencies=[Depends(verify_api_key)])
 async def request_take_profit_update(
     position_id: int,
@@ -3001,6 +3017,7 @@ async def request_take_profit_update(
     TAKE_PROFIT_MARKET order and replaces it at the new price on Binance
     (or the paper broker, in paper mode).
     """
+    await _refuse_wrong_side_exit_price(session, position_id, "TP", body.take_profit_price)
     repo = TradingRepository(session)
     found = await repo.request_take_profit_update(position_id, new_price=body.take_profit_price)
     if not found:
@@ -3025,6 +3042,7 @@ async def request_stop_loss_update(
     STOP_MARKET order and replaces it at the new price on Binance (or the
     paper broker, in paper mode).
     """
+    await _refuse_wrong_side_exit_price(session, position_id, "SL", body.stop_loss_price)
     repo = TradingRepository(session)
     found = await repo.request_stop_loss_update(position_id, new_price=body.stop_loss_price)
     if not found:

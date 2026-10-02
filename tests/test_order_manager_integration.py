@@ -2757,6 +2757,10 @@ async def test_a_refused_take_profit_edit_is_recorded_once_not_retried(om, db_se
     old_tp_id = f"NXS_EXIT_{snap.id}_TP"
     repo = TradingRepository(db_session)
     await repo.request_take_profit_update(snap.id, new_price=99.0)   # already below the market for a long
+    # With the price known, the engine refuses this itself before sending
+    # (tests/test_exit_price_check.py); without it, Binance's own -2021
+    # refusal is what stops a crossed trigger -- the path tested here.
+    om.mark_prices.pop("BTCUSDT")
     real_place = broker.place_order
     tp_attempts = []
 

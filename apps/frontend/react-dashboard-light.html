@@ -3915,10 +3915,28 @@
                 requestClose(position, parsed);
             };
 
+            // Same rule as risk/position_rules.py exit_price_problem (the API and
+            // the engine check it too): at or past the current price, the new
+            // order would execute at once and close the position.
+            const exitPriceProblem = (leg, position, price) => {
+                const current = prices[position.symbol] || position.mark_price;
+                if (!current) return null;
+                const isLong = position.net_qty > 0;
+                const above = (leg === 'TP') === isLong;
+                if (above ? price > current : price < current) return null;
+                const what = leg === 'TP' ? 'take-profit' : 'stop-loss';
+                return `For a ${isLong ? 'long' : 'short'}, the ${what} must be ${above ? 'above' : 'below'} the current price (${current}). ${price} would close the position right away.`;
+            };
+
             const handleTakeProfitSubmit = async (position) => {
                 const parsed = parseFloat(tpPriceInput);
                 if (!parsed || parsed <= 0) {
                     showToast('Enter a valid take-profit price first.');
+                    return;
+                }
+                const problem = exitPriceProblem('TP', position, parsed);
+                if (problem) {
+                    showToast(problem);
                     return;
                 }
                 try {
@@ -3946,6 +3964,11 @@
                 const parsed = parseFloat(slPriceInput);
                 if (!parsed || parsed <= 0) {
                     showToast('Enter a valid stop-loss price first.');
+                    return;
+                }
+                const problem = exitPriceProblem('SL', position, parsed);
+                if (problem) {
+                    showToast(problem);
                     return;
                 }
                 try {

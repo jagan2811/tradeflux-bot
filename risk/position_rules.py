@@ -86,6 +86,31 @@ def compute_exit_levels(
     return entry * (1 - tp_pct), (entry * (1 + sl_pct)) if stop_loss_enabled else None
 
 
+def exit_price_problem(leg: str, is_long: bool, new_price: float, current_price: Optional[float]) -> Optional[str]:
+    """
+    Why `new_price` can't be a position's new take-profit ("TP") or
+    stop-loss ("SL") right now, or None if it can (or the current price
+    isn't known -- callers decide what that means).
+
+    A take-profit belongs on the profit side of the current price and a
+    stop-loss on the loss side: at or past the price, the order executes at
+    once and closes the position. Binance refuses a crossed STOP_MARKET/
+    TAKE_PROFIT_MARKET trigger itself (-2021), but a limit take-profit has no
+    trigger to refuse -- a long's sell limit typed below the market simply
+    fills, so a typo closed the position instead of moving its target.
+    """
+    if current_price is None or current_price <= 0:
+        return None
+    above = (leg == "TP") == is_long   # a long's take-profit and a short's stop-loss sit above the price
+    if (new_price > current_price) if above else (new_price < current_price):
+        return None
+    what = "take-profit" if leg == "TP" else "stop-loss"
+    return (
+        f"For a {'long' if is_long else 'short'}, the {what} must be {'above' if above else 'below'} "
+        f"the current price ({current_price:.10g}). {new_price:.10g} would close the position right away."
+    )
+
+
 def compute_trailing_stop_update(
     is_long: bool,
     entry_price: float,

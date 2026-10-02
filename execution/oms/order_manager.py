@@ -14,7 +14,7 @@ from core.exceptions import (
 )
 from core.logging import setup_logger, notify
 from core.alerting import send_alert
-from risk.position_rules import compute_exit_levels
+from risk.position_rules import compute_exit_levels, exit_price_problem
 from risk.exposure_rules import btc_weighted_exposure, exposure_cap_allows
 from core.time_utils import trading_day, utcnow, utcfromtimestamp, to_epoch_ms
 from core.models.enums import OrderSide, OrderType, OrderStatus, PositionSide, PositionStatus, ExitReason
@@ -1569,6 +1569,9 @@ class OrderManager:
         are only updated once that's confirmed (_finish_exit_edit), so a
         failed replacement always leaves the old order untouched.
 
+        A price on the wrong side of the market is refused before anything
+        is sent, the same way as a Binance refusal below (_exit_price_problem).
+
         What happens when the replacement doesn't go through depends on
         whether the outcome is known:
           - Binance refused it (REJECTED -- e.g. -2021, price already past
@@ -1639,6 +1642,11 @@ class OrderManager:
                 # earlier attempt whose outcome was unknown, now confirmed) --
                 # finish the edit from it.
                 await self._finish_exit_edit(snap, leg, existing.client_order_id, new_price, price_field, pending_field)
+                return
+
+            problem = self._exit_price_problem(snap, leg, order_type, new_price)
+            if problem:
+                await self._record_exit_edit_failure(snap, leg, new_price, "", pending_field, message=problem)
                 return
 
             if existing is None:
@@ -1720,6 +1728,16 @@ class OrderManager:
         setattr(snap, price_field, new_price)
         logger.info(f"[{leg} UPDATED] pos={snap.id} {snap.symbol} new_{leg}={new_price:.4f}")
 
+    def _exit_price_problem(self, snap: PositionSnapshot, leg: str, order_type: OrderType, new_price: float) -> Optional[str]:
+        """Why new_price can't be sent for this leg now, or None (see
+        exit_price_problem). With no current price, a trigger order still
+        goes out -- Binance refuses a crossed trigger itself -- but a limit
+        take-profit doesn't: nothing would stop it filling at once."""
+        current = self.mark_prices.get(snap.symbol)
+        if current is None and order_type == OrderType.LIMIT:
+            return "The current price isn't known yet, so the take-profit wasn't moved. Try again in a moment."
+        return exit_price_problem(leg, snap.side == PositionSide.LONG.value, new_price, current)
+
     # Plain-language reasons for the Binance codes an edit is most often
     # refused with; anything else shows Binance's own message.
     _EDIT_REFUSAL_MESSAGES = {
@@ -1730,13 +1748,15 @@ class OrderManager:
 
     async def _record_exit_edit_failure(
         self, snap: PositionSnapshot, leg: str, new_price: float, reason: str, pending_field: str,
+        message: Optional[str] = None,
     ) -> None:
-        """Binance refused the edit outright: clear the request and store why
-        on the position for the dashboard. The existing order is untouched."""
+        """The edit was refused -- by Binance (`reason` is its error), or before
+        sending (`message` says why): clear the request and store why on the
+        position for the dashboard. The existing order is untouched."""
         code_match = re.search(r'"code"\s*:\s*(-?\d+)', reason)
         msg_match = re.search(r'"msg"\s*:\s*"([^"]*)"', reason)
         code = int(code_match.group(1)) if code_match else None
-        message = self._EDIT_REFUSAL_MESSAGES.get(code) or (
+        message = message or self._EDIT_REFUSAL_MESSAGES.get(code) or (
             f"Binance refused it: {msg_match.group(1)}" if msg_match else "Binance refused it."
         )
         what = "take-profit" if leg == "TP" else "stop-loss"
@@ -1749,7 +1769,8 @@ class OrderManager:
                 WHERE id = :id
             """), {"leg": leg, "error": json.dumps(error), "now": utcnow(), "id": snap.id})
             await session.commit()
-        logger.warning(f"[{leg} EDIT REFUSED] pos={snap.id} {snap.symbol} -> {new_price}: {message} ({reason[:200]})")
+        detail = f" ({reason[:200]})" if reason else ""
+        logger.warning(f"[{leg} EDIT REFUSED] pos={snap.id} {snap.symbol} -> {new_price}: {message}{detail}")
         notify("WARNING", f"{snap.symbol}: {what} not moved to {new_price:g} -- {message}")
 
     @staticmethod
