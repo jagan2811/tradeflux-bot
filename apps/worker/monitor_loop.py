@@ -2,12 +2,12 @@ import asyncio
 import os
 import time
 from datetime import datetime
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 from sqlalchemy import text
 
 from core.logging import setup_logger, enable_dashboard_notifications
-from core.time_utils import trading_day_start
+from core.time_utils import trading_day_start, utcnow
 from core.config.settings import settings
 from core.healthchecks import PING_EVERY_SECONDS, HealthcheckPinger
 from core.alerting import require_alerts_in_live_mode, send_alert
@@ -62,6 +62,9 @@ class SystemMonitor:
         self._last_check_error: Optional[str] = None
         # The unusable daily-loss-limit value last logged (see _drawdown_limit).
         self._warned_drawdown_setting = _NOTHING_WARNED
+        # emergency event id -> (problem kind, monotonic time of its last
+        # alert), while it needs a human (see _check_emergency_requests).
+        self._emergency_alerts: Dict[int, Tuple[str, float]] = {}
 
     async def _get_equity(self, session) -> float:
         # get_risk_equity prefers the broker's real equity (live mode)
@@ -208,6 +211,53 @@ class SystemMonitor:
         except Exception as e:
             logger.error(f"Error checking stale orders: {e}")
 
+    # The emergency-request watch: how often it looks, and how often it
+    # reminds while a request still needs a human.
+    EMERGENCY_WATCH_SECONDS = 5
+    EMERGENCY_REMIND_SECONDS = 300
+
+    async def _emergency_watch_loop(self):
+        """Its own task, so a slow equity read in the main loop never delays it."""
+        while self.is_running:
+            await self._check_emergency_requests()
+            await asyncio.sleep(self.EMERGENCY_WATCH_SECONDS)
+
+    async def _check_emergency_requests(self) -> None:
+        """
+        Alerts when a stop, close-all or resume request isn't being carried
+        out: the trading engine -- the only process that can -- hasn't picked
+        it up, or it has been running far too long (see
+        emergency_events.request_problem). Once, then a reminder every
+        EMERGENCY_REMIND_SECONDS, and a note once it's moving again.
+        """
+        try:
+            async with AsyncSessionLocal() as session:
+                events = await emergency_events.open_events(session)
+        except Exception as e:
+            logger.error(f"Couldn't check emergency requests: {e}")
+            return
+        now, tick = utcnow(), time.monotonic()
+        flagged = set()
+        for event in events:
+            found = emergency_events.request_problem(event, now)
+            if found is None:
+                continue
+            kind, message = found
+            flagged.add(event["id"])
+            previous = self._emergency_alerts.get(event["id"])
+            if previous is None or previous[0] != kind or tick - previous[1] >= self.EMERGENCY_REMIND_SECONDS:
+                self._emergency_alerts[event["id"]] = (kind, tick)
+                logger.critical(f"[EMERGENCY WATCH] {message}")
+                await send_alert(
+                    "Emergency request not picked up" if kind == "unacknowledged" else "Emergency request stuck",
+                    message,
+                )
+        for event_id in [i for i in self._emergency_alerts if i not in flagged]:
+            del self._emergency_alerts[event_id]
+            logger.warning(f"[EMERGENCY WATCH] Emergency request #{event_id} has been picked up or finished.")
+            await send_alert(f"Emergency request #{event_id} moving again",
+                             f"Emergency request #{event_id} has now been picked up or finished.")
+
     # How often to check whether a scheduled anomaly scan is due. The scan
     # interval itself is dashboard-configurable (system_settings), so it's
     # re-read every tick and a change applies without a restart.
@@ -238,6 +288,7 @@ class SystemMonitor:
         logger.info("Starting System Monitor Loop...")
         asyncio.create_task(heartbeat_loop("monitor_loop", instance_id, lambda: self.is_running, on_lost=self._on_lock_lost))
         asyncio.create_task(self._anomaly_scan_loop())
+        asyncio.create_task(self._emergency_watch_loop())
         if self._healthcheck.enabled:
             asyncio.create_task(self._ping_healthcheck())
         asyncio.create_task(watch_heartbeat(

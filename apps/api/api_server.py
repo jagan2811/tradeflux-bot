@@ -683,6 +683,17 @@ async def health_check(
                 problems.append({"key": "reconcile", "text": f"Orders haven't been reconciled with Binance {when}."})
             problems.extend(health["account_problems"] or [])
 
+        # A stop / close-all / resume the engine isn't carrying out -- shown
+        # whether or not the engine looks up (the monitor alerts on it too).
+        try:
+            now = utcnow()
+            for event in await emergency_events.open_events(session):
+                found = emergency_events.request_problem(event, now)
+                if found is not None:
+                    problems.append({"key": f"emergency_{found[0]}", "text": found[1]})
+        except Exception as e:
+            logger.error(f"Health check failed to read emergency requests: {e}")
+
     return {
         "status":                   "ok" if not problems else "degraded",
         "kill_switch_active":       db_flag,

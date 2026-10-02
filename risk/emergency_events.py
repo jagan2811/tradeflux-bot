@@ -15,7 +15,7 @@ if the engine hasn't processed the request yet (or is offline).
 """
 import json
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy import text
 
@@ -25,6 +25,49 @@ CHANNEL = "emergency"
 HALT, CLOSE_ALL, RESUME = "halt", "close_all", "resume"
 ACTIONS = (HALT, CLOSE_ALL, RESUME)
 OPEN_STATUSES = ("requested", "in_progress")
+
+# Only the trading engine carries requests out, so one it never picks up --
+# the engine down or hung -- would otherwise go unnoticed while a loss limit
+# is breached (#6 in SAFETY_AUDIT_2026-10-02_REVISED.md). The engine's LISTEN
+# wakes it within milliseconds and its poll within 5 s; a close-all gives up
+# after about 3 minutes of retries.
+UNACKNOWLEDGED_AFTER_SECONDS = 15
+STUCK_AFTER_SECONDS = 300
+
+_LABELS = {HALT: "stop", CLOSE_ALL: "close-all", RESUME: "resume"}
+_WHILE_UNPICKED = {
+    HALT: "New entries are still blocked by the database flag, but unfilled entry orders aren't being cancelled.",
+    CLOSE_ALL: "Nothing is being closed. If this is a loss-limit breach, close positions on Binance yourself.",
+    RESUME: "Entries stay blocked until it's picked up.",
+}
+
+
+def request_problem(event: dict, now: datetime) -> Optional[Tuple[str, str]]:
+    """
+    (kind, message) when an open request needs a human -- "unacknowledged":
+    the engine hasn't picked it up within UNACKNOWLEDGED_AFTER_SECONDS;
+    "stuck": picked up but still running after STUCK_AFTER_SECONDS -- else
+    None. Used by the monitor's alerts and the dashboard's health list.
+    """
+    label = _LABELS.get(event["action"], event["action"])
+    if event["status"] == "requested":
+        age = (now - event["created_at"]).total_seconds()
+        if age < UNACKNOWLEDGED_AFTER_SECONDS:
+            return None
+        return "unacknowledged", (
+            f"Emergency {label} request #{event['id']} (from {event['source']}) hasn't been picked up by the "
+            f"trading engine after {age:.0f}s -- it may be down or hung. {_WHILE_UNPICKED.get(event['action'], '')}"
+        ).strip()
+    if event["status"] == "in_progress":
+        started = event.get("acknowledged_at") or event["created_at"]
+        age = (now - started).total_seconds()
+        if age < STUCK_AFTER_SECONDS:
+            return None
+        return "stuck", (
+            f"Emergency {label} request #{event['id']} has been running for {age / 60:.0f} min without finishing. "
+            f"Check the trading engine's log and your positions on Binance."
+        )
+    return None
 
 
 def step(key: str, state: str, text_: str) -> Dict[str, str]:
