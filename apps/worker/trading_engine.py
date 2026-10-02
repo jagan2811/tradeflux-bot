@@ -166,7 +166,24 @@ def build_strategy(row) -> Optional[BaseStrategy]:
     strategy.roster_signature = bot_signature(row)
     strategy.loaded_at = utcnow()
     strategy.warmed = False
+    # Fail closed until the bot's own state has been read: paused until its
+    # bot_status row says otherwise (_apply_bot_statuses), and -- for a
+    # strategy sized from bot_configs -- not traded until those settings have
+    # been read (_load_strategy_config). Both used to start permissive: a
+    # Stopped bot ran, on class-default sizing, until the first polls landed.
+    strategy.is_paused = True
+    strategy.config_loaded = not hasattr(strategy, "refresh_config")
     return strategy
+
+
+async def _load_strategy_config(strategy: BaseStrategy) -> None:
+    """Re-reads a strategy's bot settings. config_loaded becomes True once
+    they've been read for its bot -- a bot with no bot_configs row keeps the
+    class defaults (e.g. Goal Hunter's $10,000 investment_amount), which
+    _process_signal won't trade on."""
+    await strategy.refresh_config()
+    if (getattr(strategy, "config", None) or {}).get("bot_id") == strategy.bot_id:
+        strategy.config_loaded = True
 
 
 async def load_bots_from_db() -> List[BaseStrategy]:
@@ -823,33 +840,27 @@ class TradingEngine:
         """
         while self.is_running:
             try:
-                async with AsyncSessionLocal() as session:
-                    result = await session.execute(
-                        text("SELECT bot_id, status FROM bot_status")
-                    )
-                    rows = result.mappings().fetchall()
-                    for row in rows:
-                        strategy = self._bot_map.get(row["bot_id"])
-                        if strategy is None:
-                            continue
-                        status = row["status"].lower()
-                        if status in ("paused", "stopped"):
-                            if not strategy.is_paused:
-                                logger.info(
-                                    f"[BOT {row['bot_id']}] {strategy.strategy_id} "
-                                    f"({strategy.symbol}) → PAUSED by UI action."
-                                )
-                            strategy.is_paused = True
-                        else:  # running
-                            if strategy.is_paused:
-                                logger.info(
-                                    f"[BOT {row['bot_id']}] {strategy.strategy_id} "
-                                    f"({strategy.symbol}) → RESUMED by UI action."
-                                )
-                            strategy.is_paused = False
+                await self._apply_bot_statuses()
             except Exception as e:
                 logger.error(f"Bot command poll failed: {e}")
             await asyncio.sleep(10)
+
+    async def _apply_bot_statuses(self) -> None:
+        """Sets each loaded strategy's is_paused from its bot_status row. A
+        bot with no row stays as it is -- paused from the moment it's built."""
+        async with AsyncSessionLocal() as session:
+            rows = (await session.execute(text("SELECT bot_id, status FROM bot_status"))).mappings().fetchall()
+        for row in rows:
+            strategy = self._bot_map.get(row["bot_id"])
+            if strategy is None:
+                continue
+            paused = row["status"].lower() in ("paused", "stopped")
+            if paused != strategy.is_paused:
+                logger.info(
+                    f"[BOT {row['bot_id']}] {strategy.strategy_id} ({strategy.symbol}) → "
+                    f"{'PAUSED' if paused else 'RUNNING'} per its status."
+                )
+            strategy.is_paused = paused
 
     # ------------------------------------------------------------------
     # BOT ROSTER RELOAD  (bots created / deleted / edited from the dashboard)
@@ -912,7 +923,7 @@ class TradingEngine:
             strategy.position_store = self.position_store
             if hasattr(strategy, "refresh_config"):
                 try:
-                    await strategy.refresh_config()
+                    await _load_strategy_config(strategy)
                 except Exception as e:
                     logger.error(f"Config load failed for new bot {strategy.bot_id}: {e}")
         # A bot with no bot_status row yet is treated as paused until
@@ -1577,6 +1588,13 @@ class TradingEngine:
         # most concurrently-open positions were sitting at a loss at once.
         # Threshold is live-adjustable from the dashboard's Risk tab -- see
         # _poll_min_signal_confidence.
+        strategy = self._bot_map.get(signal.bot_id)
+        if strategy is not None and not getattr(strategy, "config_loaded", True):
+            reason = "bot settings not loaded yet"
+            logger.warning(f"[SIGNAL SKIPPED] {signal.symbol} {signal.side.value} bot={signal.bot_id}: {reason}")
+            self.signal_recorder.record(signal, "skipped", skip_reason=reason)
+            return
+
         traded = signal.confidence >= self.min_signal_confidence
         skip_reason = None
         if traded and signal.side == OrderSide.SELL and not self.allow_short_positions:
@@ -1642,6 +1660,19 @@ class TradingEngine:
         # Only now, with the ledger loaded: a fill-stream reconnect reconciles
         # at once (anything missed before this point, startup just resolved).
         self.broker.set_resync_handler(self._resync_with_broker)
+        # Before any candle can produce a signal: each bot's real status and
+        # settings (strategies are built paused and unsized -- build_strategy).
+        # A failed read leaves them so; the pollers retry.
+        try:
+            await self._apply_bot_statuses()
+        except Exception as e:
+            logger.error(f"Reading bot statuses at start failed (bots stay paused until the next poll): {e}")
+        for strategy in self.active_strategies:
+            if hasattr(strategy, "refresh_config"):
+                try:
+                    await _load_strategy_config(strategy)
+                except Exception as e:
+                    logger.error(f"Config load failed for bot {strategy.bot_id} at start (not traded until it loads): {e}")
         await self._warm_up(self.active_strategies)
         await self._publish_roster()
 
@@ -1742,7 +1773,7 @@ class TradingEngine:
             for strategy in self.active_strategies:
                 if hasattr(strategy, "refresh_config"):
                     try:
-                        await strategy.refresh_config()
+                        await _load_strategy_config(strategy)
                         if dynamic_sizing_snapshot is not None:
                             await self._apply_dynamic_sizing(strategy, *dynamic_sizing_snapshot)
                     except Exception as e:
