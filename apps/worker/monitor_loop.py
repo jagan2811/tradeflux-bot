@@ -13,6 +13,7 @@ from core.healthchecks import PING_EVERY_SECONDS, HealthcheckPinger
 from core.alerting import require_alerts_in_live_mode, send_alert
 from core.exceptions import ConfigurationError, EquityUnavailableError
 from core.singleton_lock import claim_singleton, heartbeat_loop, watch_heartbeat
+from core.task_supervisor import TaskSupervisor
 from database.connection import AsyncSessionLocal
 from database.repository import TradingRepository
 from execution.brokers.binance_rest import BinanceRestClient
@@ -65,6 +66,9 @@ class SystemMonitor:
         # emergency event id -> (problem kind, monotonic time of its last
         # alert), while it needs a human (see _check_emergency_requests).
         self._emergency_alerts: Dict[int, Tuple[str, float]] = {}
+        # Its background loops, restarted (and alerted on) if one ever ends
+        # while the monitor runs -- see core/task_supervisor.py.
+        self._loops = TaskSupervisor("monitor_loop", lambda: self.is_running)
 
     async def _get_equity(self, session) -> float:
         # get_risk_equity prefers the broker's real equity (live mode)
@@ -210,6 +214,9 @@ class SystemMonitor:
             age = time.monotonic() - self._last_check_ok_at if self._last_check_ok_at is not None else None
             ok = age is not None and age <= PING_EVERY_SECONDS
             reason = None if ok else (self._last_check_error or "the daily loss check hasn't run")
+            down = self._loops.down()
+            if ok and down:
+                ok, reason = False, f"background loops down: {', '.join(down)}"
             await self._healthcheck.ping(ok=ok, reason=reason)
             await asyncio.sleep(PING_EVERY_SECONDS)
 
@@ -309,12 +316,14 @@ class SystemMonitor:
         instance_id = await claim_singleton("monitor_loop")
         self.is_running = True
         logger.info("Starting System Monitor Loop...")
-        asyncio.create_task(heartbeat_loop("monitor_loop", instance_id, lambda: self.is_running, on_lost=self._on_lock_lost))
-        asyncio.create_task(self._anomaly_scan_loop())
-        asyncio.create_task(self._emergency_watch_loop())
+        self._loops.start("heartbeat", lambda: heartbeat_loop(
+            "monitor_loop", instance_id, lambda: self.is_running, on_lost=self._on_lock_lost,
+        ))
+        self._loops.start("anomaly_scan", self._anomaly_scan_loop)
+        self._loops.start("emergency_watch", self._emergency_watch_loop)
         if self._healthcheck.enabled:
-            asyncio.create_task(self._ping_healthcheck())
-        asyncio.create_task(watch_heartbeat(
+            self._loops.start("healthcheck", self._ping_healthcheck)
+        self._loops.start("watch_engine", lambda: watch_heartbeat(
             "trading_engine", lambda: self.is_running,
             consequence="No signals are traded, missing take-profits aren't re-armed and fills aren't reconciled "
                         "until it's running again. Orders already on Binance still work.",

@@ -104,11 +104,14 @@ CHILD_DOWN_SECONDS = 120
 
 
 def engine_problem(uptime: float, candle_age: Optional[float], reconcile_age: Optional[float],
-                   entries_paused: Optional[str] = None, account_block: Optional[str] = None) -> Optional[str]:
+                   entries_paused: Optional[str] = None, account_block: Optional[str] = None,
+                   loops_down: Optional[str] = None) -> Optional[str]:
     """Why the trading engine isn't healthy, or None. Ages in seconds (None
     = never happened since start)."""
     if account_block:
         return f"Binance account setting blocks trading: {account_block}"
+    if loops_down:
+        return f"background loops down: {loops_down}"
     if entries_paused:
         return f"entries paused: {entries_paused}"
     if uptime < STARTUP_GRACE_SECONDS:

@@ -16,6 +16,7 @@ from core.exceptions import ConfigurationError, DataQualityError
 from core.models.events import CandleEvent, SignalEvent
 from core.models.enums import ExitReason, OrderSide
 from core.singleton_lock import claim_singleton, heartbeat_loop, watch_heartbeat
+from core.task_supervisor import TaskSupervisor
 from core.alerting import require_alerts_in_live_mode, send_alert
 
 from database.connection import AsyncSessionLocal
@@ -342,6 +343,9 @@ class TradingEngine:
         self._position_mismatch_streaks: Dict[int, int] = {}
         # Set while _resync_with_broker runs.
         self._resync_running = False
+        # Every background loop start() runs, restarted (and alerted on) if
+        # it ever ends while the engine runs -- see core/task_supervisor.py.
+        self._loops = TaskSupervisor("trading_engine", lambda: self.is_running)
         # symbol -> consecutive position checks it was seen untracked on
         # Binance (see _check_untracked_positions).
         self._untracked_streaks: Dict[str, int] = {}
@@ -600,7 +604,9 @@ class TradingEngine:
                         "instance": self._singleton_instance_id,
                         "connected": user_stream.connected if user_stream is not None else None,
                         "reconciled": self.order_manager.last_broker_reconcile_at,
-                        "problems": json.dumps(self._account_problems + self._risk_settings_problems()),
+                        "problems": json.dumps(
+                            self._account_problems + self._risk_settings_problems() + self._loop_problems()
+                        ),
                         "exposure": json.dumps(await self._exposure_status()),
                         "now": utcnow(),
                     })
@@ -608,6 +614,12 @@ class TradingEngine:
             except Exception as e:
                 logger.debug(f"Engine health publish failed: {e}")
             await asyncio.sleep(5)
+
+    def _loop_problems(self) -> List[dict]:
+        """The dashboard's problem line while a background loop is down
+        (waiting to restart -- see core/task_supervisor.py)."""
+        down = self._loops.down()
+        return [{"key": "loops_down", "text": f"Trading engine loops restarting: {', '.join(down)}."}] if down else []
 
     def _risk_settings_problems(self) -> List[dict]:
         """The dashboard's problem line while entries are refused over the
@@ -682,6 +694,7 @@ class TradingEngine:
                     reconcile_age=(utcnow() - reconciled).total_seconds() if reconciled is not None else None,
                     entries_paused=self.order_manager.entries_paused_reason or self.order_manager.risk_settings_block_reason,
                     account_block=self.order_manager.account_block_reason,
+                    loops_down=", ".join(self._loops.down()) or None,
                 )
                 await self._healthcheck.ping(ok=problem is None, reason=problem)
             except Exception as e:
@@ -1636,7 +1649,7 @@ class TradingEngine:
         # Straight after claiming the lock, before the (slow) startup work:
         # warm-up alone takes 30-60 s, longer than the 30 s after which
         # another instance may claim a lock whose heartbeat went quiet.
-        asyncio.create_task(heartbeat_loop(
+        self._loops.start("heartbeat", lambda: heartbeat_loop(
             "trading_engine", self._singleton_instance_id, lambda: self.is_running,
             on_lost=self._on_lock_lost, on_lapse=self._on_lock_lapse,
         ))
@@ -1676,38 +1689,38 @@ class TradingEngine:
         await self._warm_up(self.active_strategies)
         await self._publish_roster()
 
-        asyncio.create_task(self._poll_position_reconciliation())
-        asyncio.create_task(self.aggregator.run_periodic_flush())
-        asyncio.create_task(self._sync_strategy_configs())
-        asyncio.create_task(self._emergency_loop())            # ← emergency stop / close-all / resume requests
-        asyncio.create_task(self._publish_engine_health())
-        asyncio.create_task(self._poll_account_modes())
-        asyncio.create_task(watch_heartbeat(
+        self._loops.start("poll_position_reconciliation", self._poll_position_reconciliation)
+        self._loops.start("candle_flush", self.aggregator.run_periodic_flush)
+        self._loops.start("sync_strategy_configs", self._sync_strategy_configs)
+        self._loops.start("emergency_loop", self._emergency_loop)            # ← emergency stop / close-all / resume requests
+        self._loops.start("publish_engine_health", self._publish_engine_health)
+        self._loops.start("poll_account_modes", self._poll_account_modes)
+        self._loops.start("watch_monitor", lambda: watch_heartbeat(
             "monitor_loop", lambda: self.is_running,
             consequence="The daily loss limit isn't being checked, and its close-all can't trigger, until it's running again.",
         ))
-        asyncio.create_task(self._poll_allow_short_positions())  # ← bridges the Risk tab's short-positions toggle
-        asyncio.create_task(self._poll_dynamic_sizing())      # ← bridges the Risk tab's dynamic-sizing toggle
-        asyncio.create_task(self._poll_min_signal_confidence())  # ← bridges the Risk tab's confidence slider
-        asyncio.create_task(self._poll_risk_limits())         # ← bridges the Risk tab's position/margin controls
-        asyncio.create_task(self._poll_order_execution())     # ← bridges the Risk tab's order types and exposure cap
-        asyncio.create_task(self._periodic_limit_entry_expiry())  # ← cancels limit entries past their timeout
+        self._loops.start("poll_allow_short_positions", self._poll_allow_short_positions)  # ← bridges the Risk tab's short-positions toggle
+        self._loops.start("poll_dynamic_sizing", self._poll_dynamic_sizing)      # ← bridges the Risk tab's dynamic-sizing toggle
+        self._loops.start("poll_min_signal_confidence", self._poll_min_signal_confidence)  # ← bridges the Risk tab's confidence slider
+        self._loops.start("poll_risk_limits", self._poll_risk_limits)         # ← bridges the Risk tab's position/margin controls
+        self._loops.start("poll_order_execution", self._poll_order_execution)     # ← bridges the Risk tab's order types and exposure cap
+        self._loops.start("periodic_limit_entry_expiry", self._periodic_limit_entry_expiry)  # ← cancels limit entries past their timeout
         if self._healthcheck.enabled:
-            asyncio.create_task(self._ping_healthcheck())     # ← outside-in uptime check (healthchecks.io)
-        asyncio.create_task(self._poll_bot_commands())       # ← bridges UI bot actions
-        asyncio.create_task(self._poll_bot_roster())         # ← picks up bots created/deleted/edited in the dashboard
-        asyncio.create_task(self._poll_manual_close_requests())  # ← bridges the "Market Close Position" button
-        asyncio.create_task(self._poll_take_profit_update_requests())  # ← bridges the "Edit Take Profit" action
-        asyncio.create_task(self._poll_stop_loss_update_requests())  # ← bridges the "Edit Stop Loss" action
-        asyncio.create_task(self._poll_position_timeouts())      # ← force-closes past a bot's max_hold_minutes
-        asyncio.create_task(self._poll_trailing_stops())      # ← ratchets SL tighter once a bot's trailing stop is armed
-        asyncio.create_task(self._periodic_reconciliation())
-        asyncio.create_task(self._periodic_broker_reconciliation())  # ← bidirectional broker-vs-DB order sweep
-        asyncio.create_task(self._poll_funding_fees())        # ← persists real funding-fee settlements for equity
-        asyncio.create_task(self._periodic_naked_position_guard())  # ← re-arms a missing SL/TP leg (D11)
-        asyncio.create_task(self._poll_custom_watchlist())   # ← bridges dashboard-added watchlist coins
-        asyncio.create_task(self.signal_recorder.run())       # ← stores signals for Signal Analytics
-        asyncio.create_task(self._signal_worker())            # ← acts on signals off the market-data socket
+            self._loops.start("ping_healthcheck", self._ping_healthcheck)     # ← outside-in uptime check (healthchecks.io)
+        self._loops.start("poll_bot_commands", self._poll_bot_commands)       # ← bridges UI bot actions
+        self._loops.start("poll_bot_roster", self._poll_bot_roster)         # ← picks up bots created/deleted/edited in the dashboard
+        self._loops.start("poll_manual_close_requests", self._poll_manual_close_requests)  # ← bridges the "Market Close Position" button
+        self._loops.start("poll_take_profit_update_requests", self._poll_take_profit_update_requests)  # ← bridges the "Edit Take Profit" action
+        self._loops.start("poll_stop_loss_update_requests", self._poll_stop_loss_update_requests)  # ← bridges the "Edit Stop Loss" action
+        self._loops.start("poll_position_timeouts", self._poll_position_timeouts)      # ← force-closes past a bot's max_hold_minutes
+        self._loops.start("poll_trailing_stops", self._poll_trailing_stops)      # ← ratchets SL tighter once a bot's trailing stop is armed
+        self._loops.start("periodic_reconciliation", self._periodic_reconciliation)
+        self._loops.start("periodic_broker_reconciliation", self._periodic_broker_reconciliation)  # ← bidirectional broker-vs-DB order sweep
+        self._loops.start("poll_funding_fees", self._poll_funding_fees)        # ← persists real funding-fee settlements for equity
+        self._loops.start("periodic_naked_position_guard", self._periodic_naked_position_guard)  # ← re-arms a missing SL/TP leg (D11)
+        self._loops.start("poll_custom_watchlist", self._poll_custom_watchlist)   # ← bridges dashboard-added watchlist coins
+        self._loops.start("signal_recorder", self.signal_recorder.run)       # ← stores signals for Signal Analytics
+        self._loops.start("signal_worker", self._signal_worker)            # ← acts on signals off the market-data socket
 
         await self.ws_adapter.connect(self.handle_message)
 
