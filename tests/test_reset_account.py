@@ -110,3 +110,167 @@ async def test_funding_poll_never_resumes_before_the_last_reset(db_session):
         else:
             await db_session.execute(text("UPDATE system_settings SET value = :v WHERE key = :k"), {"k": key, "v": original})
         await db_session.commit()
+
+
+# --- Reset Account can't re-base the loss limit or lose history (N2 in
+# SAFETY_AUDIT_2026-10-02_REVISED.md) ------------------------------------------------
+
+import httpx
+from sqlalchemy import text
+
+from core.models.enums import OrderSide, OrderStatus, OrderType, PositionSide, PositionStatus
+from core.time_utils import trading_day
+from database.repository import TradingRepository
+
+
+@pytest.mark.parametrize("mode, testnet, refused", [
+    ("live", False, True), ("live", True, False), ("paper", False, False),
+])
+def test_reset_account_is_refused_on_a_real_account(monkeypatch, mode, testnet, refused):
+    monkeypatch.setattr(reset.settings, "TRADING_MODE", mode)
+    monkeypatch.setattr(reset.settings, "BINANCE_TESTNET", testnet)
+    assert (reset.wipe_refusal() is not None) == refused
+
+
+async def test_only_a_recorded_balance_reset_counts_on_the_demo_account(live, monkeypatch):
+    monkeypatch.setattr(reset.settings, "BINANCE_TESTNET", True)
+    assert await reset.balance_was_reset(LAST_TRADE) is False
+    assert await reset.balance_was_reset(None) is False
+    live.transfers = [{"time": to_epoch_ms(datetime(2026, 9, 27, 7, 51, 5)), "income": "5000"}]
+    assert await reset.balance_was_reset(LAST_TRADE) is True
+
+    monkeypatch.setattr(reset.settings, "BINANCE_TESTNET", False)
+    assert await reset.balance_was_reset(LAST_TRADE) is False, "never on a real account"
+
+
+async def test_paper_mode_clearing_the_ledger_is_the_balance_reset(monkeypatch):
+    monkeypatch.setattr(reset.settings, "TRADING_MODE", "paper")
+    assert await reset.balance_was_reset(None) is True
+
+
+@pytest.fixture
+async def today_baseline(db_session):
+    """Sets today's loss baseline for a test (returns a reader); restores it after."""
+    repo = TradingRepository(db_session)
+    before = (await db_session.execute(text(
+        "SELECT starting_equity FROM daily_equity_snapshots WHERE trading_day = :d"), {"d": trading_day()})).scalar()
+    await repo.reset_daily_baseline(12345.0)
+
+    async def read():
+        db_session.expire_all()
+        return (await db_session.execute(text(
+            "SELECT starting_equity FROM daily_equity_snapshots WHERE trading_day = :d"), {"d": trading_day()})).scalar()
+
+    yield read
+    if before is None:
+        await db_session.execute(text("DELETE FROM daily_equity_snapshots WHERE trading_day = :d"), {"d": trading_day()})
+        await db_session.commit()
+    else:
+        await repo.reset_daily_baseline(before)
+
+
+async def _some_history(db_session):
+    repo = TradingRepository(db_session)
+    position = await repo.create_position({
+        "bot_id": 996, "strategy_id": "TEST_STRAT", "symbol": "RESETTESTUSDT", "side": PositionSide.LONG,
+        "size": 1.0, "avg_entry_price": 100.0, "status": PositionStatus.CLOSED,
+    })
+    await repo.create_pending_order({
+        "client_order_id": f"RESET_TEST_{position.id}", "bot_id": 996, "strategy_id": "TEST_STRAT",
+        "symbol": "RESETTESTUSDT", "side": OrderSide.BUY, "order_type": OrderType.MARKET,
+        "status": OrderStatus.FILLED, "price": 100.0, "quantity": 1.0, "position_id": position.id,
+    })
+    return position.id
+
+
+async def _archived(db_session, source_table, position_id):
+    key = "id" if source_table == "positions" else "position_id"
+    return (await db_session.execute(text(
+        f"SELECT COUNT(*) FROM ledger_archive WHERE source_table = :t AND (row->>'{key}')::int = :id"
+    ), {"t": source_table, "id": position_id})).scalar()
+
+
+async def test_clearing_archives_the_history_and_keeps_the_loss_baseline(db_session, today_baseline):
+    position_id = await _some_history(db_session)
+
+    await reset.archive_and_clear_ledger()
+
+    assert await _archived(db_session, "positions", position_id) == 1
+    assert await _archived(db_session, "order_executions", position_id) == 1
+    assert (await db_session.execute(text("SELECT COUNT(*) FROM positions"))).scalar() == 0
+    assert await today_baseline() == 12345.0, "clearing history never moves today's baseline"
+
+
+async def test_the_baseline_moves_only_after_a_balance_reset(db_session, today_baseline, monkeypatch):
+    await _some_history(db_session)
+    monkeypatch.setattr(reset, "balance_was_reset", _returns(True))
+    assert await reset.rebase_after_balance_reset(None) is None, "not while the ledger still has history"
+
+    await reset.archive_and_clear_ledger()
+    monkeypatch.setattr(reset, "balance_was_reset", _returns(False))
+    assert await reset.rebase_after_balance_reset(None) is None
+    assert await today_baseline() == 12345.0
+
+    monkeypatch.setattr(reset, "balance_was_reset", _returns(True))
+    equity = await reset.rebase_after_balance_reset(None)
+    assert equity is not None and await today_baseline() == pytest.approx(equity)
+
+
+def _returns(value):
+    async def answer(_since):
+        return value
+    return answer
+
+
+@pytest.fixture
+async def api(monkeypatch):
+    from apps.api import api_server
+    monkeypatch.setattr(api_server.settings, "INTERNAL_API_KEY", "test-key")
+    monkeypatch.setattr(api_server, "kill_switch_is_active", _returns_async(True))
+    monkeypatch.setattr(api_server, "check_exchange_clear", _returns_async((True, 0, 0)))
+    transport = httpx.ASGITransport(app=api_server.app, client=("127.0.0.1", 50000))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}) as c:
+        yield c
+
+
+def _returns_async(value):
+    async def answer(*_args):
+        return value
+    return answer
+
+
+async def test_the_api_refuses_reset_account_on_a_real_account(api, db_session, monkeypatch):
+    monkeypatch.setattr(reset.settings, "TRADING_MODE", "live")
+    monkeypatch.setattr(reset.settings, "BINANCE_TESTNET", False)
+    position_id = await _some_history(db_session)
+
+    response = await api.post("/api/system/reset-account/wipe", json={"confirm": "RESET"})
+
+    assert response.status_code == 409 and "demo account only" in response.json()["detail"]
+    assert await _archived(db_session, "positions", position_id) == 0
+    assert (await db_session.execute(text("SELECT COUNT(*) FROM positions WHERE id = :id"), {"id": position_id})).scalar() == 1
+    await db_session.execute(text("DELETE FROM order_executions WHERE bot_id = 996"))
+    await db_session.execute(text("DELETE FROM positions WHERE bot_id = 996"))
+    await db_session.commit()
+
+
+async def test_the_api_wipe_keeps_the_baseline_without_a_balance_reset(api, db_session, today_baseline, monkeypatch):
+    monkeypatch.setattr(reset, "balance_was_reset", _returns(False))
+    position_id = await _some_history(db_session)
+
+    response = await api.post("/api/system/reset-account/wipe", json={"confirm": "RESET"})
+
+    body = response.json()
+    assert response.status_code == 200 and body["baseline_rebased"] is False
+    assert "still counts from today's starting balance" in body["message"]
+    assert await _archived(db_session, "positions", position_id) == 1
+    assert await today_baseline() == 12345.0
+
+
+async def test_resume_rebases_before_its_loss_check_after_a_balance_reset(api, db_session, today_baseline, monkeypatch):
+    await reset.archive_and_clear_ledger()
+    monkeypatch.setattr(reset, "balance_was_reset", _returns(True))
+
+    await api.post("/api/emergency-reset")           # refused here (no engine running), but after the re-base
+
+    assert await today_baseline() != 12345.0

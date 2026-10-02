@@ -35,8 +35,8 @@ from analytics.positions_trend import bucket_ends, build_positions_trend, change
 from analytics import signal_analytics
 from monitoring import anomaly_scanner
 from scripts.reset_local_state_after_exchange_reset import (
-    check_exchange_clear, exchange_balance_state, get_table_counts, kill_switch_is_active,
-    last_local_activity, wipe_tables,
+    archive_and_clear_ledger, check_exchange_clear, exchange_balance_state, get_table_counts, kill_switch_is_active,
+    ledger_start, rebase_after_balance_reset, wipe_refusal,
 )
 from risk import emergency_events
 from risk.limits import RISK_SETTING_BOUNDS
@@ -3282,24 +3282,14 @@ async def emergency_status(checks: bool = False, session: AsyncSession = Depends
     }
 
 
-async def _rebase_fresh_account_baseline() -> Optional[float]:
-    """Sets today's drawdown baseline to the current real equity, but only
-    while the local ledger is empty (a just-reset account). Returns the new
-    baseline, or None when it was left alone."""
+async def _rebase_after_balance_reset(since) -> Optional[float]:
+    """Today's loss baseline set to the current equity if the balance itself
+    was reset after `since` and the ledger is empty (see
+    rebase_after_balance_reset); None when it was left alone."""
     try:
-        async with AsyncSessionLocal() as session:
-            has_history = (await session.execute(text(
-                "SELECT EXISTS (SELECT 1 FROM positions) OR EXISTS (SELECT 1 FROM order_executions)"
-            ))).scalar()
-            if has_history:
-                return None
-            cfg = get_current_settings()
-            repo = TradingRepository(session)
-            equity = await repo.get_risk_equity(_rest_client if cfg.TRADING_MODE == "live" else None, cfg.INITIAL_PAPER_BALANCE)
-            await repo.reset_daily_baseline(equity)
-            return equity
+        return await rebase_after_balance_reset(since)
     except Exception as e:
-        logger.error(f"Could not re-base the daily baseline for a fresh account: {e}")
+        logger.error(f"Could not re-base the daily baseline after a balance reset: {e}")
         return None
 
 
@@ -3311,15 +3301,15 @@ async def reset_emergency_stop(
 ):
     """Allows new entries again -- only when every resume check passes. Bots stay Stopped."""
     logger.warning("Resume trading requested via API.")
+    # The balance may have been reset on Binance after a Reset Account wipe:
+    # if so (and only then), today's loss is measured from the new balance --
+    # before the loss check, which would otherwise compare it with the old one.
+    await _rebase_after_balance_reset(await ledger_start())
     checks = await _resume_checks(session)
     if not all(c["ok"] for c in checks):
         raise HTTPException(status_code=409, detail={
             "message": "Trading can't resume yet.", "checks": checks,
         })
-    # A freshly reset account (empty ledger) may have had its balance reset
-    # on Binance after the wipe -- re-base today's baseline before trading
-    # resumes. Never after real trading: see reset_daily_baseline.
-    await _rebase_fresh_account_baseline()
     try:
         event_id = await emergency_events.request_action(session, emergency_events.RESUME, "dashboard")
     except Exception as e:
@@ -3586,9 +3576,12 @@ async def reset_account_status(
 ):
     active = await kill_switch_is_active()
     is_clear, open_positions, open_orders = await _exchange_clear_or_503()
-    since = await last_local_activity()
+    # The same reference point the wipe re-bases from (the last trade, or
+    # else the last wipe), so "reset detected" here means the baseline moves.
+    since = await ledger_start()
     balance = await exchange_balance_state(since)
     return {
+        "wipe_refusal":       wipe_refusal(),
         "kill_switch_active": active,
         "exchange_clear":     is_clear,
         "open_positions":     open_positions,
@@ -3616,6 +3609,10 @@ async def reset_account_wipe(
     if payload.confirm.strip().upper() != "RESET":
         raise HTTPException(status_code=400, detail="Type RESET (case-insensitive) to confirm.")
 
+    refusal = wipe_refusal()
+    if refusal:
+        raise HTTPException(status_code=409, detail=refusal)
+
     if not await kill_switch_is_active():
         raise HTTPException(
             status_code=409,
@@ -3636,15 +3633,22 @@ async def reset_account_wipe(
         )
 
     counts_before = await get_table_counts()
-    await wipe_tables()
-    logger.critical("Reset Account: local position/order/equity-snapshot state wiped via dashboard, matching an exchange reset.")
-    # Start today's drawdown baseline from the balance as it is now, rather
-    # than whatever the monitor loop happens to snapshot next.
-    await _rebase_fresh_account_baseline()
+    since = await ledger_start()          # read before the history it comes from is cleared
+    await archive_and_clear_ledger()
+    logger.critical("Reset Account: local order/position/funding history archived and cleared via dashboard, matching an exchange reset.")
+    # Today's loss is measured from the reset balance only if the balance
+    # really was reset; clearing history alone never moves the baseline.
+    baseline = await _rebase_after_balance_reset(since)
+    baseline_note = (
+        f"Today's loss limit now counts from the reset balance, ${baseline:,.2f}." if baseline is not None
+        else "Today's loss limit still counts from today's starting balance: no balance reset was found on Binance."
+    )
     return {
         "status":  "reset_complete",
         "cleared": counts_before,
-        "message": "Local trade history cleared. Kill switch is still ACTIVE — resume trading from the dashboard when ready.",
+        "baseline_rebased": baseline is not None,
+        "message": f"Local trade history cleared (a copy is archived). {baseline_note} "
+                   f"Kill switch is still ACTIVE — resume trading from the dashboard when ready.",
     }
 
 

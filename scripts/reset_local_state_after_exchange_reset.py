@@ -1,12 +1,23 @@
 """
-Clears the bot's local position/order/equity-snapshot state to match a
-Binance testnet "Reset Account" or "Reset Asset" action. Resetting on
-Binance wipes balances, positions, and orders on the exchange side only
--- it never touches this bot's own database, so afterward the DB would
-keep describing positions/orders that no longer exist on the exchange
-(a permanent, unrecoverable ledger mismatch) unless it's cleared too.
+Clears the bot's local order/position/funding history to match a Binance
+demo "Reset Account" or "Reset Asset" action. Resetting on Binance wipes
+balances, positions, and orders on the exchange side only -- it never
+touches this bot's own database, so afterward the DB would keep describing
+positions/orders that no longer exist on the exchange (a permanent,
+unrecoverable ledger mismatch) unless it's cleared too.
+
+What it never does (N2 in SAFETY_AUDIT_2026-10-02_REVISED.md):
+  - run on a real (mainnet) account -- there is no balance reset there,
+    and a real account's history is never cleared;
+  - delete anything outright: every cleared row is copied to
+    ledger_archive first;
+  - move today's loss baseline unless the balance itself was reset
+    (balance_was_reset). It used to delete the baseline, so after hitting
+    the daily loss limit, closing everything and resetting, the limit
+    could be spent a second time the same day.
 
 Safety, in order:
+  0. Refuses on a mainnet account (wipe_refusal).
   1. Refuses to run unless the emergency stop is already ACTIVE (the
      dashboard's "Close all positions", or POST /api/emergency/close-all
      first) -- close-all closes every open position and cancels what's
@@ -23,8 +34,9 @@ Safety, in order:
 Leaves the kill switch ACTIVE when done -- reset it from the dashboard
 once you're ready to resume trading on the freshly-reset account.
 
-The functions below (kill_switch_is_active, check_exchange_clear,
-get_table_counts, wipe_tables) are also imported directly by
+The functions below (wipe_refusal, kill_switch_is_active,
+check_exchange_clear, get_table_counts, archive_and_clear_ledger,
+rebase_after_balance_reset) are also imported directly by
 apps/api/api_server.py's /api/system/reset-account-* endpoints, which
 give the dashboard's "Reset Account" button the same guided flow this
 CLI's main() walks through by hand -- one implementation of the actual
@@ -47,7 +59,17 @@ from database.connection import AsyncSessionLocal
 
 logger = setup_logger("ResetLocalState")
 
-TABLES_TO_CLEAR = ("order_executions", "positions", "daily_equity_snapshots", "funding_fee_events")
+# Archived to ledger_archive, then cleared. daily_equity_snapshots is not
+# among them: today's loss baseline only moves after a real balance reset.
+TABLES_TO_CLEAR = ("order_executions", "positions", "funding_fee_events")
+
+
+def wipe_refusal() -> Optional[str]:
+    """Why Reset Account can't run in this configuration, or None."""
+    if settings.TRADING_MODE == "live" and not settings.BINANCE_TESTNET:
+        return ("Reset Account is for the Binance demo account only. This is a real account: there's no "
+                "balance reset, and its trade history is never cleared.")
+    return None
 
 
 async def kill_switch_is_active() -> bool:
@@ -88,6 +110,68 @@ async def last_local_activity():
     empty -- the reference point for "has the balance been reset since?"."""
     async with AsyncSessionLocal() as session:
         return (await session.execute(text("SELECT MAX(updated_at) FROM order_executions"))).scalar()
+
+
+async def ledger_start():
+    """Where the current ledger's history starts, for "reset since?": its
+    last order update, or else the last Reset Account wipe (None if neither)."""
+    last = await last_local_activity()
+    if last is not None:
+        return last
+    from core.time_utils import utcfromtimestamp
+    async with AsyncSessionLocal() as session:
+        wiped_at = (await session.execute(text(
+            "SELECT value FROM system_settings WHERE key = 'ledger_reset_at'"
+        ))).scalar()
+    return utcfromtimestamp(float(wiped_at)) if wiped_at else None
+
+
+async def balance_was_reset(since) -> bool:
+    """
+    Whether the account balance itself was reset after `since`, so today's
+    loss baseline may start over. Paper mode: yes -- the local ledger is the
+    balance, so clearing it is the reset. Binance demo: only when Binance
+    recorded a balance reset (TRANSFER income) after `since`. A real
+    account: never.
+    """
+    if settings.TRADING_MODE != "live":
+        return True
+    if not settings.BINANCE_TESTNET or since is None:
+        return False
+    return bool((await exchange_balance_state(since))["reset_detected"])
+
+
+async def rebase_after_balance_reset(since) -> Optional[float]:
+    """
+    Sets today's loss baseline to the current equity -- only while the local
+    ledger is empty and the balance was reset after `since`
+    (balance_was_reset). Returns the new baseline, or None when it was left
+    alone. Clearing history alone never moves it: re-basing after real
+    losses would let the daily loss limit be spent twice in one day.
+    """
+    if not await balance_was_reset(since):
+        return None
+    from database.repository import TradingRepository
+
+    async with AsyncSessionLocal() as session:
+        has_history = (await session.execute(text(
+            "SELECT EXISTS (SELECT 1 FROM positions) OR EXISTS (SELECT 1 FROM order_executions)"
+        ))).scalar()
+        if has_history:
+            return None
+        client = None
+        if settings.TRADING_MODE == "live":
+            from execution.brokers.binance_rest import BinanceRestClient
+            client = BinanceRestClient()
+            await client.start()
+        try:
+            repo = TradingRepository(session)
+            equity = await repo.get_risk_equity(client, settings.INITIAL_PAPER_BALANCE)
+            await repo.reset_daily_baseline(equity)
+        finally:
+            if client is not None:
+                await client.stop()
+    return equity
 
 
 async def exchange_balance_state(since=None) -> Dict:
@@ -139,9 +223,18 @@ async def get_table_counts() -> Dict[str, int]:
         return counts
 
 
-async def wipe_tables() -> None:
+async def archive_and_clear_ledger() -> None:
+    """Copies every row of TABLES_TO_CLEAR to ledger_archive, then clears
+    them -- one transaction, so nothing is cleared without its copy."""
+    from core.time_utils import utcnow
+
+    now = utcnow()
     async with AsyncSessionLocal() as session:
         for table in TABLES_TO_CLEAR:
+            await session.execute(text(f"""
+                INSERT INTO ledger_archive (archived_at, source_table, row)
+                SELECT :now, '{table}', to_jsonb(t) FROM {table} t
+            """), {"now": now})
             await session.execute(text(f"DELETE FROM {table}"))
         # Marks where the fresh ledger starts, so the funding poller doesn't
         # re-import the old account's funding history into the emptied table
@@ -152,12 +245,17 @@ async def wipe_tables() -> None:
         """), {"now": time.time()})
         await session.commit()
     logger.critical(
-        "Local position/order/equity-snapshot state cleared to match an exchange reset. "
+        "Local order/position/funding history archived and cleared to match an exchange reset. "
         "Kill switch is still ACTIVE -- reset it from the dashboard when ready to resume trading."
     )
 
 
 async def main() -> None:
+    refusal = wipe_refusal()
+    if refusal:
+        print(f"Refusing to run: {refusal}")
+        sys.exit(1)
+
     if not await kill_switch_is_active():
         print(
             "Refusing to run: the emergency kill switch is not active.\n"
@@ -178,7 +276,7 @@ async def main() -> None:
         sys.exit(1)
 
     counts = await get_table_counts()
-    print("\nAbout to permanently delete local state to match the exchange reset:")
+    print("\nAbout to clear local history to match the exchange reset (a copy is kept in ledger_archive):")
     for table in TABLES_TO_CLEAR:
         print(f"  {table}: {counts[table]} row(s)")
     print("bot_configs (leverage/SL/TP/investment settings) and watchlist_symbols are left untouched.")
@@ -187,8 +285,12 @@ async def main() -> None:
         print("Aborted -- no changes made.")
         return
 
-    await wipe_tables()
-    print("\nDone. Kill switch left ACTIVE -- reset it from the dashboard when ready to resume trading.")
+    since = await ledger_start()
+    await archive_and_clear_ledger()
+    baseline = await rebase_after_balance_reset(since)
+    print("\nDone." + (f" Today's loss baseline set to the reset balance, ${baseline:,.2f}." if baseline is not None
+                       else " Today's loss baseline is unchanged: no balance reset was found."))
+    print("Kill switch left ACTIVE -- reset it from the dashboard when ready to resume trading.")
 
 
 if __name__ == "__main__":
