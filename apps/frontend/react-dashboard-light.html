@@ -6297,7 +6297,7 @@
             <div className={`flex rounded-lg border border-slate-200 dark:border-zinc-700 overflow-hidden ${className}`} role="radiogroup">
                 {options.map(o => (
                     <button key={o.value} type="button" role="radio" aria-checked={value === o.value} onClick={() => onChange(o.value)}
-                            className={`flex-1 px-2 py-1.5 text-xs font-bold transition-colors ${value === o.value
+                            className={`flex-1 px-2 py-1.5 text-xs font-bold whitespace-nowrap transition-colors ${value === o.value
                                 ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400'
                                 : 'text-slate-500 dark:text-zinc-400 hover:bg-slate-50 dark:hover:bg-zinc-800'}`}>{o.label}</button>
                 ))}
@@ -6315,17 +6315,20 @@
             </label>
         );
 
-        const BtSection = ({ title, right, open, onToggle, children }) => (
+        const BtSection = ({ title, subtitle, right, open, onToggle, children }) => (
             <div className="panel rounded-2xl">
                 <button type="button" onClick={onToggle} aria-expanded={open}
                         className="w-full flex items-center justify-between gap-3 px-5 py-3.5 text-left">
-                    <span className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
-                        <svg className={`w-4 h-4 text-slate-400 transition-transform ${open ? '' : '-rotate-90'}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7"/></svg>
-                        {title}
+                    <span className="flex items-center gap-2 min-w-0">
+                        <svg className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${open ? '' : '-rotate-90'}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7"/></svg>
+                        <span className="min-w-0">
+                            <span className="block text-sm font-bold text-slate-900 dark:text-white">{title}</span>
+                            {subtitle && <span className="block text-[11px] text-slate-400 dark:text-zinc-500 truncate">{subtitle}</span>}
+                        </span>
                     </span>
                     {right}
                 </button>
-                {open && <div className="px-5 pb-5 space-y-3">{children}</div>}
+                {open && <div className="px-5 pb-5 space-y-3.5">{children}</div>}
             </div>
         );
 
@@ -6529,32 +6532,9 @@
             );
         };
 
-        const BtRecentRuns = ({ runs, onOpen }) => (
-            <div className="panel rounded-2xl p-5">
-                <div className="text-sm font-bold text-slate-900 dark:text-white mb-3">Recent runs</div>
-                {!runs.length ? <div className="text-xs text-slate-400">No backtests yet. Configure one and press Run backtest.</div> : (
-                    <div className="divide-y divide-slate-100 dark:divide-zinc-800">
-                        {runs.slice(0, 6).map(r => (
-                            <button key={r.id} type="button" onClick={() => onOpen(r.id)} className="w-full text-left py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50/60 dark:hover:bg-zinc-800/40 -mx-2 px-2 rounded-lg">
-                                <div className="min-w-0">
-                                    <div className="text-sm font-bold text-slate-800 dark:text-zinc-100 truncate">#{r.id} {r.name}</div>
-                                    <div className="text-[11px] text-slate-400 dark:text-zinc-500">
-                                        {r.status === 'completed' ? `${(r.trades || 0).toLocaleString()} trades · ${btFmtDay(r.finished_at)}` : r.status}
-                                    </div>
-                                </div>
-                                {r.return_pct != null
-                                    ? <span className={`text-sm font-black number ${pnlTone(r.return_pct)}`}>{fmtSignedPct(r.return_pct)}</span>
-                                    : <BtStatus status={r.status} />}
-                            </button>
-                        ))}
-                    </div>
-                )}
-            </div>
-        );
-
         // --- Configuration ---
-        const BtConfigForm = ({ draft, setDraft, strategies, coins, showToast, onQueued }) => {
-            const [open, setOpen] = useState({ market: true, capital: true, risk: true, params: false, more: false });
+        const BtConfigForm = ({ draft, setDraft, strategies, coins, showToast, onQueued, runCard = null }) => {
+            const [open, setOpen] = useState({ market: true, capital: true, risk: true, params: false, advanced: false, extra: false });
             const [avail, setAvail] = useState(null);
             const [checking, setChecking] = useState(false);
             const [download, setDownload] = useState(null);
@@ -6565,6 +6545,7 @@
             const [saveName, setSaveName] = useState('');
             const [saved, setSaved] = useState(() => btStore.get(_BT_SAVED_KEY, []));
             const [showLoad, setShowLoad] = useState(false);
+            const [showSave, setShowSave] = useState(false);
             const c = draft.config;
             const strategy = strategies.find(s => s.id === c.strategy_id);
             const errors = btValidate(draft, strategy);
@@ -6682,27 +6663,67 @@
             const liveNotional = c.max_aggregate_notional_pct * c.initial_equity / Math.max(1, c.max_concurrent_positions) * c.leverage;
             const sizingLabel = { fixed_notional: 'Position value', fixed_margin: 'Margin per trade', percent_equity: 'Share of free margin', risk_per_trade: 'Equity at risk per trade' }[c.sizing_mode];
             const sizingUnit = ['percent_equity', 'risk_per_trade'].includes(c.sizing_mode) ? '%' : null;
+            // Margin and position value of one trade at the start, for the helper line.
+            const perTrade = (() => {
+                const lev = c.leverage || 1, v = c.sizing_value || 0;
+                if (c.sizing_mode === 'live') return { notional: liveNotional, margin: liveNotional / lev };
+                if (c.sizing_mode === 'fixed_notional') return { notional: v, margin: v / lev };
+                if (c.sizing_mode === 'fixed_margin') return { notional: v * lev, margin: v };
+                if (c.sizing_mode === 'percent_equity') return { notional: c.initial_equity * v / 100 * lev, margin: c.initial_equity * v / 100 };
+                return null;
+            })();
+            const spanDays = (btMinuteMs(draft.end) - btMinuteMs(draft.start)) / _DAY_MS;
+            const ddPct = +(c.max_daily_drawdown_pct * 100).toFixed(2);
+            const entryOrder = c.entry_order || 'market', tpOrder = c.take_profit_order || 'market';
+            const advancedSummary = [
+                `fees ${c.fee_pct}%`, `slippage ${c.entry_slippage_pct}/${c.exit_slippage_pct}%`,
+                entryOrder === 'limit' ? 'limit entries' : null, tpOrder === 'limit' ? 'limit take-profits' : null,
+                c.max_btc_exposure_pct != null ? `BTC cap ${c.max_btc_exposure_pct}%` : null,
+                c.btc_drop_pause_pct != null ? `BTC-drop pause ${c.btc_drop_pause_pct}%` : null,
+                c.allow_shorts ? 'shorts on' : null,
+            ].filter(Boolean).join(' · ');
+            const extraOn = [c.max_daily_loss_usd != null ? 'max daily loss' : null, c.max_hold_minutes != null ? 'max holding time' : null].filter(Boolean);
+            const riskSummary = [
+                `TP ${c.take_profit_mode === 'fixed' ? `${c.take_profit_pct}%` : c.take_profit_mode}`,
+                `SL ${c.stop_loss_mode === 'fixed' ? `${c.stop_loss_pct}%` : c.stop_loss_mode}${c.trailing_stop ? ' + trailing' : ''}`,
+                c.daily_drawdown_enabled ? `daily limit ${ddPct}% → ${c.drawdown_policy === 'close_all' ? 'close all' : 'hold'}` : 'no daily limit',
+                ...extraOn,
+            ].join(' · ');
+            const tfLabel = c.timeframe === '1m' ? '1m' : c.timeframe;
+            const subhead = 'text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-zinc-500';
+            const box = 'rounded-xl border border-slate-200 dark:border-zinc-800 p-3.5 space-y-3';
+            const linkBtn = 'w-full flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-zinc-800 px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-zinc-800/50';
+            const chevron = (isOpen) => <svg className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 9l-7 7-7-7"/></svg>;
+            const dim = (on) => on ? '' : 'opacity-50 pointer-events-none select-none';
 
             return (
                 <div className="space-y-4">
-                    <BtSection title="Strategy and market" open={open.market} onToggle={() => toggle('market')}
+                    <BtSection title="Strategy and market" subtitle="Pick a strategy, its coins and the history to replay" open={open.market} onToggle={() => toggle('market')}
                                right={strategy && <span className={`text-[11px] font-bold ${strategy.fast_path && !c.use_strategy_code ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}>
                                    {strategy.fast_path && !c.use_strategy_code ? 'fast path' : "runs the strategy's own code"}{estimate != null ? ` · ~${btFmtSeconds(estimate)}` : ''}</span>}>
-                        <BtField label="Strategy" htmlFor="bt-strategy">
-                            <ThemedSelect value={c.strategy_id} onChange={v => setC({ strategy_id: v, strategy_params: {} })} className="w-full text-sm"
-                                          options={strategies.map(s => ({ value: s.id, label: s.name }))} />
-                            {strategy && <div className="text-[11px] text-slate-400 dark:text-zinc-500 mt-1 line-clamp-2">{strategy.description}</div>}
-                        </BtField>
-                        <button type="button" onClick={() => toggle('params')} className="text-xs font-bold text-slate-600 dark:text-zinc-300 hover:underline">
-                            {open.params ? '▾' : '▸'} {strategy ? strategy.params.length : 0} parameters · {Object.keys(c.strategy_params).length ? 'edited' : 'defaults'}
-                        </button>
-                        {open.params && <BtParams strategy={strategy} values={c.strategy_params} errors={shown} onChange={v => setC({ strategy_params: v })} />}
-                        <BtField label="Coins" error={shown.symbols}>
+                        <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)] gap-3 items-start">
+                            <BtField label="Strategy" htmlFor="bt-strategy">
+                                <ThemedSelect value={c.strategy_id} onChange={v => setC({ strategy_id: v, strategy_params: {} })} className="w-full text-sm"
+                                              options={strategies.map(s => ({ value: s.id, label: s.name }))} />
+                                {strategy && <div className="text-[11px] text-slate-400 dark:text-zinc-500 mt-1 line-clamp-2" title={strategy.description}>{strategy.description}</div>}
+                            </BtField>
+                            <div className="md:pt-[18px]">
+                                <button type="button" onClick={() => toggle('params')} aria-expanded={open.params} className={linkBtn}>
+                                    <span className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-zinc-200">
+                                        <svg className="w-4 h-4 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M10.3 4.3c.4-1.7 2.9-1.7 3.4 0a1.7 1.7 0 002.6 1.1c1.5-.9 3.3.8 2.4 2.4a1.7 1.7 0 001 2.5c1.8.5 1.8 2.9 0 3.4a1.7 1.7 0 00-1 2.6c.9 1.5-.9 3.3-2.4 2.4a1.7 1.7 0 00-2.6 1c-.5 1.8-2.9 1.8-3.4 0a1.7 1.7 0 00-2.5-1c-1.6.9-3.3-.9-2.4-2.4a1.7 1.7 0 00-1.1-2.6c-1.7-.5-1.7-2.9 0-3.4a1.7 1.7 0 001.1-2.5c-.9-1.6.8-3.3 2.4-2.4a1.7 1.7 0 002.5-1.1z"/><circle cx="12" cy="12" r="3"/></svg>
+                                        {strategy ? strategy.params.length : 0} parameters · {Object.keys(c.strategy_params).length ? `${Object.keys(c.strategy_params).length} edited` : 'defaults'}
+                                    </span>
+                                    {chevron(open.params)}
+                                </button>
+                            </div>
+                        </div>
+                        {open.params && <div className={box}><BtParams strategy={strategy} values={c.strategy_params} errors={shown} onChange={v => setC({ strategy_params: v })} /></div>}
+                        <BtField label={`Coins (${draft.symbols.length} selected)`} error={shown.symbols}>
                             <BtCoinPicker value={draft.symbols} onChange={v => setDraft(d => ({ ...d, symbols: v, skip_missing: false }))}
                                           botCoins={coins ? coins.bot_coins : []}
                                           cachedCoins={coins ? coins.cached[draft.source].map(x => x.symbol) : []} />
                         </BtField>
-                        <div className="grid grid-cols-2 gap-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,2.2fr)] gap-3 items-start">
                             <BtField label="Timeframe">
                                 <ThemedSelect value={c.timeframe} onChange={v => setC({ timeframe: v })} className="w-full text-sm"
                                               options={_BT_TIMEFRAMES.map(t => ({ value: t, label: t === '1m' ? '1m · as live' : t }))} />
@@ -6711,46 +6732,58 @@
                                 <BtSeg value={draft.source} onChange={v => setDraft(d => ({ ...d, source: v }))}
                                        options={[{ value: 'mainnet', label: 'Real market' }, { value: 'demo', label: 'Demo' }]} />
                             </BtField>
+                            <div className="sm:col-span-2 lg:col-span-1">
+                                <BtField label="Period (UTC) · end time not included" error={shown.period}>
+                                    <div className="flex items-center gap-2">
+                                        <input id="bt-start" type="datetime-local" step="60" aria-label="Start date and time (UTC)" value={draft.start} max={draft.end || undefined}
+                                               onChange={e => setDraft(d => ({ ...d, start: e.target.value }))} className={`${_btInput} min-w-0`} />
+                                        <span className="text-slate-400 shrink-0" aria-hidden="true">→</span>
+                                        <input id="bt-end" type="datetime-local" step="60" aria-label="End date and time (UTC)" value={draft.end} min={draft.start || undefined}
+                                               onChange={e => setDraft(d => ({ ...d, end: e.target.value }))} className={`${_btInput} min-w-0`} />
+                                    </div>
+                                    <div className="flex gap-1.5 mt-1.5" role="group" aria-label="Quick periods">
+                                        {[['1M', 30], ['3M', 91], ['6M', 182], ['1Y', 365]].map(([label, days]) => {
+                                            const on = Math.abs(spanDays - days) < 1e-6;
+                                            return (
+                                                <button key={label} type="button" onClick={() => preset(days)} aria-pressed={on}
+                                                        className={`px-2.5 py-0.5 rounded-md border text-[11px] font-bold transition-colors ${on ? 'border-emerald-400 bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400' : 'border-slate-200 dark:border-zinc-700 text-slate-500 dark:text-zinc-400 hover:border-emerald-400'}`}>{label}</button>
+                                            );
+                                        })}
+                                    </div>
+                                </BtField>
+                            </div>
                         </div>
-                        <BtField label="Period (UTC) · from the start time up to, not including, the end time" error={shown.period}>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                <input id="bt-start" type="datetime-local" step="60" aria-label="Start date and time (UTC)" value={draft.start} max={draft.end || undefined}
-                                       onChange={e => setDraft(d => ({ ...d, start: e.target.value }))} className={_btInput} />
-                                <input id="bt-end" type="datetime-local" step="60" aria-label="End date and time (UTC)" value={draft.end} min={draft.start || undefined}
-                                       onChange={e => setDraft(d => ({ ...d, end: e.target.value }))} className={_btInput} />
-                            </div>
-                            <div className="flex gap-1.5 mt-1.5">
-                                {[['1M', 30], ['3M', 91], ['6M', 182], ['1Y', 365]].map(([label, days]) => (
-                                    <button key={label} type="button" onClick={() => preset(days)}
-                                            className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-zinc-700 text-[11px] font-bold text-slate-500 dark:text-zinc-400 hover:border-emerald-400">{label}</button>
-                                ))}
-                            </div>
-                        </BtField>
                         <BtDataStatus draft={draft} avail={avail} checking={checking} download={download} onDownload={startDownload}
                                       onSkip={() => setDraft(d => ({ ...d, skip_missing: !d.skip_missing }))} />
                     </BtSection>
 
-                    <BtSection title="Capital and sizing" open={open.capital} onToggle={() => toggle('capital')}>
-                        <div className="grid grid-cols-2 gap-3">
+                    <BtSection title="Capital and position sizing" subtitle="Your starting capital, leverage and how each trade is sized" open={open.capital} onToggle={() => toggle('capital')}>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.6fr)] gap-3 items-start">
                             <BtField label="Initial investment" htmlFor="bt-equity" error={shown.initial_equity}>
                                 <BtNumber id="bt-equity" prefix="$" value={c.initial_equity} min={1} onChange={v => setC({ initial_equity: v })} />
                             </BtField>
                             <BtField label="Leverage" htmlFor="bt-leverage" error={shown.leverage}>
                                 <BtNumber id="bt-leverage" suffix="x" value={c.leverage} min={1} max={125} step={1} onChange={v => setC({ leverage: v })} />
                             </BtField>
+                            <div className="sm:col-span-2 xl:col-span-1">
+                                <BtField label="Position sizing" error={shown.sizing_mode}>
+                                    <BtSeg value={c.sizing_mode} onChange={v => setC({ sizing_mode: v })} options={_BT_SIZING} />
+                                </BtField>
+                            </div>
                         </div>
-                        <BtField label="Position size" error={shown.sizing_mode}
-                                 hint={c.sizing_mode === 'live' ? `Live: ${(c.max_aggregate_notional_pct * 100).toFixed(1)}% margin budget ÷ ${c.max_concurrent_positions} slots × ${c.leverage}x = ${fmtUsd2(liveNotional)} per trade at the start` : null}>
-                            <BtSeg value={c.sizing_mode} onChange={v => setC({ sizing_mode: v })} options={_BT_SIZING} />
-                        </BtField>
-                        {c.sizing_mode !== 'live' && (
-                            <BtField label={sizingLabel} htmlFor="bt-sizing" error={shown.sizing_value}
-                                     hint={c.sizing_mode === 'risk_per_trade' ? 'Sized so hitting the stop loses this share of equity.' : null}>
-                                <BtNumber id="bt-sizing" value={c.sizing_value} prefix={sizingUnit ? null : '$'} suffix={sizingUnit} min={0}
-                                          onChange={v => setC({ sizing_value: v })} />
-                            </BtField>
-                        )}
-                        <div className="grid grid-cols-2 gap-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-start">
+                            {c.sizing_mode === 'live' ? (
+                                <BtField label="Per trade (live sizing)">
+                                    <div className={`${_btInput} text-slate-500 dark:text-zinc-400 truncate`} title={`${(c.max_aggregate_notional_pct * 100).toFixed(1)}% margin budget ÷ ${c.max_concurrent_positions} slots × ${c.leverage}x`}>
+                                        {fmtUsd2(liveNotional)} position
+                                    </div>
+                                </BtField>
+                            ) : (
+                                <BtField label={sizingLabel} htmlFor="bt-sizing" error={shown.sizing_value}>
+                                    <BtNumber id="bt-sizing" value={c.sizing_value} prefix={sizingUnit ? null : '$'} suffix={sizingUnit} min={0}
+                                              onChange={v => setC({ sizing_value: v })} />
+                                </BtField>
+                            )}
                             <BtField label="Max concurrent positions" htmlFor="bt-maxpos" error={shown.max_concurrent_positions}>
                                 <BtNumber id="bt-maxpos" value={c.max_concurrent_positions} step={1} min={1} onChange={v => setC({ max_concurrent_positions: v })} />
                             </BtField>
@@ -6758,58 +6791,128 @@
                                 <BtNumber id="bt-conf" value={c.min_confidence} step={0.01} min={0} max={1} onChange={v => setC({ min_confidence: v })} />
                             </BtField>
                         </div>
-                        <button type="button" onClick={() => toggle('more')} className="text-xs font-bold text-slate-600 dark:text-zinc-300 hover:underline">
-                            {open.more ? '▾' : '▸'} Fees {c.fee_pct}% · slippage in {c.entry_slippage_pct}% / out {c.exit_slippage_pct}% · shorts {c.allow_shorts ? 'on' : 'off'}
+                        <div className="flex items-start gap-2 rounded-lg bg-slate-50 dark:bg-zinc-800/40 px-3 py-2 text-[11px] text-slate-600 dark:text-zinc-300 number">
+                            <svg className="w-4 h-4 text-slate-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2" strokeWidth="2"/><path strokeLinecap="round" strokeWidth="2" d="M9 7h6M9 11h1m4 0h1M9 15h1m4 0h1"/></svg>
+                            {perTrade ? (
+                                <span>Margin per trade <strong>{fmtUsd2(perTrade.margin)}</strong> · position <strong>{fmtUsd2(perTrade.notional)}</strong> at {c.leverage}x
+                                    {c.sizing_mode === 'live' ? ` · ${(c.max_aggregate_notional_pct * 100).toFixed(1)}% margin budget ÷ ${c.max_concurrent_positions} slots` : ''}
+                                    {c.sizing_mode === 'percent_equity' ? ' · at the start; it follows free margin after' : ''}</span>
+                            ) : (
+                                <span>Each trade risks <strong>{fmtUsd2(c.initial_equity * (c.sizing_value || 0) / 100)}</strong> ({c.sizing_value || 0}% of equity) if its stop is hit; the size follows the stop distance.</span>
+                            )}
+                        </div>
+
+                        <button type="button" onClick={() => toggle('advanced')} aria-expanded={open.advanced} className={linkBtn}>
+                            <span className="min-w-0">
+                                <span className="block text-xs font-bold text-slate-700 dark:text-zinc-200">Advanced execution settings</span>
+                                <span className="block text-[11px] text-slate-400 dark:text-zinc-500 truncate">{advancedSummary}</span>
+                            </span>
+                            {chevron(open.advanced)}
                         </button>
-                        {open.more && (
-                            <div className="space-y-3 rounded-xl bg-slate-50 dark:bg-zinc-800/40 p-3">
-                                <div className="grid grid-cols-3 gap-3">
-                                    <BtField label="Fee per side" htmlFor="bt-fee" hint="Every order is a market (taker) order">
-                                        <BtNumber id="bt-fee" suffix="%" value={c.fee_pct} step={0.005} min={0} onChange={v => setC({ fee_pct: v })} />
-                                    </BtField>
-                                    <BtField label="Entry slippage" htmlFor="bt-slip-in" hint="Live average 0.11%">
-                                        <BtNumber id="bt-slip-in" suffix="%" value={c.entry_slippage_pct} step={0.01} min={0} onChange={v => setC({ entry_slippage_pct: v })} />
-                                    </BtField>
-                                    <BtField label="Exit slippage" htmlFor="bt-slip-out" hint="Live average 0.14%">
-                                        <BtNumber id="bt-slip-out" suffix="%" value={c.exit_slippage_pct} step={0.01} min={0} onChange={v => setC({ exit_slippage_pct: v })} />
-                                    </BtField>
+                        {open.advanced && (
+                            <div className="space-y-3">
+                                <div className={box}>
+                                    <div className={subhead}>Costs</div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                        <BtField label="Taker fee per side" htmlFor="bt-fee" hint="Market orders; live 0.04%">
+                                            <BtNumber id="bt-fee" suffix="%" value={c.fee_pct} step={0.005} min={0} onChange={v => setC({ fee_pct: v })} />
+                                        </BtField>
+                                        <BtField label="Entry slippage" htmlFor="bt-slip-in" hint="Live average 0.11%">
+                                            <BtNumber id="bt-slip-in" suffix="%" value={c.entry_slippage_pct} step={0.01} min={0} onChange={v => setC({ entry_slippage_pct: v })} />
+                                        </BtField>
+                                        <BtField label="Exit slippage" htmlFor="bt-slip-out" hint="Live average 0.14%">
+                                            <BtNumber id="bt-slip-out" suffix="%" value={c.exit_slippage_pct} step={0.01} min={0} onChange={v => setC({ exit_slippage_pct: v })} />
+                                        </BtField>
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                                        <BtField label="Margin budget" htmlFor="bt-budget"
+                                                 hint={`Positions together up to ${(c.max_aggregate_notional_pct * (c.reference_leverage || 20) * 100).toFixed(0)}% of equity (budget × 20x, as live)`}>
+                                            <BtNumber id="bt-budget" suffix="% of equity" value={+(c.max_aggregate_notional_pct * 100).toFixed(3)} step={0.5} min={0.1}
+                                                      onChange={v => setC({ max_aggregate_notional_pct: v == null ? null : v / 100 })} />
+                                        </BtField>
+                                        <div className="pb-1"><BtToggle id="bt-shorts" label="Allow short positions" checked={c.allow_shorts} onChange={v => setC({ allow_shorts: v })} /></div>
+                                    </div>
                                 </div>
-                                <BtField label="Margin budget" htmlFor="bt-budget"
-                                         hint={`All positions together up to ${(c.max_aggregate_notional_pct * (c.reference_leverage || 20) * 100).toFixed(0)}% of equity (budget × 20x, as live)`}>
-                                    <BtNumber id="bt-budget" suffix="% of equity" value={+(c.max_aggregate_notional_pct * 100).toFixed(3)} step={0.5} min={0.1}
-                                              onChange={v => setC({ max_aggregate_notional_pct: v == null ? null : v / 100 })} />
-                                </BtField>
-                                <BtToggle id="bt-shorts" label="Allow short positions" checked={c.allow_shorts} onChange={v => setC({ allow_shorts: v })} />
+                                <div className={box}>
+                                    <div className={subhead}>Order types</div>
+                                    <BtToggle id="bt-limit-entry" label="Limit entries (fill at the signal price or better)" checked={entryOrder === 'limit'}
+                                              onChange={v => setC({ entry_order: v ? 'limit' : 'market' })} />
+                                    <div className={`grid grid-cols-1 sm:grid-cols-2 gap-3 ${dim(entryOrder === 'limit')}`} aria-disabled={entryOrder !== 'limit'}>
+                                        <BtField label="Cancel if not filled within" htmlFor="bt-limit-timeout">
+                                            <BtNumber id="bt-limit-timeout" suffix="min" value={c.limit_timeout_minutes ?? 5} step={1} min={1} max={1440} onChange={v => setC({ limit_timeout_minutes: v })} />
+                                        </BtField>
+                                        <BtField label="Limit below the signal price by" htmlFor="bt-limit-offset">
+                                            <BtNumber id="bt-limit-offset" suffix="%" value={c.limit_offset_pct ?? 0} step={0.01} min={0} onChange={v => setC({ limit_offset_pct: v })} />
+                                        </BtField>
+                                    </div>
+                                    <BtToggle id="bt-limit-tp" label="Limit take-profits (fill at the exact target)" checked={tpOrder === 'limit'}
+                                              onChange={v => setC({ take_profit_order: v ? 'limit' : 'market' })} />
+                                    <div className={`grid grid-cols-1 sm:grid-cols-2 gap-3 ${dim(entryOrder === 'limit' || tpOrder === 'limit')}`}>
+                                        <BtField label="Maker fee" htmlFor="bt-maker-fee" hint="Charged on limit fills">
+                                            <BtNumber id="bt-maker-fee" suffix="%" value={c.maker_fee_pct ?? 0.02} step={0.005} onChange={v => setC({ maker_fee_pct: v })} />
+                                        </BtField>
+                                        <div className="sm:pt-5"><BtToggle id="bt-limit-touch" label="Count a touch as a fill" checked={!!c.limit_fill_on_touch} onChange={v => setC({ limit_fill_on_touch: v })} /></div>
+                                    </div>
+                                </div>
+                                <div className={box}>
+                                    <div className={subhead}>Correlated exposure</div>
+                                    <BtToggle id="bt-btc-cap" label="Cap BTC-weighted exposure" checked={c.max_btc_exposure_pct != null}
+                                              onChange={v => setC({ max_btc_exposure_pct: v ? 25 : null })} />
+                                    {c.max_btc_exposure_pct != null && (
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                            <BtField label="Cap" htmlFor="bt-btc-cap-pct" hint="Size × beta to BTC, % of the day's starting equity">
+                                                <BtNumber id="bt-btc-cap-pct" suffix="% of equity" value={c.max_btc_exposure_pct} step={5} min={1} onChange={v => setC({ max_btc_exposure_pct: v })} />
+                                            </BtField>
+                                            <BtField label="Beta measured over" htmlFor="bt-beta-days">
+                                                <BtNumber id="bt-beta-days" suffix="days" value={+((c.beta_lookback_hours ?? 720) / 24).toFixed(1)} step={1} min={1} max={365}
+                                                          onChange={v => setC({ beta_lookback_hours: v == null ? null : Math.round(v * 24) })} />
+                                            </BtField>
+                                        </div>
+                                    )}
+                                    <BtToggle id="bt-btc-pause" label="Pause new longs after a BTC drop" checked={c.btc_drop_pause_pct != null}
+                                              onChange={v => setC({ btc_drop_pause_pct: v ? 2 : null })} />
+                                    {c.btc_drop_pause_pct != null && (
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                            <BtField label="When BTC falls by" htmlFor="bt-btc-drop">
+                                                <BtNumber id="bt-btc-drop" suffix="%" value={c.btc_drop_pause_pct} step={0.5} min={0.1} onChange={v => setC({ btc_drop_pause_pct: v })} />
+                                            </BtField>
+                                            <BtField label="Within" htmlFor="bt-btc-window">
+                                                <BtNumber id="bt-btc-window" suffix="min" value={c.btc_drop_window_minutes ?? 60} step={5} min={1} max={1440} onChange={v => setC({ btc_drop_window_minutes: v })} />
+                                            </BtField>
+                                        </div>
+                                    )}
+                                </div>
                             </div>
                         )}
                     </BtSection>
 
-                    <BtSection title="Risk management" open={open.risk} onToggle={() => toggle('risk')}>
-                        <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,11rem)] gap-3 items-center">
-                            <span className="text-sm text-slate-700 dark:text-zinc-200">Take-profit</span>
-                            <BtSeg value={c.take_profit_mode} onChange={v => setC({ take_profit_mode: v })}
-                                   options={[{ value: 'strategy', label: 'Strategy' }, { value: 'fixed', label: 'Fixed' }, { value: 'off', label: 'Off' }]} />
-                        </div>
-                        {c.take_profit_mode === 'fixed' && (
-                            <div className="pl-4"><BtField label="Take-profit distance" htmlFor="bt-tp" error={shown.take_profit_pct}>
-                                <BtNumber id="bt-tp" suffix="% of price" value={c.take_profit_pct} step={0.1} min={0} onChange={v => setC({ take_profit_pct: v })} />
-                            </BtField></div>
-                        )}
-                        <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,11rem)] gap-3 items-center">
-                            <span className="text-sm text-slate-700 dark:text-zinc-200">Stop-loss</span>
-                            <BtSeg value={c.stop_loss_mode} onChange={v => setC({ stop_loss_mode: v, ...(v === 'off' ? { trailing_stop: false } : {}) })}
-                                   options={[{ value: 'off', label: 'Off' }, { value: 'strategy', label: 'Strategy' }, { value: 'fixed', label: 'Fixed' }]} />
-                        </div>
-                        {c.stop_loss_mode === 'fixed' && (
-                            <div className="pl-4"><BtField label="Stop distance" htmlFor="bt-sl" error={shown.stop_loss_pct}>
-                                <BtNumber id="bt-sl" suffix="% of price" value={c.stop_loss_pct} step={0.1} min={0} onChange={v => setC({ stop_loss_pct: v })} />
-                            </BtField></div>
-                        )}
-                        {c.stop_loss_mode === 'strategy' && <div className="pl-4 text-[11px] text-slate-400 dark:text-zinc-500">The strategy's own stop, or {c.stop_loss_pct}% if it doesn't set one.</div>}
-                        {c.stop_loss_mode !== 'off' && (
-                            <div className="pl-4 space-y-2">
-                                <BtToggle id="bt-trailing" label="Trailing stop" checked={c.trailing_stop} onChange={v => setC({ trailing_stop: v })} />
-                                {c.trailing_stop && (
+                    <BtSection title="Risk management" subtitle="How positions exit and what happens on a bad day" open={open.risk} onToggle={() => toggle('risk')}>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
+                            <div className={box}>
+                                <div className={subhead}>Exit management</div>
+                                <div className="grid grid-cols-[minmax(0,6rem)_minmax(0,1fr)] gap-x-3 gap-y-2.5 items-center">
+                                    <span className="text-sm text-slate-700 dark:text-zinc-200">Take-profit</span>
+                                    <BtSeg value={c.take_profit_mode} onChange={v => setC({ take_profit_mode: v })}
+                                           options={[{ value: 'strategy', label: 'Strategy' }, { value: 'fixed', label: 'Fixed' }, { value: 'off', label: 'Off' }]} />
+                                    {c.take_profit_mode === 'fixed' && <>
+                                        <span></span>
+                                        <BtNumber id="bt-tp" suffix="% of price" value={c.take_profit_pct} step={0.1} min={0} error={shown.take_profit_pct} onChange={v => setC({ take_profit_pct: v })} />
+                                    </>}
+                                    <span className="text-sm text-slate-700 dark:text-zinc-200">Stop-loss</span>
+                                    <BtSeg value={c.stop_loss_mode} onChange={v => setC({ stop_loss_mode: v, ...(v === 'off' ? { trailing_stop: false } : {}) })}
+                                           options={[{ value: 'off', label: 'Off' }, { value: 'strategy', label: 'Strategy' }, { value: 'fixed', label: 'Fixed' }]} />
+                                    {c.stop_loss_mode === 'fixed' && <>
+                                        <span></span>
+                                        <BtNumber id="bt-sl" suffix="% of price" value={c.stop_loss_pct} step={0.1} min={0} error={shown.stop_loss_pct} onChange={v => setC({ stop_loss_pct: v })} />
+                                    </>}
+                                </div>
+                                {(shown.take_profit_pct || shown.stop_loss_pct) && <div className="text-[11px] text-red-600 dark:text-red-400">{shown.take_profit_pct || shown.stop_loss_pct}</div>}
+                                {c.stop_loss_mode === 'strategy' && <div className="text-[11px] text-slate-400 dark:text-zinc-500">The strategy's own stop, or {c.stop_loss_pct}% if it doesn't set one.</div>}
+                                <div className={dim(c.stop_loss_mode !== 'off')} aria-disabled={c.stop_loss_mode === 'off'}>
+                                    <BtToggle id="bt-trailing" label="Trailing stop" checked={c.trailing_stop} onChange={v => setC({ trailing_stop: v })} />
+                                </div>
+                                {c.stop_loss_mode === 'off' && <div className="text-[11px] text-slate-400 dark:text-zinc-500">A trailing stop needs the stop-loss on.</div>}
+                                {c.trailing_stop && c.stop_loss_mode !== 'off' && (
                                     <div className="grid grid-cols-2 gap-3">
                                         <BtField label="Starts after a gain of" htmlFor="bt-trail-act">
                                             <BtNumber id="bt-trail-act" suffix="%" value={c.trailing_activation_pct} step={0.1} min={0} onChange={v => setC({ trailing_activation_pct: v })} />
@@ -6819,96 +6922,346 @@
                                         </BtField>
                                     </div>
                                 )}
+                                {shown.trailing_stop && <div className="text-[11px] text-red-600 dark:text-red-400">{shown.trailing_stop}</div>}
                             </div>
-                        )}
-                        {shown.trailing_stop && <div className="text-[11px] text-red-600 dark:text-red-400">{shown.trailing_stop}</div>}
-                        <div className="border-t border-slate-100 dark:border-zinc-800 pt-3 space-y-2">
-                            <BtToggle id="bt-dd" label="Daily drawdown protection" checked={c.daily_drawdown_enabled} onChange={v => setC({ daily_drawdown_enabled: v })} />
-                            {c.daily_drawdown_enabled && (
-                                <div className="pl-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
-                                    <BtField label="Limit" htmlFor="bt-dd-pct" error={shown.max_daily_drawdown_pct}>
-                                        <BtNumber id="bt-dd-pct" suffix="%" value={+(c.max_daily_drawdown_pct * 100).toFixed(2)} step={0.5} min={0.1}
+
+                            <div className={box}>
+                                <div className="flex items-center justify-between gap-3">
+                                    <div className={subhead}>Daily risk protection</div>
+                                    <BtToggle id="bt-dd" label={<span className="sr-only">Daily drawdown protection</span>} checked={c.daily_drawdown_enabled} onChange={v => setC({ daily_drawdown_enabled: v })} />
+                                </div>
+                                <div className={`space-y-2.5 ${dim(c.daily_drawdown_enabled)}`} aria-disabled={!c.daily_drawdown_enabled}>
+                                    <div className="grid grid-cols-[minmax(0,6rem)_minmax(0,1fr)] gap-x-3 gap-y-2.5 items-center">
+                                        <span className="text-sm text-slate-700 dark:text-zinc-200">Limit</span>
+                                        <BtNumber id="bt-dd-pct" suffix="% of equity" value={ddPct} step={0.5} min={0.1} error={shown.max_daily_drawdown_pct}
                                                   onChange={v => setC({ max_daily_drawdown_pct: v == null ? null : v / 100 })} />
-                                    </BtField>
-                                    <BtField label="Measured from">
+                                        <span className="text-sm text-slate-700 dark:text-zinc-200">Measured from</span>
                                         <BtSeg value={c.drawdown_basis} onChange={v => setC({ drawdown_basis: v })}
                                                options={[{ value: 'day_start', label: 'Day start' }, { value: 'day_peak', label: 'Day peak' }]} />
-                                    </BtField>
-                                    <BtField label="When hit">
+                                        <span className="text-sm text-slate-700 dark:text-zinc-200">When reached</span>
                                         <BtSeg value={c.drawdown_policy} onChange={v => setC({ drawdown_policy: v })}
                                                options={[{ value: 'close_all', label: 'Close all' }, { value: 'hold', label: 'Hold' }]} />
-                                    </BtField>
+                                    </div>
+                                    {shown.max_daily_drawdown_pct && <div className="text-[11px] text-red-600 dark:text-red-400">{shown.max_daily_drawdown_pct}</div>}
                                 </div>
-                            )}
-                            {c.daily_drawdown_enabled && <div className="pl-4 text-[11px] text-slate-400 dark:text-zinc-500">New entries wait for the next UTC day either way.</div>}
-                            <BtToggle id="bt-dayloss" label="Max daily loss in dollars" checked={c.max_daily_loss_usd != null}
-                                      onChange={v => setC({ max_daily_loss_usd: v ? Math.round(c.initial_equity * 0.05) : null })} />
-                            {c.max_daily_loss_usd != null && (
-                                <div className="pl-4"><BtField label="Stop new entries for the day after losing" htmlFor="bt-dayloss-usd" error={shown.max_daily_loss_usd}>
-                                    <BtNumber id="bt-dayloss-usd" prefix="$" value={c.max_daily_loss_usd} min={1} onChange={v => setC({ max_daily_loss_usd: v })} />
-                                </BtField></div>
-                            )}
-                            <BtToggle id="bt-hold" label="Max holding time" checked={c.max_hold_minutes != null}
-                                      onChange={v => setC({ max_hold_minutes: v ? 24 * 60 : null })} />
-                            {c.max_hold_minutes != null && (
-                                <div className="pl-4"><BtField label="Close a position after" htmlFor="bt-hold-h" error={shown.max_hold_minutes}>
-                                    <BtNumber id="bt-hold-h" suffix="hours" value={+(c.max_hold_minutes / 60).toFixed(2)} step={1} min={0.02}
-                                              onChange={v => setC({ max_hold_minutes: v == null ? null : Math.max(1, Math.round(v * 60)) })} />
-                                </BtField></div>
-                            )}
+                                <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                                    {c.daily_drawdown_enabled
+                                        ? `If equity falls ${ddPct}% below the ${c.drawdown_basis === 'day_start' ? "day's start" : "day's peak"}, ${c.drawdown_policy === 'close_all' ? 'every position closes at market' : 'positions stay open'} and new entries wait for the next UTC day.`
+                                        : 'Off: nothing limits a losing day.'}
+                                </div>
+                            </div>
                         </div>
+
+                        <button type="button" onClick={() => toggle('extra')} aria-expanded={open.extra} className={linkBtn}>
+                            <span className="min-w-0">
+                                <span className="block text-xs font-bold text-slate-700 dark:text-zinc-200">Additional risk controls</span>
+                                <span className="block text-[11px] text-slate-400 dark:text-zinc-500 truncate">{extraOn.length ? `On: ${extraOn.join(', ')}` : 'Max daily loss in dollars, max holding time'}</span>
+                            </span>
+                            {chevron(open.extra)}
+                        </button>
+                        {open.extra && (
+                            <div className={`${box} grid grid-cols-1 md:grid-cols-2 gap-4 space-y-0`}>
+                                <div className="space-y-2">
+                                    <BtToggle id="bt-dayloss" label="Max daily loss in dollars" checked={c.max_daily_loss_usd != null}
+                                              onChange={v => setC({ max_daily_loss_usd: v ? Math.round(c.initial_equity * 0.05) : null })} />
+                                    {c.max_daily_loss_usd != null && (
+                                        <BtField label="Stop new entries for the day after losing" htmlFor="bt-dayloss-usd" error={shown.max_daily_loss_usd}>
+                                            <BtNumber id="bt-dayloss-usd" prefix="$" value={c.max_daily_loss_usd} min={1} onChange={v => setC({ max_daily_loss_usd: v })} />
+                                        </BtField>
+                                    )}
+                                </div>
+                                <div className="space-y-2">
+                                    <BtToggle id="bt-hold" label="Max holding time" checked={c.max_hold_minutes != null}
+                                              onChange={v => setC({ max_hold_minutes: v ? 24 * 60 : null })} />
+                                    {c.max_hold_minutes != null && (
+                                        <BtField label="Close a position after" htmlFor="bt-hold-h" error={shown.max_hold_minutes}>
+                                            <BtNumber id="bt-hold-h" suffix="hours" value={+(c.max_hold_minutes / 60).toFixed(2)} step={1} min={0.02}
+                                                      onChange={v => setC({ max_hold_minutes: v == null ? null : Math.max(1, Math.round(v * 60)) })} />
+                                        </BtField>
+                                    )}
+                                </div>
+                            </div>
+                        )}
                         {shown.exits && <div className="text-[11px] text-red-600 dark:text-red-400">{shown.exits}</div>}
                         {warnings.length > 0 && (
-                            <div className="rounded-lg border border-amber-200 dark:border-amber-500/20 bg-amber-50 dark:bg-amber-500/10 px-3 py-2 space-y-1">
-                                {warnings.map((w, i) => <div key={i} className="text-xs text-amber-800 dark:text-amber-300">{w}</div>)}
+                            <div className="flex gap-2 rounded-lg border border-amber-200 dark:border-amber-500/20 bg-amber-50 dark:bg-amber-500/10 px-3 py-2">
+                                <svg className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-px" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v4m0 4h.01M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z"/></svg>
+                                <div className="space-y-1">{warnings.map((w, i) => <div key={i} className="text-xs text-amber-800 dark:text-amber-300">{w}</div>)}</div>
                             </div>
                         )}
                     </BtSection>
 
-                    <div className="panel rounded-2xl p-4 space-y-3">
-                        <BtField label="Name (optional)" htmlFor="bt-name">
-                            <input id="bt-name" value={draft.name} maxLength={120} placeholder={`${strategy ? strategy.name : 'Strategy'} · ${draft.symbols.length} coins · ${btFmtTime(btUtc(draft.start))} – ${btFmtTime(btUtc(draft.end))}`}
-                                   onChange={e => setDraft(d => ({ ...d, name: e.target.value }))} className={_btInput} />
-                        </BtField>
+                    <div className="panel rounded-2xl p-4 space-y-3 border-emerald-200/60 dark:border-emerald-500/20">
+                        <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+                            <svg className="w-4 h-4 text-emerald-600 dark:text-emerald-400" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+                            Run this backtest
+                        </div>
+                        {runCard}
+                        <div className="flex flex-col lg:flex-row gap-2 lg:items-end">
+                            <div className="flex-1 min-w-0">
+                                <BtField label="Backtest name (optional)" htmlFor="bt-name">
+                                    <input id="bt-name" value={draft.name} maxLength={120} placeholder={`${strategy ? strategy.name : 'Strategy'} · ${draft.symbols.length} coins · ${btFmtTime(btUtc(draft.start))} – ${btFmtTime(btUtc(draft.end))}`}
+                                           onChange={e => setDraft(d => ({ ...d, name: e.target.value }))} className={_btInput} />
+                                </BtField>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <button type="button" onClick={() => { if (window.confirm('Reset every setting to the live defaults?')) setDraft(null); }}
+                                        className="px-3 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800">Reset</button>
+                                <div className="relative">
+                                    <button type="button" onClick={() => { setShowSave(s => !s); setShowLoad(false); }} aria-expanded={showSave}
+                                            className="px-3 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800">Save config</button>
+                                    {showSave && (
+                                        <div className="absolute bottom-full mb-2 right-0 lg:left-0 lg:right-auto z-20 w-72 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl p-3 space-y-2">
+                                            <label htmlFor="bt-save-name" className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400">Save these settings as</label>
+                                            <div className="flex gap-2">
+                                                <input id="bt-save-name" autoFocus value={saveName} onChange={e => setSaveName(e.target.value)} placeholder="Goal Hunter · limit orders"
+                                                       onKeyDown={e => { if (e.key === 'Enter') { saveConfig(); setShowSave(false); } if (e.key === 'Escape') setShowSave(false); }} className={_btInput} />
+                                                <button type="button" onClick={() => { saveConfig(); setShowSave(false); }} disabled={!saveName.trim()} className="px-3 rounded-lg bg-emerald-600 text-white text-xs font-bold disabled:opacity-50">Save</button>
+                                            </div>
+                                            <div className="text-[11px] text-slate-400 dark:text-zinc-500">Kept in this browser. Saving under an existing name replaces it.</div>
+                                        </div>
+                                    )}
+                                </div>
+                                <div className="relative">
+                                    <button type="button" onClick={() => { setShowLoad(s => !s); setShowSave(false); }} aria-expanded={showLoad}
+                                            className="px-3 py-2 rounded-lg border border-slate-200 dark:border-zinc-700 text-xs font-bold text-slate-600 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800">Load config{saved.length ? ` (${saved.length})` : ''}</button>
+                                    {showLoad && (
+                                        <div className="absolute bottom-full mb-2 right-0 lg:left-0 lg:right-auto z-20 w-72 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl p-3">
+                                            {!saved.length ? <div className="text-[11px] text-slate-400">Nothing saved yet. Use Save config first.</div> : (
+                                                <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800">
+                                                    {saved.map(s => (
+                                                        <div key={s.name} className="flex items-center justify-between gap-2 py-1.5">
+                                                            <button type="button" onClick={() => { setDraft(s.draft); setShowLoad(false); showToast(`Loaded "${s.name}"`); }}
+                                                                    className="min-w-0 text-left">
+                                                                <span className="block text-sm text-slate-700 dark:text-zinc-200 hover:underline truncate">{s.name}</span>
+                                                                <span className="block text-[11px] text-slate-400 dark:text-zinc-500">{new Date(s.savedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}</span>
+                                                            </button>
+                                                            <button type="button" aria-label={`Delete ${s.name}`} onClick={() => removeSaved(s.name)} className="text-slate-400 hover:text-red-500 text-sm px-1">×</button>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+                                </div>
+                                <button type="button" onClick={run} disabled={submitting}
+                                        className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shadow-lg shadow-emerald-500/20 dark:shadow-emerald-900/50 transition disabled:opacity-60 flex items-center gap-2">
+                                    <svg className="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+                                    {submitting ? 'Queuing…' : runCard ? 'Queue another' : 'Run backtest'}
+                                </button>
+                            </div>
+                        </div>
                         {touched && Object.keys(errors).length > 0 && (
                             <div className="text-xs text-red-600 dark:text-red-400">Fix the highlighted settings first ({Object.keys(errors).length}).</div>
                         )}
                         {serverError && <div className="rounded-lg bg-red-50 dark:bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300">{serverError}</div>}
-                        <div className="flex flex-wrap items-center gap-2">
-                            <button type="button" onClick={() => { if (window.confirm('Reset every setting to the live defaults?')) setDraft(null); }}
-                                    className="px-3 py-2 rounded-lg text-xs font-bold text-slate-500 dark:text-zinc-400 hover:bg-slate-50 dark:hover:bg-zinc-800">Reset to defaults</button>
-                            <div className="relative">
-                                <button type="button" onClick={() => setShowLoad(s => !s)} aria-expanded={showLoad}
-                                        className="px-3 py-2 rounded-lg text-xs font-bold text-slate-500 dark:text-zinc-400 hover:bg-slate-50 dark:hover:bg-zinc-800">Saved configs ({saved.length})</button>
-                                {showLoad && (
-                                    <div className="absolute bottom-full mb-2 left-0 z-20 w-72 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl p-3 space-y-2">
-                                        <div className="flex gap-2">
-                                            <input id="bt-save-name" value={saveName} onChange={e => setSaveName(e.target.value)} placeholder="Name this configuration"
-                                                   onKeyDown={e => e.key === 'Enter' && saveConfig()} className={_btInput} />
-                                            <button type="button" onClick={saveConfig} className="px-3 rounded-lg bg-emerald-600 text-white text-xs font-bold">Save</button>
-                                        </div>
-                                        {!saved.length ? <div className="text-[11px] text-slate-400">Nothing saved yet.</div> : (
-                                            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800">
-                                                {saved.map(s => (
-                                                    <div key={s.name} className="flex items-center justify-between gap-2 py-1.5">
-                                                        <button type="button" onClick={() => { setDraft(s.draft); setShowLoad(false); showToast(`Loaded "${s.name}"`); }}
-                                                                className="text-left text-sm text-slate-700 dark:text-zinc-200 hover:underline truncate">{s.name}</button>
-                                                        <button type="button" aria-label={`Delete ${s.name}`} onClick={() => removeSaved(s.name)} className="text-slate-400 hover:text-red-500 text-sm">×</button>
-                                                    </div>
-                                                ))}
-                                            </div>
-                                        )}
+                        <div className="flex flex-wrap gap-x-2 gap-y-1 border-t border-slate-100 dark:border-zinc-800 pt-2.5 text-[11px] text-slate-500 dark:text-zinc-400 number">
+                            <span><span className="text-slate-400 dark:text-zinc-500">Strategy</span> {strategy ? strategy.name : '—'}</span><span aria-hidden="true">·</span>
+                            <span><span className="text-slate-400 dark:text-zinc-500">Coins</span> {draft.symbols.length}</span><span aria-hidden="true">·</span>
+                            <span><span className="text-slate-400 dark:text-zinc-500">Timeframe</span> {tfLabel}</span><span aria-hidden="true">·</span>
+                            <span><span className="text-slate-400 dark:text-zinc-500">Period</span> {btFmtTime(btUtc(draft.start))} → {btFmtTime(btUtc(draft.end))}</span><span aria-hidden="true">·</span>
+                            <span><span className="text-slate-400 dark:text-zinc-500">Investment</span> {fmtUsdPlain(c.initial_equity)}</span><span aria-hidden="true">·</span>
+                            <span><span className="text-slate-400 dark:text-zinc-500">Leverage</span> {c.leverage}x</span><span aria-hidden="true">·</span>
+                            <span><span className="text-slate-400 dark:text-zinc-500">Risk</span> {riskSummary}</span>
+                            <span className="w-full text-slate-400 dark:text-zinc-500">{estimate != null ? `Estimated ${btFmtSeconds(estimate)} · ` : ''}simulated only, never places orders</span>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        // --- Sidebar: recent runs, a summary and one run's performance ---
+        const BtRunMenu = ({ run, onOpen, onDuplicate, onCompare, onRerun }) => {
+            const [open, setOpen] = useState(false);
+            const ref = useRef(null);
+            useEffect(() => {
+                if (!open) return;
+                const close = (e) => { if (ref.current && !ref.current.contains(e.target)) setOpen(false); };
+                const key = (e) => { if (e.key === 'Escape') setOpen(false); };
+                document.addEventListener('mousedown', close); document.addEventListener('keydown', key);
+                return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', key); };
+            }, [open]);
+            const item = (label, fn, enabled = true) => (
+                <button type="button" role="menuitem" disabled={!enabled} onClick={() => { setOpen(false); fn(); }}
+                        className="w-full text-left px-3 py-1.5 text-xs font-bold text-slate-700 dark:text-zinc-200 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40">{label}</button>
+            );
+            const done = run.status === 'completed';
+            return (
+                <div ref={ref} className="relative shrink-0">
+                    <button type="button" aria-label={`Actions for backtest #${run.id}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(o => !o)}
+                            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800">
+                        <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
+                    </button>
+                    {open && (
+                        <div role="menu" className="absolute right-0 top-full mt-1 z-30 w-44 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl py-1">
+                            {item('View results', onOpen, done)}
+                            {item('Duplicate settings', onDuplicate)}
+                            {item('Compare', onCompare, done)}
+                            {item('Rerun', onRerun, !['queued', 'running'].includes(run.status))}
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const _BT_SUMMARY_PERIODS = [{ value: 'all', label: 'All time' }, { value: '30', label: 'Last 30 days' }, { value: '7', label: 'Last 7 days' }];
+
+        const BtSidebar = ({ runs, strategies, onOpen, onDuplicate, onCompare, onRerun, onHistory }) => {
+            const [period, setPeriod] = useState('all');
+            const [perfId, setPerfId] = useState(null);
+            const [perf, setPerf] = useState(null);
+            const [chart, setChart] = useState('equity');
+            const strategyName = (id) => (strategies.find(s => s.id === id) || {}).name || id;
+            const completed = runs.filter(r => r.status === 'completed');
+            const chosenId = perfId && completed.some(r => r.id === perfId) ? perfId : (completed[0] && completed[0].id);
+
+            useEffect(() => {
+                if (!chosenId) { setPerf(null); return; }
+                let stop = false;
+                (async () => {
+                    try {
+                        const [r, e] = await Promise.all([fetch(`${BT_API}/runs/${chosenId}`), fetch(`${BT_API}/runs/${chosenId}/equity`)]);
+                        if (!r.ok || !e.ok) throw new Error('load');
+                        const run = await r.json(), equity = await e.json();
+                        if (!stop) setPerf({ id: chosenId, run, equity });
+                    } catch (err) { if (!stop) setPerf({ id: chosenId, error: true }); }
+                })();
+                return () => { stop = true; };
+            }, [chosenId]);
+
+            const cutoff = period === 'all' ? 0 : Date.now() - Number(period) * _DAY_MS;
+            const inPeriod = runs.filter(r => Date.parse(r.created_at || r.finished_at || 0) >= cutoff);
+            const done = inPeriod.filter(r => r.status === 'completed' && r.return_pct != null);
+            const latest = done[0];
+            const tile = (label, value, tone, icon) => (
+                <div className={`rounded-xl border p-3 min-w-0 ${tone.box}`}>
+                    <div className={`flex items-center gap-1.5 text-[11px] font-bold ${tone.label}`}>{icon}{label}</div>
+                    <div className={`text-xl font-black number mt-1 ${tone.value}`}>{value}</div>
+                </div>
+            );
+            const neutral = { box: 'border-slate-200 dark:border-zinc-800', label: 'text-slate-500 dark:text-zinc-400', value: 'text-slate-900 dark:text-white' };
+            const good = { box: 'border-emerald-200 dark:border-emerald-500/25 bg-emerald-50/50 dark:bg-emerald-500/5', label: 'text-emerald-700 dark:text-emerald-400', value: 'text-emerald-700 dark:text-emerald-400' };
+            const bad = { box: 'border-red-200 dark:border-red-500/25 bg-red-50/50 dark:bg-red-500/5', label: 'text-red-700 dark:text-red-400', value: 'text-red-700 dark:text-red-400' };
+
+            const m = perf && perf.run ? (perf.run.metrics || {}) : {};
+            const initial = perf && perf.run ? ((perf.run.config || {}).initial_equity || 1) : 1;
+            const series = perf && perf.equity ? (() => {
+                let peak = -Infinity;
+                return perf.equity.map(p => {
+                    peak = Math.max(peak, p.equity);
+                    return { t: Date.parse(p.t), ret: (p.equity / initial - 1) * 100, dd: peak > 0 ? ((p.equity_min ?? p.equity) / peak - 1) * 100 : 0 };
+                });
+            })() : [];
+            const { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine } = window.Recharts;
+            const lastRet = series.length ? series[series.length - 1].ret : null;
+            const key = chart === 'equity' ? 'ret' : 'dd';
+            // Enough decimals that the axis labels differ, even for a run that barely moved.
+            const span = series.length ? Math.max(...series.map(p => p[key])) - Math.min(...series.map(p => p[key])) : 0;
+            const axisDigits = span >= 10 ? 0 : span >= 1 ? 1 : 2;
+            const stroke = chart === 'drawdown' || (lastRet != null && lastRet < 0) ? '#ef4444' : '#10b981';
+
+            return (
+                <div className="space-y-4">
+                    <div className="panel rounded-2xl p-4">
+                        <div className="flex items-center justify-between gap-3 mb-3">
+                            <div className="text-sm font-bold text-slate-900 dark:text-white">Recent backtests</div>
+                            <button type="button" onClick={onHistory} className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:underline">View history →</button>
+                        </div>
+                        {!runs.length ? <div className="text-xs text-slate-400 dark:text-zinc-500 py-3">No backtests yet. Configure one and press Run backtest.</div> : (
+                            <div className="space-y-2">
+                                {runs.slice(0, 6).map(r => (
+                                    <div key={r.id} className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-zinc-800 hover:border-slate-300 dark:hover:border-zinc-700 pl-3 pr-1.5 py-2">
+                                        <button type="button" onClick={() => r.status === 'completed' ? onOpen(r.id) : onDuplicate(r)} className="flex-1 min-w-0 flex items-center gap-3 text-left"
+                                                title={r.name}>
+                                            <span className="text-xs font-black text-slate-400 dark:text-zinc-500 number w-8 shrink-0">#{r.id}</span>
+                                            <span className="min-w-0 flex-1">
+                                                <span className="block text-sm font-bold text-slate-800 dark:text-zinc-100 truncate">{strategyName(r.strategy_id)}</span>
+                                                <span className="block text-[11px] text-slate-400 dark:text-zinc-500 truncate number">
+                                                    {btFmtDay(r.finished_at || r.created_at)} · {r.coins} coin{r.coins === 1 ? '' : 's'} · {r.timeframe || '1m'}
+                                                </span>
+                                            </span>
+                                            <span className="text-right shrink-0">
+                                                {r.return_pct != null
+                                                    ? <span className={`block text-sm font-black number ${pnlTone(r.return_pct)}`}>{fmtSignedPct(r.return_pct)}</span>
+                                                    : <BtStatus status={r.status} />}
+                                                <span className="block text-[11px] text-slate-400 dark:text-zinc-500 number">
+                                                    {r.status === 'completed' ? `${(r.trades || 0).toLocaleString()} trades` : r.status === 'running' ? `${Math.round((r.progress || 0) * 100)}%` : ''}
+                                                </span>
+                                            </span>
+                                        </button>
+                                        <BtRunMenu run={r} onOpen={() => onOpen(r.id)} onDuplicate={() => onDuplicate(r)}
+                                                   onCompare={() => onCompare([r.id, ...completed.filter(x => x.id !== r.id).slice(0, 1).map(x => x.id)])}
+                                                   onRerun={() => onRerun(r)} />
                                     </div>
-                                )}
+                                ))}
                             </div>
-                            <button type="button" onClick={run} disabled={submitting}
-                                    className="ml-auto px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shadow-lg shadow-emerald-500/20 dark:shadow-emerald-900/50 transition disabled:opacity-60">
-                                {submitting ? 'Queuing…' : 'Run backtest'}
-                            </button>
+                        )}
+                    </div>
+
+                    <div className="panel rounded-2xl p-4">
+                        <div className="flex items-center justify-between gap-3 mb-3">
+                            <div className="text-sm font-bold text-slate-900 dark:text-white">Quick summary</div>
+                            <ThemedSelect value={period} onChange={setPeriod} options={_BT_SUMMARY_PERIODS} className="text-xs" />
                         </div>
-                        <div className="text-[11px] text-slate-400 dark:text-zinc-500 text-right">
-                            {estimate != null ? `Estimated ${btFmtSeconds(estimate)} · ` : ''}simulated only, never places orders
+                        <div className="grid grid-cols-2 gap-2">
+                            {tile('Total runs', inPeriod.length, neutral)}
+                            {tile('Latest return', latest ? fmtSignedPct(latest.return_pct) : '—', latest && latest.return_pct < 0 ? bad : latest ? good : neutral)}
+                            {tile('Positive', done.filter(r => r.return_pct > 0).length, good, <span aria-hidden="true">↑</span>)}
+                            {tile('Negative', done.filter(r => r.return_pct < 0).length, bad, <span aria-hidden="true">↓</span>)}
                         </div>
+                    </div>
+
+                    <div className="panel rounded-2xl p-4">
+                        <div className="flex items-center justify-between gap-3 mb-3">
+                            <div className="text-sm font-bold text-slate-900 dark:text-white">Recent performance</div>
+                            {completed.length > 0 && (
+                                <ThemedSelect value={chosenId} onChange={v => setPerfId(Number(v))} className="text-xs max-w-[11rem]"
+                                              options={completed.slice(0, 20).map(r => ({ value: r.id, label: `#${r.id} · ${strategyName(r.strategy_id)}` }))} />
+                            )}
+                        </div>
+                        {!completed.length ? <div className="text-xs text-slate-400 dark:text-zinc-500 py-3">A finished backtest's equity curve shows here.</div>
+                            : !perf || perf.id !== chosenId ? <div className="h-48 rounded-xl bg-slate-50 dark:bg-zinc-800/40 animate-pulse"></div>
+                            : perf.error ? <div className="text-xs text-red-600 dark:text-red-400 py-3">Couldn't load backtest #{chosenId}.</div>
+                            : (
+                                <>
+                                    <div className="grid grid-cols-4 gap-2 mb-3">
+                                        {[['Return', fmtSignedPct(m.return_pct), pnlTone(m.return_pct)],
+                                          ['Trades', (m.trades ?? 0).toLocaleString(), ''],
+                                          ['Win rate', m.closed_win_rate != null ? `${m.closed_win_rate.toFixed(1)}%` : '—', ''],
+                                          ['Profit factor', m.profit_factor != null ? m.profit_factor.toFixed(2) : '—', m.profit_factor != null ? (m.profit_factor >= 1 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400') : '']].map(([label, value, tone]) => (
+                                            <div key={label} className="min-w-0">
+                                                <div className="text-[10px] font-bold text-slate-400 dark:text-zinc-500 truncate">{label}</div>
+                                                <div className={`text-sm font-black number truncate ${tone || 'text-slate-900 dark:text-white'}`}>{value}</div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                    <div className="h-44" role="img" aria-label={`${chart === 'equity' ? 'Return' : 'Drawdown'} over time for backtest #${chosenId}`}>
+                                        <ResponsiveContainer width="100%" height="100%">
+                                            <AreaChart data={series} margin={{ top: 4, right: 4, bottom: 0, left: -18 }}>
+                                                <defs>
+                                                    <linearGradient id="btSideFill" x1="0" y1="0" x2="0" y2="1">
+                                                        <stop offset="0%" stopColor={stroke} stopOpacity={0.25} />
+                                                        <stop offset="100%" stopColor={stroke} stopOpacity={0} />
+                                                    </linearGradient>
+                                                </defs>
+                                                <XAxis dataKey="t" type="number" domain={['dataMin', 'dataMax']} tick={{ fontSize: 10, fill: '#94a3b8' }} tickLine={false} axisLine={false}
+                                                       tickFormatter={t => new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' })} minTickGap={40} />
+                                                <YAxis tick={{ fontSize: 10, fill: '#94a3b8' }} tickLine={false} axisLine={false} tickFormatter={v => `${v.toFixed(axisDigits)}%`} width={48} />
+                                                <ReferenceLine y={0} stroke="#94a3b8" strokeOpacity={0.4} />
+                                                <Tooltip formatter={v => [`${v.toFixed(2)}%`, chart === 'equity' ? 'Return' : 'Drawdown']}
+                                                         labelFormatter={t => btFmtTime(new Date(t).toISOString())}
+                                                         contentStyle={{ fontSize: 11, borderRadius: 8 }} />
+                                                <Area type="monotone" dataKey={key} stroke={stroke} strokeWidth={1.5} fill="url(#btSideFill)" isAnimationActive={false} dot={false} />
+                                            </AreaChart>
+                                        </ResponsiveContainer>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-2 mt-3">
+                                        <BtSeg value={chart} onChange={setChart} className="w-56"
+                                               options={[{ value: 'equity', label: 'Equity curve' }, { value: 'drawdown', label: 'Drawdown' }]} />
+                                        <button type="button" onClick={() => onOpen(chosenId)} className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:underline">Full results →</button>
+                                    </div>
+                                </>
+                            )}
                     </div>
                 </div>
             );
@@ -7987,6 +8340,13 @@
                 showToast('Settings copied into New backtest');
             };
             const compare = (ids) => { setCompareIds(ids.slice(0, 4)); setView('compare'); };
+            const duplicate = async (row) => {
+                try {
+                    const res = await fetch(`${BT_API}/runs/${row.id}`);
+                    if (!res.ok) throw new Error('load');
+                    useSettings(await res.json());
+                } catch (e) { showToast(`Couldn't load backtest #${row.id}'s settings.`); }
+            };
 
             const completed = runs.filter(r => r.status === 'completed');
             const tabs = [
@@ -8010,7 +8370,7 @@
                         <div className="flex gap-1 p-1 rounded-xl bg-slate-100 dark:bg-zinc-900 self-start" role="tablist">
                             {tabs.map(t => (
                                 <button key={t.key} type="button" role="tab" aria-selected={view === t.key} onClick={() => openTab(t.key)} disabled={t.disabled}
-                                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors disabled:opacity-40 ${view === t.key ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-zinc-200'}`}>
+                                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors disabled:opacity-40 ${view === t.key ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-zinc-200'}`}>
                                     {t.label}
                                 </button>
                             ))}
@@ -8018,13 +8378,14 @@
                     </div>
                     {loadError && <div className="panel rounded-2xl p-6 text-sm text-red-600 dark:text-red-400">{loadError}</div>}
                     {view === 'new' && draft && defaults && coins && (
-                        <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)] gap-5 items-start">
+                        <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.85fr)_minmax(20rem,1fr)] gap-5 items-start">
                             <BtConfigForm draft={draft} setDraft={setDraft} strategies={strategies} coins={coins} showToast={showToast}
-                                          onQueued={(id) => { setActiveRun(id); refreshRuns(); }} />
-                            {/* Above the form until the two-column layout (xl), so a running job is in view. */}
-                            <div className="space-y-5 order-first xl:order-none xl:sticky xl:top-0">
-                                {activeRun && <BtRunCard key={activeRun} runId={activeRun} onFinished={onFinished} showToast={showToast} />}
-                                <BtRecentRuns runs={runs} onOpen={openResult} />
+                                          onQueued={(id) => { setActiveRun(id); refreshRuns(); }}
+                                          runCard={activeRun ? <BtRunCard key={activeRun} runId={activeRun} onFinished={onFinished} showToast={showToast} /> : null} />
+                            {/* Beside the form from xl; below it on smaller screens. A running job shows in the form's run panel. */}
+                            <div className="xl:sticky xl:top-0">
+                                <BtSidebar runs={runs} strategies={strategies} onOpen={openResult} onHistory={() => setView('history')}
+                                           onDuplicate={duplicate} onCompare={compare} onRerun={rerun} />
                             </div>
                         </div>
                     )}
