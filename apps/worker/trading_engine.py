@@ -48,7 +48,7 @@ from strategies.confluence_strategy import TrendConfluenceStrategy
 from strategies.goal_hunter_strategy import GoalHunterStrategy
 
 from risk.risk_manager import RiskManager
-from risk.limits import RiskEngine
+from risk.limits import RISK_SETTING_BOUNDS, RiskEngine, check_per_order_limit, risk_settings_problem
 from risk import emergency_events
 from risk.kill_switch import EmergencyKillSwitch
 
@@ -101,6 +101,10 @@ WATCHLIST_ONLY_SYMBOLS = ["BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "LINKUSDT
 # How often the running engine re-reads the `bots` table to pick up bots
 # created, deleted or edited from the dashboard.
 _BOT_ROSTER_POLL_SECONDS = 30
+
+# Why entries are refused from the engine's start until _load_risk_limits
+# has read the Risk tab's limits.
+_RISK_SETTINGS_NOT_READ = "risk settings haven't been read from the database yet"
 
 # 1m candles replayed into a newly loaded strategy. Goal Hunter keeps 150
 # bars of history (max lookback 50 x 3); 200 covers every strategy here.
@@ -289,6 +293,8 @@ class TradingEngine:
             position_store=self.position_store,
             mark_prices=self.mark_prices,
         )
+        # No entries until the Risk tab's limits are read and valid (_load_risk_limits).
+        self.order_manager.risk_settings_block_reason = _RISK_SETTINGS_NOT_READ
         # Late-bound to break the constructor cycle kill_switch -> order_manager -> risk_manager -> kill_switch.
         self.kill_switch.attach_order_manager(self.order_manager)
         # Betas for the BTC-weighted exposure cap. Only fetched while the cap
@@ -577,7 +583,7 @@ class TradingEngine:
                         "instance": self._singleton_instance_id,
                         "connected": user_stream.connected if user_stream is not None else None,
                         "reconciled": self.order_manager.last_broker_reconcile_at,
-                        "problems": json.dumps(self._account_problems),
+                        "problems": json.dumps(self._account_problems + self._risk_settings_problems()),
                         "exposure": json.dumps(await self._exposure_status()),
                         "now": utcnow(),
                     })
@@ -585,6 +591,12 @@ class TradingEngine:
             except Exception as e:
                 logger.debug(f"Engine health publish failed: {e}")
             await asyncio.sleep(5)
+
+    def _risk_settings_problems(self) -> List[dict]:
+        """The dashboard's problem line while entries are refused over the
+        Risk tab's settings (see _load_risk_limits)."""
+        reason = self.order_manager.risk_settings_block_reason
+        return [{"key": "risk_settings", "text": reason}] if reason and reason != _RISK_SETTINGS_NOT_READ else []
 
     async def _exposure_status(self) -> Dict:
         """The BTC-weighted exposure cap's state, for the Risk tab."""
@@ -651,7 +663,7 @@ class TradingEngine:
                     uptime=now - self._started_monotonic,
                     candle_age=now - self._last_candle_at if self._last_candle_at is not None else None,
                     reconcile_age=(utcnow() - reconciled).total_seconds() if reconciled is not None else None,
-                    entries_paused=self.order_manager.entries_paused_reason,
+                    entries_paused=self.order_manager.entries_paused_reason or self.order_manager.risk_settings_block_reason,
                     account_block=self.order_manager.account_block_reason,
                 )
                 await self._healthcheck.ping(ok=problem is None, reason=problem)
@@ -738,52 +750,56 @@ class TradingEngine:
     # RISK LIMITS POLLING  (bridges dashboard Risk-tab position/margin controls ↔ engine)
     # ------------------------------------------------------------------
     async def _poll_risk_limits(self):
-        """
-        Reads system_settings every 5 s so the Risk tab's "Max Concurrent
-        Trades" and "Max Margin Utilization" controls take effect live --
-        same bridge pattern as _poll_min_signal_confidence. Mutates the
-        live RiskEngine instance's attributes directly (self.risk_manager.limits
-        is the same object OrderManager.submit_entry already calls into on
-        every signal), so the very next signal sees the new limit with no
-        restart needed.
-        """
+        """Re-reads the Risk tab's limits every 5 s (see _load_risk_limits)."""
         while self.is_running:
-            try:
-                async with AsyncSessionLocal() as session:
-                    result = await session.execute(text(
-                        "SELECT key, value FROM system_settings "
-                        "WHERE key IN ('max_concurrent_positions', 'max_aggregate_notional_pct', 'max_daily_drawdown_pct')"
-                    ))
-                    rows = {r[0]: r[1] for r in result.fetchall()}
-
-                limits = self.risk_manager.limits
-                if "max_concurrent_positions" in rows:
-                    new_val = int(rows["max_concurrent_positions"])
-                    if new_val != limits.max_concurrent_positions:
-                        logger.info(
-                            f"[RISK LIMITS] Max concurrent trades changed via dashboard: "
-                            f"{limits.max_concurrent_positions} -> {new_val}"
-                        )
-                        limits.max_concurrent_positions = new_val
-                if "max_aggregate_notional_pct" in rows:
-                    new_val = float(rows["max_aggregate_notional_pct"])
-                    if new_val != limits.max_aggregate_notional_pct:
-                        logger.info(
-                            f"[RISK LIMITS] Max margin utilization changed via dashboard: "
-                            f"{limits.max_aggregate_notional_pct:.0%} -> {new_val:.0%}"
-                        )
-                        limits.max_aggregate_notional_pct = new_val
-                if "max_daily_drawdown_pct" in rows:
-                    new_val = float(rows["max_daily_drawdown_pct"])
-                    if new_val != limits.max_drawdown:
-                        logger.info(
-                            f"[RISK LIMITS] Daily loss limit changed via dashboard: "
-                            f"{limits.max_drawdown:.0%} -> {new_val:.0%}"
-                        )
-                        limits.max_drawdown = new_val
-            except Exception as e:
-                logger.error(f"Risk limits poll failed: {e}")
             await asyncio.sleep(5)
+            await self._load_risk_limits()
+
+    async def _load_risk_limits(self) -> None:
+        """
+        Applies the Risk tab's "Max Concurrent Trades", "Max Margin
+        Utilization" and "Daily loss limit" to the live RiskEngine (the same
+        object OrderManager.submit_entry checks every signal against), so a
+        change takes effect on the next signal.
+
+        Fails closed: until all three have been read and are in range, entries
+        are refused (OrderManager.risk_settings_block_reason) instead of
+        checked against the .env defaults, which allow more than the dashboard
+        does. A failed read keeps the last good values.
+        """
+        try:
+            async with AsyncSessionLocal() as session:
+                rows = {r[0]: r[1] for r in (await session.execute(text(
+                    "SELECT key, value FROM system_settings WHERE key IN ("
+                    + ", ".join(f"'{key}'" for key in RISK_SETTING_BOUNDS) + ")"
+                ))).fetchall()}
+        except Exception as e:
+            logger.error(f"Risk limits poll failed (keeping the last values): {e}")
+            return
+
+        om = self.order_manager
+        problem = risk_settings_problem(rows)
+        if problem:
+            if problem != om.risk_settings_block_reason:
+                logger.critical(f"[RISK LIMITS] {problem}")
+                await send_alert("Risk settings missing or out of range -- entries blocked", problem)
+            om.risk_settings_block_reason = problem
+            return
+
+        limits = self.risk_manager.limits
+        for attribute, label, new_val in (
+            ("max_concurrent_positions", "Max concurrent trades", int(rows["max_concurrent_positions"])),
+            ("max_aggregate_notional_pct", "Max margin utilization", float(rows["max_aggregate_notional_pct"])),
+            ("max_drawdown", "Daily loss limit", float(rows["max_daily_drawdown_pct"])),
+        ):
+            if new_val != getattr(limits, attribute):
+                logger.info(f"[RISK LIMITS] {label}: {getattr(limits, attribute):g} -> {new_val:g}")
+                setattr(limits, attribute, new_val)
+        if om.risk_settings_block_reason:
+            if om.risk_settings_block_reason != _RISK_SETTINGS_NOT_READ:
+                logger.warning("[RISK LIMITS] Risk settings are valid again -- entries allowed.")
+                await send_alert("Risk settings fixed -- entries allowed", "The Risk tab's limits are set and in range again.")
+            om.risk_settings_block_reason = None
 
     # ------------------------------------------------------------------
     # BOT COMMAND POLLING  (bridges API bot actions ↔ engine strategies)
@@ -1610,6 +1626,7 @@ class TradingEngine:
         # account setting the bot can't trade with is caught up front.
         await self._sync_kill_switch_flag()
         await self._check_account_modes()
+        await self._load_risk_limits()
         await self.order_manager.resolve_stale_orders()
         # Only now, with the ledger loaded: a fill-stream reconnect reconciles
         # at once (anything missed before this point, startup just resolved).
@@ -1696,21 +1713,17 @@ class TradingEngine:
         """Periodically fetches updated bot constraints from the database."""
         while self.is_running:
             dynamic_sizing_snapshot = None
-            if self.dynamic_sizing_enabled:
+            # Sized from the validated limits; while they're missing or out of
+            # range, entries are refused anyway (see _load_risk_limits).
+            if self.dynamic_sizing_enabled and not self.order_manager.risk_settings_block_reason:
                 try:
                     async with AsyncSessionLocal() as session:
-                        limits_row = await session.execute(text(
-                            "SELECT key, value FROM system_settings "
-                            "WHERE key IN ('max_concurrent_positions', 'max_aggregate_notional_pct')"
-                        ))
-                        limits = {r[0]: r[1] for r in limits_row.fetchall()}
                         repo = TradingRepository(session)
                         current_equity = await repo.get_risk_equity(self.broker, settings.INITIAL_PAPER_BALANCE)
                         equity_baseline = await repo.get_or_create_daily_baseline(current_equity)
+                    limits = self.risk_manager.limits
                     dynamic_sizing_snapshot = (
-                        int(limits.get("max_concurrent_positions", settings.MAX_CONCURRENT_POSITIONS)),
-                        float(limits.get("max_aggregate_notional_pct", settings.MAX_AGGREGATE_NOTIONAL_PCT)),
-                        equity_baseline,
+                        limits.max_concurrent_positions, limits.max_aggregate_notional_pct, equity_baseline,
                     )
                 except Exception as e:
                     logger.error(f"Dynamic sizing snapshot failed (bots keep their last known investment_amount this cycle): {e}")
@@ -1743,6 +1756,7 @@ class TradingEngine:
 async def main():
     try:
         require_alerts_in_live_mode()
+        check_per_order_limit(settings.MAX_NOTIONAL_PER_ORDER_PCT)
     except ConfigurationError as e:
         logger.critical(f"Not starting: {e}")
         raise SystemExit(2)

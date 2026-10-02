@@ -140,6 +140,10 @@ class OrderManager:
         # (isolated margin) -- see _entry_block_reason and submit_entry.
         self.account_block_reason: Optional[str] = None
         self.blocked_symbols: Dict[str, str] = {}
+        # Set by TradingEngine while the Risk tab's limits haven't been read,
+        # or one is missing or out of range: entries are refused rather than
+        # checked against defaults (risk/limits.py risk_settings_problem).
+        self.risk_settings_block_reason: Optional[str] = None
         # Order types and the correlated-exposure cap, set live from the Risk
         # tab (TradingEngine._poll_order_execution). All off = market orders
         # and no cap, the original behaviour.
@@ -251,6 +255,9 @@ class OrderManager:
         if not qty or qty <= 0:
             logger.error(f"[{signal.strategy_id}] {symbol}: signal has no valid suggested_quantity. Signal dropped.")
             return EntryOutcome(blocked_reason="invalid signal: no quantity")
+        if self.risk_settings_block_reason:
+            logger.warning(f"[EXECUTION BLOCKED] {symbol} ({signal.strategy_id}): {self.risk_settings_block_reason}")
+            return EntryOutcome(blocked_reason=self.risk_settings_block_reason)
 
         # Everything from here on mutates order/position state for this
         # (bot_id, symbol) -- held for the whole method (through placing
@@ -432,6 +439,8 @@ class OrderManager:
             return self.entries_paused_reason
         if self.account_block_reason:
             return self.account_block_reason
+        if self.risk_settings_block_reason:
+            return self.risk_settings_block_reason
         if self.risk_manager.kill_switch.is_active:
             return "emergency stop active"
         try:

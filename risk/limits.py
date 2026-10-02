@@ -1,8 +1,54 @@
+from typing import Mapping, Optional
+
 from core.config.settings import MAX_LEVERAGE
-from core.exceptions import RiskViolationError
+from core.exceptions import ConfigurationError, RiskViolationError
 from core.logging import setup_logger
 
 logger = setup_logger("RiskLimits")
+
+# The Risk tab's settings (system_settings key -> (label, lowest, highest)):
+# the API refuses a value outside these, and the engine refuses entries while
+# one is missing or outside them -- it used to fall back to .env defaults
+# looser than the dashboard allows (MAX_AGGREGATE_NOTIONAL_PCT=0.50, 10x
+# equity in notional; #7 in SAFETY_AUDIT_2026-10-02_REVISED.md).
+RISK_SETTING_BOUNDS = {
+    "max_concurrent_positions": ("Max concurrent trades", 1, 100),
+    "max_aggregate_notional_pct": ("Max margin utilization", 0.01, 0.30),
+    "max_daily_drawdown_pct": ("Daily loss limit", 0.01, 0.30),
+}
+
+# MAX_NOTIONAL_PER_ORDER_PCT is set in .env only (x the 20x reference
+# leverage: 0.10 = one order up to 2x equity in notional).
+MAX_NOTIONAL_PER_ORDER_PCT_BOUNDS = (0.001, 0.10)
+
+
+def risk_settings_problem(values: Mapping[str, object]) -> Optional[str]:
+    """Why the Risk tab's saved settings (system_settings key -> value) can't
+    be traded on -- one missing, unreadable or out of range -- or None."""
+    problems = []
+    for key, (label, lowest, highest) in RISK_SETTING_BOUNDS.items():
+        raw = values.get(key)
+        try:
+            value = float(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            value = None
+        if value is None:
+            problems.append(f"{label} isn't set")
+        elif not lowest <= value <= highest:          # also false for NaN
+            problems.append(f"{label} is {value:g}, outside {lowest:g}-{highest:g}")
+    if not problems:
+        return None
+    return f"Risk settings need saving on the Risk tab ({'; '.join(problems)}). New entries are blocked until then."
+
+
+def check_per_order_limit(value: float) -> None:
+    """Refuses to start on a MAX_NOTIONAL_PER_ORDER_PCT outside its bounds."""
+    lowest, highest = MAX_NOTIONAL_PER_ORDER_PCT_BOUNDS
+    if not lowest <= value <= highest:
+        raise ConfigurationError(
+            f"MAX_NOTIONAL_PER_ORDER_PCT={value:g} in .env is outside {lowest:g}-{highest:g} "
+            f"(x{MAX_LEVERAGE} reference leverage = up to {highest * MAX_LEVERAGE:g}x equity per order)."
+        )
 
 class RiskEngine:
     """

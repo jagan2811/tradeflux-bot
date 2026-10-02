@@ -18,8 +18,11 @@ from database.repository import TradingRepository
 from execution.brokers.binance_rest import BinanceRestClient
 from monitoring import anomaly_scanner
 from risk import emergency_events
+from risk.limits import RISK_SETTING_BOUNDS
 
 logger = setup_logger("MonitorLoop")
+
+_NOTHING_WARNED = object()
 
 
 class SystemMonitor:
@@ -57,6 +60,8 @@ class SystemMonitor:
         self._healthcheck = HealthcheckPinger("drawdown monitor", settings.HEALTHCHECK_MONITOR_URL)
         self._last_check_ok_at: Optional[float] = None
         self._last_check_error: Optional[str] = None
+        # The unusable daily-loss-limit value last logged (see _drawdown_limit).
+        self._warned_drawdown_setting = _NOTHING_WARNED
 
     async def _get_equity(self, session) -> float:
         # get_risk_equity prefers the broker's real equity (live mode)
@@ -78,6 +83,29 @@ class SystemMonitor:
         """Start of today's trading day (the same UTC day daily_equity_snapshots
         uses), as naive UTC to compare with emergency_events.created_at."""
         return trading_day_start()
+
+    def _drawdown_limit(self, saved) -> float:
+        """
+        The daily loss limit to check against: the Risk tab's, when it's set
+        and in range. Otherwise (the engine refuses entries meanwhile) the
+        .env default kept inside the same range -- an out-of-range value
+        such as 5.0 (500%) would never trigger the close-all, and 0 would
+        trigger it at once.
+        """
+        _, lowest, highest = RISK_SETTING_BOUNDS["max_daily_drawdown_pct"]
+        try:
+            value = float(saved) if saved is not None else None
+        except (TypeError, ValueError):
+            value = None
+        if value is not None and lowest <= value <= highest:
+            self._warned_drawdown_setting = _NOTHING_WARNED
+            return value
+        fallback = max(lowest, min(settings.MAX_DAILY_DRAWDOWN_PCT, highest))
+        if saved != self._warned_drawdown_setting:
+            self._warned_drawdown_setting = saved
+            logger.error(f"Daily loss limit setting is {'missing' if saved is None else f'{saved!r}, out of range'}; "
+                         f"checking against {fallback:.0%} until it's saved on the Risk tab.")
+        return fallback
 
     # Checks in a row (MONITOR_LOOP_INTERVAL_SECONDS apart, ~15 s) that
     # couldn't read equity before alerting that the daily loss limit isn't
@@ -126,8 +154,7 @@ class SystemMonitor:
                 limit_row = await session.execute(
                     text("SELECT value FROM system_settings WHERE key = 'max_daily_drawdown_pct'")
                 )
-                limit_val = limit_row.scalar()
-                max_drawdown_pct = float(limit_val) if limit_val is not None else settings.MAX_DAILY_DRAWDOWN_PCT
+                max_drawdown_pct = self._drawdown_limit(limit_row.scalar())
 
                 drawdown_pct = (baseline - current_equity) / baseline
                 if drawdown_pct >= max_drawdown_pct:

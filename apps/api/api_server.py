@@ -39,6 +39,7 @@ from scripts.reset_local_state_after_exchange_reset import (
     last_local_activity, wipe_tables,
 )
 from risk import emergency_events
+from risk.limits import RISK_SETTING_BOUNDS
 from risk.position_rules import exit_price_problem
 from execution.brokers.binance_rest import BinanceRestClient
 from market_data.adapters.binance_symbol_validator import is_well_formed_symbol, symbol_exists_on_binance, get_live_price
@@ -251,30 +252,32 @@ class ExposureCapPayload(BaseModel):
     # % of the day's starting equity, BTC-weighted (risk/exposure_rules.py).
     cap_pct: Optional[float] = Field(default=None, ge=5, le=200)
 
+# (lowest, highest) per Risk tab setting -- shared with the engine, which
+# refuses entries while a saved value is outside them (risk/limits.py).
+_CONCURRENT_RANGE, _AGGREGATE_RANGE, _DRAWDOWN_RANGE = (
+    RISK_SETTING_BOUNDS[key][1:] for key in ("max_concurrent_positions", "max_aggregate_notional_pct", "max_daily_drawdown_pct")
+)
+
 class RiskLimitsPayload(BaseModel):
     # How many positions may be open across ALL bots at once
     # (RiskEngine.validate_portfolio_exposure) -- a new entry is blocked
     # once this many are already open, regardless of which bot/strategy
     # generated the signal. Bounded 1-100 to match the Risk tab's dial.
-    max_concurrent_positions: int = Field(ge=1, le=100)
+    max_concurrent_positions: int = Field(ge=_CONCURRENT_RANGE[0], le=_CONCURRENT_RANGE[1])
     # Fraction 0-1 (e.g. 0.05 = 5%) of tradeable capacity (equity_baseline
     # x leverage) that may be committed across all open positions combined
     # -- "how much margin to use" as a portfolio-wide ceiling, independent
     # of the per-order cap (MAX_NOTIONAL_PER_ORDER_PCT, not dashboard-
-    # editable). Bounded 1-30% to match the Risk tab's dial -- note this
-    # sits below core/config/settings.py's own MAX_AGGREGATE_NOTIONAL_PCT
-    # fallback default (0.50), so the first save from this dashboard
-    # control will lower the live limit the next time trading_engine.py
-    # polls it.
-    max_aggregate_notional_pct: float = Field(ge=0.01, le=0.30)
+    # editable). Bounded 1-30% to match the Risk tab's dial.
+    max_aggregate_notional_pct: float = Field(ge=_AGGREGATE_RANGE[0], le=_AGGREGATE_RANGE[1])
     # Fraction 0-1 (e.g. 0.05 = 5%) of the day's starting equity baseline
     # that may be lost before monitor_loop.py's _check_global_drawdown
     # trips the emergency kill switch and flattens every open position.
     # Bounded 1-30% to match the Risk tab's dial -- below 1% the switch
     # would trip on ordinary noise, above 30% it stops being an "emergency"
-    # threshold. Falls back to core/config/settings.py's own
-    # MAX_DAILY_DRAWDOWN_PCT (0.05) until a value is saved here.
-    max_daily_drawdown_pct: float = Field(ge=0.01, le=0.30)
+    # threshold. Until all three are saved, the engine opens no new
+    # entries (risk/limits.py risk_settings_problem).
+    max_daily_drawdown_pct: float = Field(ge=_DRAWDOWN_RANGE[0], le=_DRAWDOWN_RANGE[1])
 
 class DynamicSizingPayload(BaseModel):
     enabled: bool
