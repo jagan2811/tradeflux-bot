@@ -32,7 +32,7 @@ from analytics.dashboard import summarize_holdings, summarize_monthly_pnl, summa
 from analytics.trade_history import fill_realized_pnl, summarize_fills
 from analytics.order_history import STATUS_GROUPS, slippage_pct, summarize_orders
 from analytics.positions_trend import bucket_ends, build_positions_trend, change_pct
-from analytics import signal_analytics
+from analytics import confidence_analysis, signal_analytics
 from monitoring import anomaly_scanner
 from scripts.reset_local_state_after_exchange_reset import (
     archive_and_clear_ledger, check_exchange_clear, exchange_balance_state, get_table_counts, kill_switch_is_active,
@@ -2747,6 +2747,32 @@ async def get_signal_analytics_coin(
     """One coin's KPIs, signal/confidence trend and signal history (newest first, paginated)."""
     f = _signal_filters(range_key, date_from, date_to, symbol, strategy, side, conf_min, conf_max, status, None)
     return await signal_analytics.coin_detail(session, f, limit=max(1, min(limit, 500)), offset=max(0, offset))
+
+
+@app.get("/api/confidence-analysis")
+async def get_confidence_analysis(
+    session: AsyncSession = Depends(get_db_session),
+    range_key: str = Query("7D", alias="range"),
+    date_from: Optional[str] = Query(None, alias="from"),
+    date_to: Optional[str] = Query(None, alias="to"),
+    symbol: Optional[str] = None, strategy: Optional[str] = None, side: Optional[str] = None,
+    edges: Optional[str] = None, thresholds: Optional[str] = None,
+    min_n: int = Query(confidence_analysis.DEFAULT_MIN_N, ge=1, le=10000),
+):
+    """
+    Confidence vs Outcome: actual results of executed signals grouped by
+    confidence range and by minimum-confidence threshold, time to outcome,
+    and whether confidence relates to results at all. `edges` and
+    `thresholds` are comma-separated percents. Rules (open trades, sample
+    sizes, ranges) are in analytics/confidence_analysis.py.
+    """
+    f = _signal_filters(range_key, date_from, date_to, symbol, strategy, side, 0.0, 100.0, None, None)
+    band_edges = confidence_analysis.parse_levels(edges, confidence_analysis.DEFAULT_EDGES)
+    if len(band_edges) < 2:
+        raise HTTPException(status_code=400, detail="Confidence ranges need at least two edges, e.g. 50,80,100.")
+    levels = confidence_analysis.parse_levels(thresholds, confidence_analysis.DEFAULT_THRESHOLDS)
+    data = await confidence_analysis.load(session, f, band_edges, levels, min_n, utcnow())
+    return {"range": range_key.upper(), "since": f.since.isoformat() + "Z", "until": f.until.isoformat() + "Z", **data}
 
 
 _SPARKLINE_CACHE: dict = {"at": 0.0, "points": None, "data": None}
