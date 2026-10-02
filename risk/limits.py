@@ -45,6 +45,25 @@ def risk_settings_problem(values: Mapping[str, object]) -> Optional[str]:
     return f"Risk settings need saving on the Risk tab ({'; '.join(problems)}). New entries are blocked until then."
 
 
+MAINNET_CONFIRMATION_PHRASE = "TRADE REAL MONEY"
+
+
+def is_mainnet(cfg) -> bool:
+    return cfg.TRADING_MODE == "live" and not cfg.BINANCE_TESTNET
+
+
+def require_mainnet_confirmation(cfg) -> None:
+    """Refuses to start the engine on a real Binance account unless .env says
+    MAINNET_CONFIRMATION=<MAINNET_CONFIRMATION_PHRASE> -- a deliberate step,
+    not a side effect of flipping BINANCE_TESTNET."""
+    if is_mainnet(cfg) and cfg.MAINNET_CONFIRMATION.strip() != MAINNET_CONFIRMATION_PHRASE:
+        raise ConfigurationError(
+            f"TRADING_MODE=live with BINANCE_TESTNET=False trades REAL money. To start anyway, set "
+            f"MAINNET_CONFIRMATION={MAINNET_CONFIRMATION_PHRASE} in .env -- after the demo drill and Phase 2 "
+            f"(SAFETY_AUDIT_2026-10-02_REVISED.md)."
+        )
+
+
 def check_env_limits(cfg) -> None:
     """Refuses to start on an .env-only limit outside its bounds."""
     for name, (lowest, highest, meaning) in ENV_LIMIT_BOUNDS.items():

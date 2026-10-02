@@ -41,6 +41,13 @@ class Settings(BaseSettings):
     #             active broker. Requires real (or testnet) API credentials.
     TRADING_MODE: Literal["paper", "live"] = "paper"
 
+    # Trading a real (mainnet) account -- TRADING_MODE=live with
+    # BINANCE_TESTNET=False -- also needs this set to exactly
+    # MAINNET_CONFIRMATION_PHRASE; the engine refuses to start otherwise
+    # (risk/limits.py require_mainnet_confirmation). Flipping one boolean
+    # shouldn't be all it takes to trade real money.
+    MAINNET_CONFIRMATION: str = ""
+
     # Starting simulated equity for the paper broker's account/PnL math.
     INITIAL_PAPER_BALANCE: float = 10000.0
 

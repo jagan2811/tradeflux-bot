@@ -49,7 +49,9 @@ from strategies.confluence_strategy import TrendConfluenceStrategy
 from strategies.goal_hunter_strategy import GoalHunterStrategy
 
 from risk.risk_manager import RiskManager
-from risk.limits import RISK_SETTING_BOUNDS, RiskEngine, check_env_limits, risk_settings_problem
+from risk.limits import (
+    RISK_SETTING_BOUNDS, RiskEngine, check_env_limits, is_mainnet, require_mainnet_confirmation, risk_settings_problem,
+)
 from risk import emergency_events, peak_drawdown
 from risk.kill_switch import EmergencyKillSwitch
 
@@ -1734,6 +1736,10 @@ class TradingEngine:
             on_lost=self._on_lock_lost, on_lapse=self._on_lock_lapse,
         ))
         logger.info(f"Starting Trading Engine | Mode: {settings.TRADING_MODE} | Testnet: {settings.BINANCE_TESTNET}")
+        if is_mainnet(settings):
+            logger.critical("[MAINNET] Trading engine starting on the REAL Binance account.")
+            await send_alert("Trading engine started on the REAL Binance account",
+                             "TRADING_MODE=live, BINANCE_TESTNET=False, mainnet confirmed in .env. Orders use real money.")
         logger.info(f"Subscribed Symbols: {self.symbols}")
 
         await self.broker.start()
@@ -1896,6 +1902,7 @@ class TradingEngine:
 async def main():
     try:
         require_alerts_in_live_mode()
+        require_mainnet_confirmation(settings)
         check_env_limits(settings)
     except ConfigurationError as e:
         logger.critical(f"Not starting: {e}")
