@@ -17,7 +17,7 @@ from core.models.events import CandleEvent, SignalEvent
 from core.models.enums import ExitReason, OrderSide
 from core.singleton_lock import claim_singleton, heartbeat_loop, watch_heartbeat
 from core.task_supervisor import TaskSupervisor
-from core.alerting import require_alerts_in_live_mode, send_alert
+from core.alerting import flush_alerts, require_alerts_in_live_mode, run_alert_worker, send_alert
 
 from database.connection import AsyncSessionLocal
 from risk.beta_tracker import BetaTracker
@@ -64,12 +64,16 @@ logger = setup_logger("TradingEngine")
 # previously every single WS tick triggered a fresh HTTP round trip.
 _TICK_BROADCAST_INTERVAL_SECONDS = 0.5
 
-# How often each symbol's live tick price is persisted to the live_prices
-# table (read by monitor_loop.py's drawdown check). Coarser than the
-# dashboard broadcast throttle above -- the drawdown check only polls every
-# MONITOR_LOOP_INTERVAL_SECONDS anyway, so writing more often than that
-# would just add DB load with no one reading the extra freshness.
+# How often the latest live tick price of every coin is written to the
+# live_prices table (read by the API's position views and the drawdown
+# fallback), all coins in one write -- see _write_live_prices.
 _LIVE_PRICE_DB_WRITE_INTERVAL_SECONDS = 2.0
+
+# Dashboard pushes (ticks, signals, logs) waiting for _publish_to_dashboard,
+# and how long one may take. They're best-effort: a full queue drops the push
+# rather than slowing the market-data handler or the signal worker.
+_DASHBOARD_QUEUE_SIZE = 1000
+_DASHBOARD_PUSH_TIMEOUT_SECONDS = 2.0
 
 # Every strategy class this engine knows how to run, keyed by the
 # strategy_id stored in the `bots` table (database/models/bot.py). Used
@@ -335,7 +339,10 @@ class TradingEngine:
 
         self._http_client: Optional[httpx.AsyncClient] = None
         self._last_tick_broadcast: Dict[str, float] = {}
-        self._last_live_price_write: Dict[str, float] = {}
+        # Pushes for _publish_to_dashboard, and the newest tick price per coin
+        # not yet written by _write_live_prices.
+        self._dashboard_queue: asyncio.Queue = asyncio.Queue(maxsize=_DASHBOARD_QUEUE_SIZE)
+        self._unwritten_live_prices: Dict[str, float] = {}
 
         # position_id -> consecutive-mismatch count, for
         # _poll_position_reconciliation's grace period -- see
@@ -372,14 +379,29 @@ class TradingEngine:
     # Internal dashboard notifications (best-effort, never blocks trading)
     # ------------------------------------------------------------------
     async def _post_internal(self, path: str, json_body: dict) -> None:
+        """Queues a push to the dashboard and returns at once: the market-data
+        handler and the signal worker used to await each one (10 s timeout),
+        so a slow API stalled ticks, candles and entries for every coin (#14
+        in SAFETY_AUDIT_2026-10-02_REVISED.md). A full queue drops it."""
+        try:
+            self._dashboard_queue.put_nowait((path, json_body))
+        except asyncio.QueueFull:
+            logger.debug(f"Dashboard push to {path} dropped: queue full.")
+
+    async def _publish_to_dashboard(self) -> None:
+        """Sends queued dashboard pushes one at a time (a background loop)."""
         if self._http_client is None:
             self._http_client = httpx.AsyncClient(
-                base_url=settings.INTERNAL_API_BASE_URL, timeout=settings.HTTP_TIMEOUT_SECONDS
+                base_url=settings.INTERNAL_API_BASE_URL, timeout=_DASHBOARD_PUSH_TIMEOUT_SECONDS,
             )
-        try:
-            await self._http_client.post(path, json=json_body)
-        except Exception as e:
-            logger.debug(f"Internal API push to {path} failed (non-critical, dashboard-only): {e}")
+        while self.is_running:
+            path, json_body = await self._dashboard_queue.get()
+            try:
+                await self._http_client.post(path, json=json_body)
+            except Exception as e:
+                logger.debug(f"Internal API push to {path} failed (non-critical, dashboard-only): {e}")
+            finally:
+                self._dashboard_queue.task_done()
 
     async def _maybe_broadcast_tick(self, symbol: str, price: float, change_pct: float) -> None:
         now = time.monotonic()
@@ -389,27 +411,35 @@ class TradingEngine:
         self._last_tick_broadcast[symbol] = now
         await self._post_internal("/api/internal/tick", {"symbol": symbol, "price": price, "change_pct": change_pct})
 
-    async def _maybe_persist_live_price(self, symbol: str, price: float) -> None:
+    def _note_live_price(self, symbol: str, price: float) -> None:
+        """Keeps the newest tick price for _write_live_prices -- nothing is
+        awaited on the market-data path (it used to write each coin to the
+        database inline, up to every 2 s per coin)."""
+        self._unwritten_live_prices[symbol] = price
+
+    async def _write_live_prices(self) -> None:
         """
-        Throttled upsert into live_prices -- the drawdown check in
-        monitor_loop.py (a separate process, no WS connection of its own)
-        reads this instead of the 1-minute candlesticks table, so it can
-        react to a fast move within the same minute instead of only at the
-        next candle close. Best-effort: a failed write here should never
-        interrupt tick processing.
+        Every _LIVE_PRICE_DB_WRITE_INTERVAL_SECONDS, upserts the newest tick
+        price of every coin that ticked into live_prices, in one write -- read
+        by the API's position views and the monitor's drawdown fallback.
+        Best-effort: a failed write keeps the prices for the next one.
         """
-        now = time.monotonic()
-        last = self._last_live_price_write.get(symbol, 0.0)
-        if now - last < _LIVE_PRICE_DB_WRITE_INTERVAL_SECONDS:
-            return
-        self._last_live_price_write[symbol] = now
-        try:
-            async with AsyncSessionLocal() as session:
-                repo = TradingRepository(session)
-                await repo.update_live_price(symbol, price)
-                await session.commit()
-        except Exception as e:
-            logger.debug(f"Failed to persist live price for {symbol}: {e}")
+        while self.is_running:
+            await asyncio.sleep(_LIVE_PRICE_DB_WRITE_INTERVAL_SECONDS)
+            if not self._unwritten_live_prices:
+                continue
+            prices, self._unwritten_live_prices = self._unwritten_live_prices, {}
+            try:
+                async with AsyncSessionLocal() as session:
+                    await session.execute(text("""
+                        INSERT INTO live_prices (symbol, price, updated_at)
+                        VALUES (:symbol, :price, NOW())
+                        ON CONFLICT (symbol) DO UPDATE SET price = EXCLUDED.price, updated_at = EXCLUDED.updated_at
+                    """), [{"symbol": symbol, "price": price} for symbol, price in prices.items()])
+                    await session.commit()
+            except Exception as e:
+                logger.debug(f"Writing live prices failed (retried next round): {e}")
+                self._unwritten_live_prices = {**prices, **self._unwritten_live_prices}
 
     async def _notify_signal(self, signal: SignalEvent, traded: bool) -> None:
         await self._post_internal("/api/internal/log", {
@@ -1523,7 +1553,7 @@ class TradingEngine:
                     self.broker.update_mock_price(symbol, price)
 
                 await self._maybe_broadcast_tick(symbol, price, change_pct)
-                await self._maybe_persist_live_price(symbol, price)
+                self._note_live_price(symbol, price)
                 logger.debug(f"[TICK] {symbol} @ {price} ({change_pct:+.2f}%)")
 
             elif "kline" in stream_name:
@@ -1646,6 +1676,8 @@ class TradingEngine:
         self._singleton_instance_id = await claim_singleton("trading_engine")
 
         self.is_running = True
+        # First, so every alert from here on is delivered in the background.
+        self._loops.start("alerts", run_alert_worker)
         # Straight after claiming the lock, before the (slow) startup work:
         # warm-up alone takes 30-60 s, longer than the 30 s after which
         # another instance may claim a lock whose heartbeat went quiet.
@@ -1720,7 +1752,9 @@ class TradingEngine:
         self._loops.start("periodic_naked_position_guard", self._periodic_naked_position_guard)  # ← re-arms a missing SL/TP leg (D11)
         self._loops.start("poll_custom_watchlist", self._poll_custom_watchlist)   # ← bridges dashboard-added watchlist coins
         self._loops.start("signal_recorder", self.signal_recorder.run)       # ← stores signals for Signal Analytics
-        self._loops.start("signal_worker", self._signal_worker)            # ← acts on signals off the market-data socket
+        self._loops.start("signal_worker", self._signal_worker)
+        self._loops.start("dashboard_publisher", self._publish_to_dashboard)  # ← ticks/signals/logs to the dashboard
+        self._loops.start("live_price_writer", self._write_live_prices)  # ← live_prices, all coins every 2 s            # ← acts on signals off the market-data socket
 
         await self.ws_adapter.connect(self.handle_message)
 
@@ -1743,6 +1777,7 @@ class TradingEngine:
             await asyncio.wait_for(self.stop(), timeout=10)
         except Exception as e:
             logger.error(f"Clean shutdown after losing the lock failed: {e}")
+        await flush_alerts(5)                   # its "lock taken over" alert goes out first
         os._exit(3)
 
     async def _apply_dynamic_sizing(self, strategy, max_concurrent: int, max_aggregate_notional_pct: float, equity_baseline: float) -> None:
@@ -1805,6 +1840,7 @@ class TradingEngine:
         await self.broker.stop()
         if self._http_client is not None:
             await self._http_client.aclose()
+        await flush_alerts(5)
         logger.info("Shutdown complete.")
 
 

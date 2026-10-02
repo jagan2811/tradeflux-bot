@@ -10,7 +10,7 @@ from core.logging import setup_logger, enable_dashboard_notifications
 from core.time_utils import trading_day_start, utcnow
 from core.config.settings import settings
 from core.healthchecks import PING_EVERY_SECONDS, HealthcheckPinger
-from core.alerting import require_alerts_in_live_mode, send_alert
+from core.alerting import flush_alerts, require_alerts_in_live_mode, run_alert_worker, send_alert
 from core.exceptions import ConfigurationError, EquityUnavailableError
 from core.singleton_lock import claim_singleton, heartbeat_loop, watch_heartbeat
 from core.task_supervisor import TaskSupervisor
@@ -316,6 +316,7 @@ class SystemMonitor:
         instance_id = await claim_singleton("monitor_loop")
         self.is_running = True
         logger.info("Starting System Monitor Loop...")
+        self._loops.start("alerts", run_alert_worker)    # alerts go out in the background
         self._loops.start("heartbeat", lambda: heartbeat_loop(
             "monitor_loop", instance_id, lambda: self.is_running, on_lost=self._on_lock_lost,
         ))
@@ -340,6 +341,7 @@ class SystemMonitor:
         """Another monitor took the lock over -- exit instead of running two."""
         logger.critical("[LOCK LOST] Another monitor loop took over -- this instance exits.")
         self.stop()
+        await flush_alerts(5)                   # its "lock taken over" alert goes out first
         os._exit(3)
 
     def stop(self):
