@@ -1072,6 +1072,37 @@ async def get_bots_summary(session: AsyncSession = Depends(get_db_session)):
         "strategies":        sorted(by_strategy.values(), key=lambda r: (-r["running"], -r["total"], r["name"])),
     }
 
+@app.post("/api/bots/bulk-action", dependencies=[Depends(verify_api_key)])
+async def manage_all_bots(request: BotActionRequest, session: AsyncSession = Depends(get_db_session)):
+    """
+    Bot Center's Run all / Pause all. "start" runs every bot that isn't
+    running (paused or stopped); "pause" pauses every running bot and
+    leaves stopped ones stopped. Same bot_status rows as the per-bot action,
+    so the trading engine picks it up within 10 s (_poll_bot_commands).
+    A paused bot opens no new trades; its open positions and their
+    take-profits stay.
+    """
+    if request.action not in ("start", "pause"):
+        raise HTTPException(status_code=400, detail="Invalid action. Must be 'start' or 'pause'.")
+    if request.action == "start" and await kill_switch_is_active():
+        raise HTTPException(status_code=403, detail="New entries are stopped. Resume trading before starting bots.")
+    new_status = "Running" if request.action == "start" else "Paused"
+    # A bot with no bot_status row is shown as Running (GET /api/bots), so
+    # it's paused here too, and given a row when started.
+    which = ("s.status IS DISTINCT FROM 'Running'" if request.action == "start"
+             else "COALESCE(s.status, 'Running') = 'Running'")
+    changed = (await session.execute(text(f"""
+        INSERT INTO bot_status (bot_id, status, updated_at)
+        SELECT b.id, :status, NOW() FROM bots b LEFT JOIN bot_status s ON s.bot_id = b.id
+        WHERE {which}
+        ON CONFLICT (bot_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at
+        RETURNING bot_id
+    """), {"status": new_status})).scalars().all()
+    await session.commit()
+    logger.info(f"[BOTS] {request.action} all: {len(changed)} bot(s) now {new_status}.")
+    return {"status": "success", "new_state": new_status, "changed": len(changed), "bot_ids": sorted(changed)}
+
+
 @app.post("/api/bots/{bot_id}/action", dependencies=[Depends(verify_api_key)])
 async def manage_bot(
     bot_id:  int,

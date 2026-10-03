@@ -2370,6 +2370,40 @@
                 return () => clearInterval(interval);
             }, []);
 
+            // Run all / Pause all: one request for every bot (POST /api/bots/bulk-action).
+            const [bulkBusy, setBulkBusy] = useState(null);
+            const handleBulkAction = async (action) => {
+                const notRunning = bots.filter(b => b.status !== 'Running');
+                const running = bots.filter(b => b.status === 'Running');
+                const question = action === 'start'
+                    ? `Start ${notRunning.length} bot(s)` + (notRunning.some(b => b.status === 'Stopped') ? ', including stopped ones' : '') + '? They trade on their next signal.'
+                    : `Pause ${running.length} running bot(s)? They stop opening new trades. Open positions and their take-profits stay.`;
+                if (!window.confirm(question)) return;
+                setBulkBusy(action);
+                try {
+                    const res = await fetch('http://localhost:8000/api/bots/bulk-action', {
+                        method: 'POST',
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ action })
+                    });
+                    const body = await res.json().catch(() => ({}));
+                    if (res.ok) {
+                        const changed = new Set(body.bot_ids || []);
+                        setBots(prev => prev.map(b => changed.has(b.id) ? { ...b, status: body.new_state } : b));
+                        showToast(`${body.changed} bot(s) ${action === 'start' ? 'started' : 'paused'}`);
+                    } else if (res.status === 401 || (res.status === 403 && !body.detail)) {
+                        showToast('Couldn’t change bots: set the Internal API Key first (top-right key icon).');
+                    } else {
+                        showToast(typeof body.detail === 'string' ? body.detail : `Failed to ${action} all bots`);
+                    }
+                } catch (err) {
+                    console.error('Bulk action error:', err);
+                    showToast('Error connecting to API');
+                } finally {
+                    setBulkBusy(null);
+                }
+            };
+
             // Handle API calls for bot actions (Start/Pause/Stop)
             const handleBotAction = async (botId, action, botName) => {
                 try {
@@ -2462,14 +2496,28 @@
                 <div className="flex flex-col gap-6 w-full">
                     {/* Filter & Search Bar Area */}
                     <div className="flex flex-col gap-4">
-                        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                            <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-col lg:flex-row lg:flex-wrap lg:items-center justify-between gap-4">
+                            <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
                                 <button onClick={() => setStatusFilter('All Bots')} className={`px-4 py-2 text-sm font-bold rounded-lg outline-none transition-colors flex items-center gap-2 ${statusFilter === 'All Bots' ? 'bg-emerald-500 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-white hover:bg-slate-50 dark:hover:bg-zinc-900/50'}`}>All Bots <FilterCountBadge count={totalCount} active={statusFilter === 'All Bots'} /></button>
                                 <button onClick={() => setStatusFilter('Running')} className={`px-4 py-2 text-sm font-medium rounded-lg outline-none transition-colors flex items-center gap-2 ${statusFilter === 'Running' ? 'bg-zinc-800 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-white hover:bg-slate-50 dark:hover:bg-zinc-900/50'}`}>Running <FilterCountBadge count={runningCount} active={statusFilter === 'Running'} /></button>
                                 <button onClick={() => setStatusFilter('Paused')} className={`px-4 py-2 text-sm font-medium rounded-lg outline-none transition-colors flex items-center gap-2 ${statusFilter === 'Paused' ? 'bg-zinc-800 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-white hover:bg-slate-50 dark:hover:bg-zinc-900/50'}`}>Paused <FilterCountBadge count={pausedCount} active={statusFilter === 'Paused'} /></button>
                                 <button onClick={() => setStatusFilter('Stopped')} className={`px-4 py-2 text-sm font-medium rounded-lg outline-none transition-colors flex items-center gap-2 ${statusFilter === 'Stopped' ? 'bg-zinc-800 text-white shadow-sm' : 'text-slate-500 dark:text-zinc-400 hover:text-white hover:bg-slate-50 dark:hover:bg-zinc-900/50'}`}>Stopped <FilterCountBadge count={stoppedCount} active={statusFilter === 'Stopped'} /></button>
                             </div>
-                            <div className="flex items-center gap-3 w-full lg:w-auto">
+                            <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 w-full lg:w-auto">
+                                <div className="flex items-center gap-2 shrink-0">
+                                    <button type="button" onClick={() => handleBulkAction('start')} disabled={!!bulkBusy || runningCount === totalCount}
+                                        title="Start every paused or stopped bot"
+                                        className="px-3.5 py-2 rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 text-sm font-bold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2 whitespace-nowrap transition-colors">
+                                        <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+                                        {bulkBusy === 'start' ? 'Starting…' : 'Run all'}
+                                    </button>
+                                    <button type="button" onClick={() => handleBulkAction('pause')} disabled={!!bulkBusy || runningCount === 0}
+                                        title="Pause every running bot (open positions stay)"
+                                        className="px-3.5 py-2 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 text-sm font-bold text-amber-700 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-500/20 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2 whitespace-nowrap transition-colors">
+                                        <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
+                                        {bulkBusy === 'pause' ? 'Pausing…' : 'Pause all'}
+                                    </button>
+                                </div>
                                 <div className="relative w-full lg:w-64">
                                     <input type="text" placeholder="Search bots..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="w-full bg-white dark:bg-[#121214] border border-slate-200 dark:border-zinc-800 rounded-xl px-4 py-2 text-sm text-slate-900 dark:text-white outline-none focus:border-emerald-500 transition-colors shadow-sm" />
                                 </div>
