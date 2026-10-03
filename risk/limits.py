@@ -79,7 +79,7 @@ class RiskEngine:
 
     Per-order and aggregate notional caps are percentages of
     equity_baseline * reference_leverage -- the day's frozen starting
-    equity scaled by one FIXED leverage (settings.MAX_LEVERAGE, 50x), not
+    equity scaled by one FIXED leverage (settings.MAX_LEVERAGE, 20x), not
     the leverage of whichever bot sent the signal:
       - A fixed dollar cap goes stale as the account grows or shrinks.
       - Equity alone (no leverage at all) is too tight for a small
@@ -88,9 +88,9 @@ class RiskEngine:
       - Each bot's own leverage (how this used to work) made the caps grow
         whenever a bot's leverage was raised, and gave a 5x and a 20x bot
         different caps for the same account.
-    E.g. at 50x: 5% x 50 = one order up to 250% of equity, and the Risk
-    tab's 10% "Max Margin Utilization" x 50 = all positions together up to
-    500% of equity.
+    With every bot at 20x the numbers are unchanged: 5% x 20 = one order up
+    to 100% of equity, and the Risk tab's 10% "Max Margin Utilization" x 20
+    = all positions together up to 200% of equity.
 
     Callers pass the day's frozen starting equity (not live equity) as
     equity_baseline, so these limits stay stable through a trading day

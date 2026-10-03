@@ -20,10 +20,7 @@ ROUND_TRIP_TAKER_FEE_PCT = TAKER_FEE_PCT * 2  # 0.08%, entry + exit
 # Highest leverage a bot may be set to (bot settings are validated against
 # it), and the fixed reference RiskEngine scales its notional caps by -- so
 # the caps never grow when a bot's leverage is raised. See RiskEngine.
-# Raised from 20 to 50 on 3 Oct 2026 (owner's choice): the Risk tab's Max
-# Margin Utilization % now allows 2.5x the total position size it did.
-# Binance's own per-coin maximum still applies (many coins allow less).
-MAX_LEVERAGE = 50
+MAX_LEVERAGE = 20
 
 
 class Settings(BaseSettings):

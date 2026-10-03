@@ -1,6 +1,5 @@
 import pytest
 
-from core.config.settings import MAX_LEVERAGE
 from core.exceptions import RiskViolationError
 from risk.limits import RiskEngine
 
@@ -92,28 +91,27 @@ def test_caps_scale_by_the_fixed_reference_leverage():
     """
     A small leveraged account must still be able to trade: at 1x, $30
     equity x 10% = $3 -- below any exchange minimum (confirmed live). The
-    caps use the fixed reference leverage (settings.MAX_LEVERAGE, 50x) by
-    default: $30 x 50 x 10% = $150, so a $4 order passes.
+    caps use the fixed reference leverage (settings.MAX_LEVERAGE, 20x) by
+    default: $30 x 20 x 10% = $60, so a $4 order passes.
     """
     at_one_x = RiskEngine(max_notional_per_order_pct=0.10, reference_leverage=1.0)
     default = RiskEngine(max_notional_per_order_pct=0.10)
     with pytest.raises(RiskViolationError):
         at_one_x.validate_order("SOLUSDT", price=100.0, quantity=0.04, equity_baseline=30.0, min_notional=1.0)
-    assert default.reference_leverage == MAX_LEVERAGE == 50
+    assert default.reference_leverage == 20
     assert default.validate_order("SOLUSDT", price=100.0, quantity=0.04, equity_baseline=30.0, min_notional=1.0) is True
 
 
-def test_live_caps_at_the_50x_reference():
-    """5% x 50 = one order up to 250% of equity; 10% x 50 = all positions up
-    to 500%, whatever each bot's own leverage (the reference rose from 20x
-    to 50x on 3 Oct 2026)."""
+def test_live_caps_match_the_numbers_before_the_change():
+    """5% x 20 = one order up to 100% of equity; 10% x 20 = all positions up
+    to 200% -- what every bot at 20x had before, for any bot's leverage now."""
     live = RiskEngine(max_notional_per_order_pct=0.05, max_aggregate_notional_pct=0.10, max_concurrent_positions=50)
-    assert live.validate_order("BTCUSDT", price=1.0, quantity=25_000.0, equity_baseline=10_000.0, min_notional=5) is True
-    with pytest.raises(RiskViolationError, match="250% of"):
-        live.validate_order("BTCUSDT", price=1.0, quantity=25_001.0, equity_baseline=10_000.0, min_notional=5)
-    assert live.validate_portfolio_exposure(0, 49_000.0, 1_000.0, equity_baseline=10_000.0) is True
-    with pytest.raises(RiskViolationError, match="500% of"):
-        live.validate_portfolio_exposure(0, 49_000.0, 1_001.0, equity_baseline=10_000.0)
+    assert live.validate_order("BTCUSDT", price=1.0, quantity=10_000.0, equity_baseline=10_000.0, min_notional=5) is True
+    with pytest.raises(RiskViolationError, match="100% of"):
+        live.validate_order("BTCUSDT", price=1.0, quantity=10_001.0, equity_baseline=10_000.0, min_notional=5)
+    assert live.validate_portfolio_exposure(0, 19_000.0, 1_000.0, equity_baseline=10_000.0) is True
+    with pytest.raises(RiskViolationError, match="200% of"):
+        live.validate_portfolio_exposure(0, 19_000.0, 1_001.0, equity_baseline=10_000.0)
 
 
 def test_drawdown_breach_raises(engine):
