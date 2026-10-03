@@ -191,6 +191,17 @@ async def collect_context(session, rest_client) -> ScanContext:
             ctx.broker_ok = True
         except Exception as e:
             ctx.broker_ok, ctx.broker_error = False, str(e)[:300]
+        if ctx.broker_ok:
+            # The ledger again, now -- see ScanContext.ledger_after.
+            qty: Dict[str, float] = {}
+            for symbol, side, size in (await session.execute(text(
+                "SELECT symbol, side, size FROM positions WHERE status = 'OPEN'"
+            ))).fetchall():
+                qty[symbol] = qty.get(symbol, 0.0) + (float(size) if _enum(side) == "LONG" else -float(size))
+            open_ids = {r[0] for r in (await session.execute(text(
+                "SELECT client_order_id FROM order_executions WHERE status IN ('PENDING_NEW', 'NEW', 'PARTIALLY_FILLED')"
+            ))).fetchall()}
+            ctx.ledger_after = {"position_qty": qty, "open_order_ids": open_ids}
     if ctx.equity is None:
         ctx.equity = await TradingRepository(session).get_current_equity(settings.INITIAL_PAPER_BALANCE)
 

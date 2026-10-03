@@ -75,6 +75,14 @@ class ScanContext:
     broker_error: Optional[str] = None
     broker_positions: Dict[str, float] = field(default_factory=dict)
     broker_orders: List[Dict] = field(default_factory=list)
+    # The ledger re-read straight after Binance was (see collect_context):
+    # signed open quantity per symbol and the ids of open orders. The scan
+    # reads the ledger first and Binance about half a second later, so a
+    # trade opening or closing in between looked like a mismatch (3 Oct
+    # 2026: two positions opened mid-scan were flagged "on Binance, not in
+    # the ledger"). A sync finding needs both reads to disagree. None
+    # without a broker read.
+    ledger_after: Optional[Dict] = None
     position_status_by_id: Dict[int, str] = field(default_factory=dict)
     heartbeats: Dict[str, Optional[float]] = field(default_factory=dict)
     market_data_age_s: Optional[float] = None
@@ -115,11 +123,14 @@ def check_ledger_broker_mismatch(ctx: ScanContext) -> List[Finding]:
     for p in ctx.positions:
         signed = p["size"] if p["side"] == "LONG" else -p["size"]
         ours_by_symbol[p["symbol"]] = ours_by_symbol.get(p["symbol"], 0.0) + signed
+    after = (ctx.ledger_after or {}).get("position_qty")
     for p in ctx.positions:
         real = ctx.broker_positions.get(p["symbol"], 0.0)
         ours = ours_by_symbol[p["symbol"]]
         if abs(real - ours) <= max(1e-9, abs(ours) * 1e-6):
             continue
+        if after is not None and abs(real - after.get(p["symbol"], 0.0)) <= max(1e-9, abs(real) * 1e-6):
+            continue  # the ledger caught up while Binance was being read
         flat = abs(real) < 1e-12
         out.append(Finding(
             "ledger_broker_mismatch", f"ledger_broker_mismatch:{p['id']}", "sync", "critical", _pos_component(p),
@@ -137,7 +148,7 @@ def check_ledger_broker_mismatch(ctx: ScanContext) -> List[Finding]:
 
 
 def check_untracked_broker_position(ctx: ScanContext) -> List[Finding]:
-    tracked = {p["symbol"] for p in ctx.positions}
+    tracked = {p["symbol"] for p in ctx.positions} | set((ctx.ledger_after or {}).get("position_qty", {}))
     return [
         Finding(
             "untracked_broker_position", f"untracked_broker_position:{symbol}", "sync", "critical", f"Binance · {symbol}",
@@ -177,7 +188,7 @@ def check_orphan_broker_orders(ctx: ScanContext) -> List[Finding]:
 
 
 def check_untracked_broker_orders(ctx: ScanContext) -> List[Finding]:
-    tracked = {o["client_order_id"] for o in ctx.open_orders}
+    tracked = {o["client_order_id"] for o in ctx.open_orders} | set((ctx.ledger_after or {}).get("open_order_ids", ()))
     out = []
     for o in ctx.broker_orders:
         cid = o["client_order_id"] or ""

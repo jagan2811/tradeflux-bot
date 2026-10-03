@@ -82,7 +82,7 @@ async def test_no_roster_or_a_failed_read_says_nothing(alerts):
 
 @pytest.fixture
 async def roster(db_session):
-    symbols = ["ZZMDFRESHUSDT", "ZZMDSTALEUSDT", "ZZMDNONEUSDT"]
+    symbols = ["ZZMDFRESHUSDT", "ZZMDSTALEUSDT", "ZZMDNONEUSDT", "ZZMDNEWUSDT"]
 
     async def clean():
         await db_session.execute(text("DELETE FROM candlesticks WHERE symbol = ANY(:s)"), {"s": symbols})
@@ -92,10 +92,12 @@ async def roster(db_session):
     await clean()
     now = utcnow()
     for i, symbol in enumerate(symbols):
+        # ZZMDNEWUSDT was only just loaded: not judged yet.
+        loaded = now if symbol == "ZZMDNEWUSDT" else now - timedelta(minutes=30)
         await db_session.execute(text("""
             INSERT INTO engine_bots (bot_id, symbol, strategy_id, instance_id, loaded_at, warmed, reported_at)
-            VALUES (:id, :s, 'TEST', 'test', :now, TRUE, :now)
-        """), {"id": 990001 + i, "s": symbol, "now": now})
+            VALUES (:id, :s, 'TEST', 'test', :loaded, TRUE, :now)
+        """), {"id": 990001 + i, "s": symbol, "loaded": loaded, "now": now})
     for symbol, age in (("ZZMDFRESHUSDT", 40), ("ZZMDSTALEUSDT", 900)):
         await db_session.execute(text("""
             INSERT INTO candlesticks (symbol, interval, timestamp, open, high, low, close, volume)
@@ -111,3 +113,4 @@ async def test_candle_ages_read_the_newest_candle_of_each_engine_coin(roster):
     assert ages["ZZMDFRESHUSDT"] == pytest.approx(40, abs=5)
     assert ages["ZZMDSTALEUSDT"] == pytest.approx(900, abs=5)
     assert ages["ZZMDNONEUSDT"] is None
+    assert "ZZMDNEWUSDT" not in ages, "a coin loaded moments ago has had no chance to store a candle"

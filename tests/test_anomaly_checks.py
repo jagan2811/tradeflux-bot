@@ -213,3 +213,34 @@ def test_unwarmed_bot_is_flagged_only_during_its_live_warmup_window():
 def test_roster_checks_stay_quiet_while_the_engine_is_down():
     ctx = roster_ctx([bot(1)], [], heartbeats={"trading_engine": 600, "monitor_loop": 4})
     assert keys(run_checks(ctx)[0]) == ["engine_down"]
+
+
+# --- A trade opening or closing while the scan reads ------------------------------------------
+# 3 Oct 2026: two positions opened between the scan's ledger read and its
+# Binance read were flagged "on Binance, not in the ledger" (and their
+# take-profits "not tracked"). The ledger is re-read after Binance; a sync
+# finding needs both reads to disagree.
+
+def test_a_position_opened_mid_scan_is_not_flagged():
+    ctx = healthy(positions=[], open_orders=[],
+                  broker_positions={"ETHUSDT": 0.041},
+                  broker_orders=[{"client_order_id": "NXS_EXIT_8634_TP", "symbol": "ETHUSDT"}],
+                  position_status_by_id={8634: "OPEN"},
+                  ledger_after={"position_qty": {"ETHUSDT": 0.041}, "open_order_ids": {"NXS_EXIT_8634_TP"}})
+    assert ac.check_untracked_broker_position(ctx) == []
+    assert ac.check_untracked_broker_orders(ctx) == []
+
+
+def test_a_position_closed_mid_scan_is_not_flagged():
+    ctx = healthy(positions=[position()], broker_positions={},
+                  ledger_after={"position_qty": {}, "open_order_ids": set()})
+    assert ac.check_ledger_broker_mismatch(ctx) == []
+
+
+def test_a_real_mismatch_is_still_reported_when_both_reads_agree():
+    still_missing = {"position_qty": {}, "open_order_ids": set()}
+    assert keys(ac.check_untracked_broker_position(healthy(broker_positions={"SOLUSDT": -3.0}, ledger_after=still_missing))) \
+        == ["untracked_broker_position"]
+    still_open = {"position_qty": {"KASUSDT": 100.0}, "open_order_ids": set()}
+    assert keys(ac.check_ledger_broker_mismatch(healthy(positions=[position()], broker_positions={}, ledger_after=still_open))) \
+        == ["ledger_broker_mismatch"]

@@ -322,17 +322,25 @@ class SystemMonitor:
             await self._check_market_data()
             await asyncio.sleep(self.MARKET_DATA_CHECK_SECONDS)
 
+    # A coin just added to the engine (a new bot, or every coin after an
+    # engine restart) has no fresh candle until the feed is subscribed and a
+    # minute closes -- 3 Oct 2026: "86 of 100 coins" alerted right after bots
+    # were added. Coins join the check once they've been loaded this long.
+    MARKET_DATA_ROSTER_GRACE_SECONDS = MARKET_DATA_STALE_SECONDS + 120
+
     async def _candle_ages(self) -> Dict[str, Optional[float]]:
         """Seconds since each of the engine's coins last stored a 1m candle
-        (None: none in the last day)."""
+        (None: none in the last day), for coins loaded at least
+        MARKET_DATA_ROSTER_GRACE_SECONDS ago."""
         async with AsyncSessionLocal() as session:
             rows = (await session.execute(text("""
                 SELECT r.symbol, EXTRACT(EPOCH FROM (NOW() AT TIME ZONE 'UTC' - MAX(c.timestamp))) AS age
-                FROM (SELECT DISTINCT symbol FROM engine_bots) r
+                FROM (SELECT symbol FROM engine_bots GROUP BY symbol
+                      HAVING MIN(loaded_at) <= NOW() AT TIME ZONE 'UTC' - make_interval(secs => :grace)) r
                 LEFT JOIN candlesticks c ON c.symbol = r.symbol AND c.interval = '1m'
                      AND c.timestamp > NOW() AT TIME ZONE 'UTC' - INTERVAL '1 day'
                 GROUP BY r.symbol
-            """))).fetchall()
+            """), {"grace": self.MARKET_DATA_ROSTER_GRACE_SECONDS})).fetchall()
         return {symbol: float(age) if age is not None else None for symbol, age in rows}
 
     async def _check_market_data(self) -> None:
