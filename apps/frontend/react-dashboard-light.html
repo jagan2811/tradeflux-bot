@@ -680,7 +680,6 @@
                                     grids:             cfg.grids             ?? 20,
                                     stop_loss_pct:     cfg.stop_loss_pct     ?? 5,
                                     take_profit_pct:   cfg.take_profit_pct   ?? 10,
-                                    auto_compound:     cfg.auto_compound     ?? true,
                                     leverage:          cfg.leverage          ?? 5,
                                     max_hold_minutes:  cfg.max_hold_minutes  ?? null,
                                     trailing_stop_enabled:        cfg.trailing_stop_enabled        ?? false,
@@ -696,7 +695,7 @@
                             setForm({
                                 name: bot.name, investment_amount: 10000,
                                 grid_lower: 25000, grid_upper: 45000, grids: 20,
-                                stop_loss_pct: 5, take_profit_pct: 10, auto_compound: true,
+                                stop_loss_pct: 5, take_profit_pct: 10,
                                 leverage: 5, max_hold_minutes: null,
                                 trailing_stop_enabled: false, trailing_stop_activation_pct: 1, trailing_stop_distance_pct: 0.5,
                             });
@@ -726,7 +725,6 @@
                             grids:             parseInt(form.grids, 10),
                             stop_loss_pct:     parseFloat(form.stop_loss_pct),
                             take_profit_pct:   parseFloat(form.take_profit_pct),
-                            auto_compound:     !!form.auto_compound,
                             leverage:          parseFloat(form.leverage),
                             max_hold_minutes:  form.max_hold_minutes === null ? null : parseInt(form.max_hold_minutes, 10),
                             trailing_stop_enabled:        !!form.trailing_stop_enabled,
@@ -884,16 +882,6 @@
                                                 onChange={e => setField('leverage', e.target.value)} className={inputCls + " pr-8"} />
                                             <span className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500">x</span>
                                         </div>
-                                    </div>
-                                    <div className="flex items-center justify-between p-4 bg-slate-50 dark:bg-zinc-900/30 border border-slate-200 dark:border-zinc-800 rounded-xl">
-                                        <div>
-                                            <div className="text-sm font-bold text-slate-900 dark:text-white">Auto-compound profits</div>
-                                            <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5">Reinvest profits into the grid</div>
-                                        </div>
-                                        <button onClick={() => setField('auto_compound', !form.auto_compound)}
-                                            className={`w-11 h-6 rounded-full relative transition-colors ${form.auto_compound ? 'bg-brand-purple' : 'bg-slate-300 dark:bg-zinc-700'}`}>
-                                            <span className={`absolute top-1 w-4 h-4 bg-white rounded-full transition-transform ${form.auto_compound ? 'left-6' : 'left-1'}`}></span>
-                                        </button>
                                     </div>
                                     <div className="p-4 bg-slate-50 dark:bg-zinc-900/30 border border-slate-200 dark:border-zinc-800 rounded-xl space-y-3">
                                         <div className="flex items-center justify-between">
@@ -1204,7 +1192,7 @@
             name: '', symbols: [], strategy: 'EMA_CROSS_V1',
             investment_amount: 250, stop_loss_pct: 0.5, take_profit_pct: 1.0,
             stop_loss_enabled: true,
-            leverage: 10, auto_compound: true, max_hold_minutes: null,
+            leverage: 10, max_hold_minutes: null,
             grid_lower: '', grid_upper: '', grids: 20,
             fast_period: 9, slow_period: 21,
             rsi_period: 14, atr_period: 14, rsi_oversold: 40, rsi_overbought: 60,
@@ -1360,7 +1348,6 @@
                 stop_loss_enabled: !!form.stop_loss_enabled,
                 take_profit_pct: parseFloat(form.take_profit_pct),
                 leverage: parseFloat(form.leverage),
-                auto_compound: !!form.auto_compound,
                 max_hold_minutes: form.max_hold_minutes === null ? null : parseInt(form.max_hold_minutes, 10),
                 grid_lower: form.strategy === 'GRID_V1' && form.symbols.length === 1 && form.grid_lower !== '' ? parseFloat(form.grid_lower) : null,
                 grid_upper: form.strategy === 'GRID_V1' && form.symbols.length === 1 && form.grid_upper !== '' ? parseFloat(form.grid_upper) : null,
@@ -1914,16 +1901,6 @@
                                         onChange={e => setField('leverage', e.target.value)} className={inputCls + " pr-8"} />
                                     <span className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500">x</span>
                                 </div>
-                            </div>
-                            <div className="flex items-center justify-between p-4 bg-slate-50 dark:bg-zinc-900/30 border border-slate-200 dark:border-zinc-800 rounded-xl">
-                                <div>
-                                    <div className="text-sm font-bold text-slate-900 dark:text-white">Auto-compound profits</div>
-                                    <div className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5">Reinvest profits into position sizing</div>
-                                </div>
-                                <button onClick={() => setField('auto_compound', !form.auto_compound)}
-                                    className={`w-11 h-6 rounded-full relative transition-colors ${form.auto_compound ? 'bg-brand-purple' : 'bg-slate-300 dark:bg-zinc-700'}`}>
-                                    <span className={`absolute top-1 w-4 h-4 bg-white rounded-full transition-transform ${form.auto_compound ? 'left-6' : 'left-1'}`}></span>
-                                </button>
                             </div>
                         </div>
 

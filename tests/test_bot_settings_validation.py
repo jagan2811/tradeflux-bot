@@ -10,7 +10,7 @@ from core.config.settings import settings
 
 VALID_SETTINGS = {
     "investment_amount": 2163, "grids": 20, "stop_loss_pct": 0.5, "take_profit_pct": 1.0,
-    "auto_compound": True, "leverage": 20, "max_hold_minutes": None,
+    "leverage": 20, "max_hold_minutes": None,
 }
 
 

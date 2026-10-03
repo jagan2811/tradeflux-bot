@@ -11,7 +11,6 @@ def make_strategy(**config_overrides):
         "grids": 10,          # spacing = 100
         "investment_amount": 10000.0,
         "stop_loss_pct": 5.0,
-        "auto_compound": False,
         **config_overrides,
     })
     return s
@@ -97,12 +96,3 @@ async def test_last_entry_cell_resets_after_flat_transition():
     # re-entry at the same cell.
     signals = await s.process_candle(FakeCandle("ETHUSDT", 2450.0))
     assert len(signals) == 1
-
-
-async def test_auto_compound_increases_position_size(monkeypatch):
-    s = make_strategy(auto_compound=True)
-    s._compounded_profit = 500.0  # pretend refresh_config already found $500 realized profit
-
-    signals = await s.process_candle(FakeCandle("ETHUSDT", 2450.0))
-    expected_qty = ((10000.0 / 10) + 500.0) / 2450.0
-    assert signals[0].suggested_quantity == pytest.approx(expected_qty, rel=1e-4)

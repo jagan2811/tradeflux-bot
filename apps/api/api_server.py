@@ -194,7 +194,6 @@ class BotSettingsPayload(BaseModel):
     grids: int = Field(ge=2, le=500)
     stop_loss_pct: float = Field(gt=0, le=50)
     take_profit_pct: float = Field(gt=0, le=100)
-    auto_compound: bool
     leverage: float = Field(ge=1, le=MAX_LEVERAGE)
     # None = no deadline (the default) -- a position can sit open until its
     # own SL/TP closes it. A value force-closes it at market once it's been
@@ -323,7 +322,6 @@ class CreateBotPayload(BaseModel):
     stop_loss_enabled: bool  = True
     take_profit_pct:   float = Field(default=1.0, gt=0, le=100)
     leverage:           float = Field(default=5.0, ge=1, le=MAX_LEVERAGE)
-    auto_compound:     bool  = True
     max_hold_minutes:  Optional[int] = Field(default=None, ge=1, le=10_080)
     # Only meaningful (and only editable from the Create Bot form) for
     # GRID_V1, where the grid range *is* the strategy; for SCALPER_PRO_V1
@@ -893,12 +891,12 @@ async def create_bot(
             (bot_id, investment_amount, grid_lower, grid_upper, grids,
              stop_loss_pct, stop_loss_enabled, take_profit_pct, auto_compound, leverage, max_hold_minutes,
              trailing_stop_enabled, trailing_stop_activation_pct, trailing_stop_distance_pct)
-        VALUES (:id, :inv, :gl, :gu, :g, :sl, :sle, :tp, :ac, :lev, :mhm, :tse, :tsa, :tsd)
+        VALUES (:id, :inv, :gl, :gu, :g, :sl, :sle, :tp, FALSE, :lev, :mhm, :tse, :tsa, :tsd)
     """), {
         "id": bot.id, "inv": payload.investment_amount,
         "gl": grid_lower, "gu": grid_upper, "g": payload.grids,
         "sl": payload.stop_loss_pct, "sle": payload.stop_loss_enabled, "tp": payload.take_profit_pct,
-        "ac": payload.auto_compound, "lev": payload.leverage,
+        "lev": payload.leverage,
         "mhm": payload.max_hold_minutes,
         "tse": trailing_stop_enabled, "tsa": 1.0, "tsd": 0.5,
     })
@@ -1154,7 +1152,6 @@ async def get_bot_settings(
         "grids":             20,
         "stop_loss_pct":     5.0,
         "take_profit_pct":   10.0,
-        "auto_compound":     True,
         "leverage":          5.0,
         "max_hold_minutes":  None,
         "trailing_stop_enabled": False,
@@ -1169,7 +1166,8 @@ async def get_bot_settings(
         )
         row = result.mappings().fetchone()
         if row:
-            return dict(row)
+            # auto_compound: a removed setting, still a column -- nothing reads it.
+            return {k: v for k, v in dict(row).items() if k != "auto_compound"}
     except Exception as e:
         logger.error(f"Failed to fetch settings for bot {bot_id}: {e}")
 
@@ -1185,9 +1183,9 @@ async def update_bot_settings(
     await session.execute(text("""
         INSERT INTO bot_configs
             (bot_id, investment_amount, grid_lower, grid_upper, grids,
-             stop_loss_pct, take_profit_pct, auto_compound, leverage, max_hold_minutes,
+             stop_loss_pct, take_profit_pct, leverage, max_hold_minutes,
              trailing_stop_enabled, trailing_stop_activation_pct, trailing_stop_distance_pct)
-        VALUES (:id, :inv, :gl, :gu, :g, :sl, :tp, :ac, :lev, :mhm, :tse, :tsa, :tsd)
+        VALUES (:id, :inv, :gl, :gu, :g, :sl, :tp, :lev, :mhm, :tse, :tsa, :tsd)
         ON CONFLICT (bot_id) DO UPDATE SET
             investment_amount = EXCLUDED.investment_amount,
             grid_lower        = EXCLUDED.grid_lower,
@@ -1195,7 +1193,6 @@ async def update_bot_settings(
             grids             = EXCLUDED.grids,
             stop_loss_pct     = EXCLUDED.stop_loss_pct,
             take_profit_pct   = EXCLUDED.take_profit_pct,
-            auto_compound     = EXCLUDED.auto_compound,
             leverage          = EXCLUDED.leverage,
             max_hold_minutes  = EXCLUDED.max_hold_minutes,
             trailing_stop_enabled        = EXCLUDED.trailing_stop_enabled,
@@ -1205,7 +1202,7 @@ async def update_bot_settings(
         "id": bot_id, "inv": payload.investment_amount,
         "gl": payload.grid_lower,  "gu": payload.grid_upper,
         "g":  payload.grids,       "sl": payload.stop_loss_pct,
-        "tp": payload.take_profit_pct, "ac": payload.auto_compound,
+        "tp": payload.take_profit_pct,
         "lev": payload.leverage, "mhm": payload.max_hold_minutes,
         "tse": payload.trailing_stop_enabled,
         "tsa": payload.trailing_stop_activation_pct,

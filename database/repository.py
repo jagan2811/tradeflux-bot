@@ -27,7 +27,6 @@ _DEFAULT_BOT_CONFIG = {
     "grids": 20,
     "stop_loss_pct": 5.0,
     "take_profit_pct": 10.0,
-    "auto_compound": True,
     "leverage": 5.0,
     "max_hold_minutes": None,
     "trailing_stop_enabled": False,

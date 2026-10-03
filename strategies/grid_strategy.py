@@ -32,10 +32,6 @@ class GridStrategy(BaseStrategy):
       - stop_loss_pct (from bot_configs, same field every other bot uses)
         is kept as a hard safety net in case price breaks out of the
         whole range instead of oscillating within it.
-      - Auto-compound: realized PnL already booked by this bot is queried
-        each refresh and added to the capital used for sizing the next
-        entry, so a winning bot's position size grows over time instead
-        of being pinned to the flat investment_amount / grids per trade.
       - Once flat again (a bracket fired), the "last entry cell" memory
         resets, so the same cell can transact again on the next dip —
         this is ordinary strategy memory, not position-truth state: it
@@ -57,9 +53,7 @@ class GridStrategy(BaseStrategy):
             "grids": 20,
             "investment_amount": 10000.0,
             "stop_loss_pct": 5.0,
-            "auto_compound": True,
         }
-        self._compounded_profit = 0.0
         self._last_entry_cell: Optional[int] = None
         self._was_flat = True
 
@@ -68,7 +62,7 @@ class GridStrategy(BaseStrategy):
         return None
 
     async def refresh_config(self):
-        """Fetches the latest grid constraints and this bot's realized PnL (for compounding)."""
+        """Fetches the latest grid constraints."""
         async with AsyncSessionLocal() as session:
             result = await session.execute(
                 text("SELECT * FROM bot_configs WHERE bot_id = :bot_id"),
@@ -77,15 +71,6 @@ class GridStrategy(BaseStrategy):
             row = result.mappings().fetchone()
             if row:
                 self.config = dict(row)
-
-            if self.config.get("auto_compound"):
-                pnl_result = await session.execute(
-                    text("SELECT COALESCE(SUM(realized_pnl), 0) FROM positions WHERE bot_id = :bot_id AND status = 'CLOSED'"),
-                    {"bot_id": self.bot_id},
-                )
-                self._compounded_profit = max(0.0, float(pnl_result.scalar() or 0.0))
-            else:
-                self._compounded_profit = 0.0
 
     def _grid_spacing(self) -> float:
         grids = max(1, int(self.config.get("grids") or 20))
@@ -128,7 +113,7 @@ class GridStrategy(BaseStrategy):
         grids = max(1, int(self.config.get("grids") or 20))
         investment_amount = float(self.config.get("investment_amount") or 10000.0)
 
-        capital_per_cell = (investment_amount / grids) + self._compounded_profit
+        capital_per_cell = investment_amount / grids
         if capital_per_cell <= 0 or close <= 0:
             return []
         qty = round(capital_per_cell / close, 6)
