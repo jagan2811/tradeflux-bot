@@ -1804,15 +1804,7 @@ async def get_portfolio_summary(
     ledger = await _load_ledger_events(session)
 
     async def equity_asof(ts) -> float:
-        # No shortcut to initial_balance before inception: funding charged
-        # before the first trade (e.g. carried over from before a local DB
-        # reset) is already in current_equity, so it belongs in every
-        # baseline too or it shows up as a loss inside each period.
-        if ledger is None:
-            return initial_balance
-        open_then = [p for p in ledger["positions"] if p["opened_at"] <= ts and (p["closed_at"] is None or p["closed_at"] > ts)]
-        prices = await _prices_at(session, {p["symbol"] for p in open_then}, ts)
-        return ledger_value_at(ts, initial_balance, ledger["events"], open_then, prices)
+        return await _ledger_equity_at(session, ledger, initial_balance, ts)
 
     equity_yesterday = await equity_asof(now - timedelta(days=1))
     equity_7d_ago = await equity_asof(now - timedelta(days=7))
@@ -2401,6 +2393,21 @@ async def _closes_by_symbol(session: AsyncSession, symbols, since, unit: str) ->
     return closes
 
 
+async def _ledger_equity_at(session: AsyncSession, ledger: Optional[dict], initial_balance: float, ts) -> float:
+    """What the ledger (_load_ledger_events) was worth at `ts`: realized P/L,
+    entry fees and funding before it, plus positions open then at their
+    price then -- the baseline every "P&L over period X" is measured from."""
+    # No shortcut to initial_balance before inception: funding charged
+    # before the first trade (e.g. carried over from before a local DB
+    # reset) is already in current equity, so it belongs in every
+    # baseline too or it shows up as a loss inside each period.
+    if ledger is None:
+        return initial_balance
+    open_then = [p for p in ledger["positions"] if p["opened_at"] <= ts and (p["closed_at"] is None or p["closed_at"] > ts)]
+    prices = await _prices_at(session, {p["symbol"] for p in open_then}, ts)
+    return ledger_value_at(ts, initial_balance, ledger["events"], open_then, prices)
+
+
 async def _prices_at(session: AsyncSession, symbols, ts) -> dict:
     """Each symbol's last 1m close at or before ts (looking back at most a
     day), for valuing positions as of that moment."""
@@ -2585,8 +2592,11 @@ async def get_dashboard_period_stats(
 ):
     """
     Closed-trade count (wins = net of fees above zero, same rule as the
-    overview's 30-day figures) and commission paid over 1D, 1W, 1M, YTD, 1Y
-    or ALL -- the Dashboard's Trades and Fees cards let each pick its own window.
+    overview's 30-day figures), commission paid and net P&L over 1D, 1W, 1M,
+    YTD, 1Y or ALL -- the Dashboard's P&L, Trades and Fees cards each pick
+    their own window. P&L is measured like the summary's 24h figure: equity
+    now against the ledger's value at the window's start (open positions at
+    their price then, fees and funding included), so 1D matches it.
     """
     period = period.upper()
     period = _DASHBOARD_PERIOD_ALIASES.get(period, period)
@@ -2620,8 +2630,13 @@ async def get_dashboard_period_stats(
         "SELECT COUNT(*) FROM positions WHERE status = 'OPEN'"
     ))).scalar() or 0
     n, wins = int(trades["n"] or 0), int(trades["wins"] or 0)
+    initial_balance = settings.INITIAL_PAPER_BALANCE
+    current_equity = await TradingRepository(session).get_current_equity(initial_balance)
+    start_equity = await _ledger_equity_at(session, await _load_ledger_events(session), initial_balance, since)
+    pnl = current_equity - start_equity
     return {
         "period": period, "since": since.isoformat() + "Z", "trades": n, "wins": wins, "losses": n - wins,
+        "pnl": round(pnl, 2), "pnl_pct": round(pnl / start_equity * 100, 2) if start_equity else 0.0,
         "open_positions": int(open_positions),
         "fees": entry_fees + exit_fees,
         "entry_fees": entry_fees, "entry_fills": int(entry["fills"]) if entry else 0,

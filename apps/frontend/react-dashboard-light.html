@@ -2786,8 +2786,8 @@
             <button type="button" onClick={onClick} className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:text-indigo-500 dark:hover:text-indigo-300 transition-colors shrink-0">{label}</button>
         );
 
-        // Trade count and fees over a picked window for the Dashboard's
-        // Trades and Fees cards (each card keeps its own period).
+        // Net P&L, trade count and fees over a picked window for the
+        // Dashboard's P&L, Trades and Fees cards (each card keeps its own period).
         const _DASHBOARD_PERIODS = ['1D', '1W', '1M', 'YTD', '1Y', 'ALL'];
         const useDashboardPeriodStats = (period) => {
             const [stats, setStats] = useState(null);
@@ -2815,8 +2815,10 @@
             const [signals, setSignals] = useState([]);
             const [range, setRange] = useState('1D');
             const [curve, setCurve] = useState([]);
+            const [pnlPeriod, setPnlPeriod] = useState('1D');
             const [tradesPeriod, setTradesPeriod] = useState('1D');
             const [feesPeriod, setFeesPeriod] = useState('1D');
+            const pnlStats = useDashboardPeriodStats(pnlPeriod);
             const tradeStats = useDashboardPeriodStats(tradesPeriod);
             const feeStats = useDashboardPeriodStats(feesPeriod);
 
@@ -3010,10 +3012,12 @@
                                 summary ? `${fmtSignedPct(summary.change_24h_pct, 2)} today` : '—', pnlTone(summary ? summary.change_24h_pct : null),
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"/>,
                                 'bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400')}
-                            {statCard('24h P&L', summary ? fmtSignedUsd(summary.pnl_today) : '—',
-                                summary ? `${summary.change_24h_pct >= 0 ? '↑' : '↓'} ${Math.abs(summary.change_24h_pct).toFixed(2)}% · net ${summary.pnl_today >= 0 ? 'profit' : 'loss'}` : '—', pnlTone(summary ? summary.pnl_today : null),
+                            {statCard(pnlPeriod === '1D' ? '24h P&L' : pnlPeriod === 'ALL' ? 'P&L · all time' : `P&L · ${pnlPeriod}`,
+                                pnlStats ? fmtSignedUsd(pnlStats.pnl) : '—',
+                                pnlStats ? `${pnlStats.pnl_pct >= 0 ? '↑' : '↓'} ${Math.abs(pnlStats.pnl_pct).toFixed(2)}% · net ${pnlStats.pnl >= 0 ? 'profit' : 'loss'}` : '—', pnlTone(pnlStats ? pnlStats.pnl : null),
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6"/>,
-                                'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400')}
+                                'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+                                periodPicker(pnlPeriod, setPnlPeriod))}
                             {statCard('Trades', tradeStats ? tradeStats.trades.toLocaleString() : '—',
                                 tradeStats ? `${tradeStats.wins} win${tradeStats.wins === 1 ? '' : 's'} · ${tradeStats.losses} loss${tradeStats.losses === 1 ? '' : 'es'}` : '—', 'text-slate-500 dark:text-zinc-400',
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"/>,
