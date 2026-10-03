@@ -96,6 +96,12 @@
     <script type="text/babel">
         const { useState, useEffect, useRef, useMemo } = React;
 
+        // Two fields side by side (Create Bot, bot settings). Labels stay at the
+        // top and each input sits at the bottom of its cell, so a label that
+        // wraps to two lines (e.g. "Target ROI % per Trade (on margin)") no
+        // longer pushes its input below the one next to it.
+        const _FIELD_PAIR_GRID = 'grid grid-cols-2 gap-4 [&>div]:flex [&>div]:flex-col [&>div>input]:mt-auto';
+
         // --- API KEY (required by the backend on every mutating endpoint:
         // bot start/pause/stop, settings save, emergency stop/reset — see
         // apps/api/dependencies.py:verify_api_key). Stored in localStorage
@@ -822,7 +828,7 @@
                                                 className={inputCls + " pl-8"} />
                                         </div>
                                     </div>
-                                    <div className="grid grid-cols-2 gap-4">
+                                    <div className={_FIELD_PAIR_GRID}>
                                         <div>
                                             <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Grid Lower</label>
                                             <input type="number" value={form.grid_lower}
@@ -839,7 +845,7 @@
                                         <input type="number" value={form.grids}
                                             onChange={e => setField('grids', e.target.value)} className={inputCls} />
                                     </div>
-                                    <div className="grid grid-cols-2 gap-4">
+                                    <div className={_FIELD_PAIR_GRID}>
                                         <div>
                                             <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Stop Loss %</label>
                                             <input type="number" value={form.stop_loss_pct}
@@ -1489,7 +1495,7 @@
                             </div>
 
                             {form.strategy === 'EMA_CROSS_V1' && (
-                                <div className="grid grid-cols-2 gap-4">
+                                <div className={_FIELD_PAIR_GRID}>
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Fast EMA Period</label>
                                         <input type="number" value={form.fast_period}
@@ -1505,7 +1511,7 @@
 
                             {form.strategy === 'GRID_V1' && (
                                 <>
-                                    <div className="grid grid-cols-2 gap-4">
+                                    <div className={_FIELD_PAIR_GRID}>
                                         <div>
                                             <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Grid Lower <span className="font-normal text-slate-400">(optional)</span></label>
                                             <input type="number" value={form.grid_lower} disabled={form.symbols.length > 1}
@@ -1528,7 +1534,7 @@
                             )}
 
                             {form.strategy === 'SCALPER_PRO_V1' && (
-                                <div className="grid grid-cols-2 gap-4">
+                                <div className={_FIELD_PAIR_GRID}>
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">RSI Period</label>
                                         <input type="number" value={form.rsi_period}
@@ -1553,7 +1559,7 @@
                             )}
 
                             {form.strategy === 'BOLLINGER_V1' && (
-                                <div className="grid grid-cols-2 gap-4">
+                                <div className={_FIELD_PAIR_GRID}>
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">BB Period</label>
                                         <input type="number" value={form.period}
@@ -1568,7 +1574,7 @@
                             )}
 
                             {form.strategy === 'MACD_CROSS_V1' && (
-                                <div className="grid grid-cols-2 gap-4">
+                                <div className={_FIELD_PAIR_GRID}>
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">MACD Fast Period</label>
                                         <input type="number" value={form.macd_fast_period}
@@ -1596,7 +1602,7 @@
                             )}
 
                             {form.strategy === 'VWAP_SCALP_V1' && (
-                                <div className="grid grid-cols-2 gap-4">
+                                <div className={_FIELD_PAIR_GRID}>
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Take-Profit Target (%, gross)</label>
                                         <input type="number" step="0.05" value={form.target_pct}
@@ -1643,7 +1649,7 @@
                             )}
 
                             {form.strategy === 'VWAP_BOUNCE_V1' && (
-                                <div className="grid grid-cols-2 gap-4">
+                                <div className={_FIELD_PAIR_GRID}>
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Timeframe (minutes)</label>
                                         <input type="number" value={form.timeframe_minutes}
@@ -1690,7 +1696,7 @@
                             )}
 
                             {form.strategy === 'ADX_TREND_V1' && (
-                                <div className="grid grid-cols-2 gap-4">
+                                <div className={_FIELD_PAIR_GRID}>
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">ADX Period</label>
                                         <input type="number" value={form.adx_period}
@@ -1705,7 +1711,7 @@
                             )}
 
                             {form.strategy === 'VOLUME_BREAKOUT_V1' && (
-                                <div className="grid grid-cols-2 gap-4">
+                                <div className={_FIELD_PAIR_GRID}>
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Lookback Period</label>
                                         <input type="number" value={form.lookback_period}
@@ -1725,7 +1731,7 @@
                             )}
 
                             {form.strategy === 'ATR_BREAKOUT_V1' && (
-                                <div className="grid grid-cols-2 gap-4">
+                                <div className={_FIELD_PAIR_GRID}>
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Channel Period</label>
                                         <input type="number" value={form.channel_period}
@@ -1745,7 +1751,7 @@
                             )}
 
                             {form.strategy === 'CONFLUENCE_V1' && (
-                                <div className="grid grid-cols-2 gap-4">
+                                <div className={_FIELD_PAIR_GRID}>
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Trend EMA Period</label>
                                         <input type="number" value={form.ema_period}
@@ -1795,7 +1801,7 @@
                             )}
 
                             {(form.strategy === 'GOAL_HUNTER_V1' || form.strategy === 'GOAL_HUNTER_TRAILING_V1') && (
-                                <div className="grid grid-cols-2 gap-4">
+                                <div className={_FIELD_PAIR_GRID}>
                                     <div>
                                         <label
                                             className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5"
@@ -1885,7 +1891,7 @@
                                     <span className={`absolute top-1 w-4 h-4 bg-white rounded-full transition-transform ${form.stop_loss_enabled ? 'left-6' : 'left-1'}`}></span>
                                 </button>
                             </div>
-                            <div className="grid grid-cols-2 gap-4">
+                            <div className={_FIELD_PAIR_GRID}>
                                 <div>
                                     <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Stop Loss %</label>
                                     <input type="number" value={form.stop_loss_pct} disabled={!form.stop_loss_enabled}
