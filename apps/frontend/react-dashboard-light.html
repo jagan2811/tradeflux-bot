@@ -4942,7 +4942,7 @@
             const loading = data === null;
             const stats = data?.last_24h;
             return (
-                <div className="panel rounded-xl p-5 space-y-4 mt-0!">
+                <div className="panel rounded-xl p-5 space-y-4">
                     <h2 className="text-sm font-bold text-slate-900 dark:text-white border-b border-slate-200 dark:border-zinc-800 pb-3">Order Execution</h2>
                     <div className="flex items-start justify-between gap-4">
                         <div>
@@ -5031,7 +5031,7 @@
             const barColor = fill >= 100 ? 'bg-red-500' : fill >= 80 ? 'bg-amber-500' : 'bg-emerald-500';
             const minutesAgo = data?.betas_updated_at ? Math.max(0, Math.round((Date.now() - Date.parse(data.betas_updated_at)) / 60000)) : null;
             return (
-                <div className="panel rounded-xl p-5 space-y-4 mt-0!">
+                <div className="panel rounded-xl p-5 space-y-4">
                     <h2 className="text-sm font-bold text-slate-900 dark:text-white border-b border-slate-200 dark:border-zinc-800 pb-3">Correlated Exposure</h2>
                     <div className="flex items-start justify-between gap-4">
                         <div>
@@ -5122,7 +5122,7 @@
             const ddPct = state && state.drawdown_pct != null ? state.drawdown_pct * 100 : null;
             const share = ddPct != null && limitPct ? Math.min(100, (ddPct / limitPct) * 100) : 0;
             return (
-                <div className="panel rounded-xl p-5 space-y-3 mt-0!">
+                <div className="panel rounded-xl p-5 space-y-3">
                     <div className="flex items-start justify-between gap-4">
                         <div className="min-w-0">
                             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Drawdown from Peak</h2>
@@ -5434,8 +5434,8 @@
             };
 
             return (
-                <div className="space-y-6 pb-5 grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-                    <div className="panel rounded-xl p-5 space-y-6 mt-0!">
+                <div className="pb-5 grid grid-cols-1 lg:grid-cols-2 gap-5">
+                    <div className="panel rounded-xl p-5 space-y-6">
                         <h2 className="text-sm font-bold text-slate-900 dark:text-white border-b border-slate-200 dark:border-zinc-800 pb-3">Signal Quality</h2>
                         <div>
                             <div className="flex justify-between items-end mb-2">
@@ -5487,7 +5487,7 @@
                         </div>
                     </div>
 
-                    <div className="panel rounded-xl p-5 space-y-4 mt-0!">
+                    <div className="panel rounded-xl p-5 space-y-4">
                         <h2 className="text-sm font-bold text-slate-900 dark:text-white border-b border-slate-200 dark:border-zinc-800 pb-3">Trade Direction</h2>
                         <div className="flex items-center justify-between gap-4">
                             <div>
@@ -5523,7 +5523,7 @@
                     <RiskOrderExecutionPanel showToast={showToast} />
                     <RiskExposureCapPanel showToast={showToast} />
 
-                    <div className="panel rounded-xl p-5 space-y-5 mt-0!">
+                    <div className="panel rounded-xl p-5 space-y-5">
                         <h2 className="text-sm font-bold text-slate-900 dark:text-white border-b border-slate-200 dark:border-zinc-800 pb-3">Position &amp; Margin Limits</h2>
 
                         <div className="grid grid-cols-3 gap-4">
@@ -5595,41 +5595,45 @@
                         </div>
                     </div>
 
-                    <PeakDrawdownCard showToast={showToast} />
+                    {/* Right of Position & Margin Limits: the two shorter cards stacked, the
+                        last one stretching so both columns end level. */}
+                    <div className="flex flex-col gap-5">
+                        <PeakDrawdownCard showToast={showToast} />
 
-                    <div className="panel rounded-xl p-5 space-y-4 mt-0!">
-                        <div className="flex items-center justify-between gap-4">
-                            <div className="min-w-0">
-                                <h2 className="text-sm font-bold text-slate-900 dark:text-white">Dynamic Position Sizing</h2>
-                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">
-                                    Instead of each bot's manually-set Investment Amount, splits the Max Margin Utilization budget evenly across Max Concurrent Trades slots, scaled up by each bot's own leverage. Never edits a bot's saved settings — turning this off reverts every bot instantly.
-                                </p>
+                        <div className="panel rounded-xl p-5 space-y-4 flex-1">
+                            <div className="flex items-center justify-between gap-4">
+                                <div className="min-w-0">
+                                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">Dynamic Position Sizing</h2>
+                                    <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">
+                                        Instead of each bot's manually-set Investment Amount, splits the Max Margin Utilization budget evenly across Max Concurrent Trades slots, scaled up by each bot's own leverage. Never edits a bot's saved settings — turning this off reverts every bot instantly.
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={dynamicSizingEnabled}
+                                    aria-label="Dynamic position sizing"
+                                    disabled={isDynamicSizingLoading || isDynamicSizingSaving}
+                                    onClick={() => saveDynamicSizing(!dynamicSizingEnabled)}
+                                    className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors duration-200 disabled:opacity-50 disabled:cursor-not-allowed ${dynamicSizingEnabled ? 'bg-brand-purple' : 'bg-slate-300 dark:bg-zinc-700'}`}
+                                >
+                                    <span
+                                        className="inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform duration-200"
+                                        style={{ transform: dynamicSizingEnabled ? 'translateX(22px)' : 'translateX(3px)' }}
+                                    ></span>
+                                </button>
                             </div>
-                            <button
-                                type="button"
-                                role="switch"
-                                aria-checked={dynamicSizingEnabled}
-                                aria-label="Dynamic position sizing"
-                                disabled={isDynamicSizingLoading || isDynamicSizingSaving}
-                                onClick={() => saveDynamicSizing(!dynamicSizingEnabled)}
-                                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors duration-200 disabled:opacity-50 disabled:cursor-not-allowed ${dynamicSizingEnabled ? 'bg-brand-purple' : 'bg-slate-300 dark:bg-zinc-700'}`}
-                            >
-                                <span
-                                    className="inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform duration-200"
-                                    style={{ transform: dynamicSizingEnabled ? 'translateX(22px)' : 'translateX(3px)' }}
-                                ></span>
-                            </button>
+                            {dynamicSizingPreview && (
+                                <div className="flex items-center justify-between gap-3 p-3 bg-slate-50 dark:bg-zinc-900/30 border border-slate-200 dark:border-zinc-800 rounded-lg">
+                                    <span className="text-[11px] text-slate-500 dark:text-zinc-500">
+                                        ${dynamicSizingPreview.equity_baseline.toLocaleString('en-US')} equity × {Math.round(dynamicSizingPreview.max_aggregate_notional_pct * 100)}% margin ÷ {dynamicSizingPreview.max_concurrent_positions} slots
+                                    </span>
+                                    <span className="text-sm font-black text-brand-purple number whitespace-nowrap">
+                                        ${dynamicSizingPreview.margin_per_slot.toLocaleString('en-US')} margin/slot
+                                    </span>
+                                </div>
+                            )}
                         </div>
-                        {dynamicSizingPreview && (
-                            <div className="flex items-center justify-between gap-3 p-3 bg-slate-50 dark:bg-zinc-900/30 border border-slate-200 dark:border-zinc-800 rounded-lg">
-                                <span className="text-[11px] text-slate-500 dark:text-zinc-500">
-                                    ${dynamicSizingPreview.equity_baseline.toLocaleString('en-US')} equity × {Math.round(dynamicSizingPreview.max_aggregate_notional_pct * 100)}% margin ÷ {dynamicSizingPreview.max_concurrent_positions} slots
-                                </span>
-                                <span className="text-sm font-black text-brand-purple number whitespace-nowrap">
-                                    ${dynamicSizingPreview.margin_per_slot.toLocaleString('en-US')} margin/slot
-                                </span>
-                            </div>
-                        )}
                     </div>
                 </div>
             );
