@@ -75,6 +75,10 @@ class SystemMonitor:
         self._margin_level: Optional[str] = None
         self._margin_alerted_at = 0.0
         self._multi_assets: Optional[Tuple[bool, float]] = None
+        # The market-data watch (_check_market_data): monotonic time it went
+        # stale (None while fresh) and of its last alert.
+        self._market_data_stale_since: Optional[float] = None
+        self._market_data_alerted_at = 0.0
 
     async def _get_equity(self, session) -> float:
         # get_risk_equity prefers the broker's real equity (live mode)
@@ -303,6 +307,79 @@ class SystemMonitor:
             logger.critical(f"[MARGIN] {message}")
             await send_alert("Margin ratio critical" if level == "critical" else "Margin ratio high", message)
 
+    # The market-data watch (_check_market_data): a coin is stale once its
+    # newest stored 1m candle is older than this, and an alert goes out when
+    # at least MARKET_DATA_STALE_SHARE of the engine's coins are -- an outage,
+    # not one quiet coin.
+    MARKET_DATA_CHECK_SECONDS = 60
+    MARKET_DATA_STALE_SECONDS = 300
+    MARKET_DATA_STALE_SHARE = 0.2
+    MARKET_DATA_REMIND_SECONDS = 1800
+
+    async def _market_data_watch_loop(self):
+        while self.is_running:
+            await self._check_market_data()
+            await asyncio.sleep(self.MARKET_DATA_CHECK_SECONDS)
+
+    async def _candle_ages(self) -> Dict[str, Optional[float]]:
+        """Seconds since each of the engine's coins last stored a 1m candle
+        (None: none in the last day)."""
+        async with AsyncSessionLocal() as session:
+            rows = (await session.execute(text("""
+                SELECT r.symbol, EXTRACT(EPOCH FROM (NOW() AT TIME ZONE 'UTC' - MAX(c.timestamp))) AS age
+                FROM (SELECT DISTINCT symbol FROM engine_bots) r
+                LEFT JOIN candlesticks c ON c.symbol = r.symbol AND c.interval = '1m'
+                     AND c.timestamp > NOW() AT TIME ZONE 'UTC' - INTERVAL '1 day'
+                GROUP BY r.symbol
+            """))).fetchall()
+        return {symbol: float(age) if age is not None else None for symbol, age in rows}
+
+    async def _check_market_data(self) -> None:
+        """
+        Alerts when the trading engine stops getting prices. On 2-3 Oct 2026
+        it went 11 hours without a usable price -- connected, receiving
+        messages, but every one ~100 s late and dropped -- and nothing alerted:
+        the socket's own alert counts failed connects, and every connect
+        succeeded. This looks at the result instead: fresh candles in the DB.
+        Alerts on going stale, every MARKET_DATA_REMIND_SECONDS while stale,
+        and once on recovery. A failed read is logged and retried.
+        """
+        try:
+            ages = await self._candle_ages()
+        except Exception as e:
+            logger.warning(f"Market-data check failed (retried next minute): {e}")
+            return
+        if not ages:
+            return  # the engine hasn't published its coins yet
+        stale = sorted(s for s, age in ages.items() if age is None or age > self.MARKET_DATA_STALE_SECONDS)
+        known = [age for age in ages.values() if age is not None]
+        newest = min(known) if known else None
+        now = time.monotonic()
+
+        if len(stale) < max(1, self.MARKET_DATA_STALE_SHARE * len(ages)):
+            if self._market_data_stale_since is not None:
+                minutes = (now - self._market_data_stale_since) / 60
+                self._market_data_stale_since = None
+                await send_alert("Market data back", f"Fresh prices again after about {minutes:.0f} min without "
+                                                     f"them. Signals and new entries resume.")
+            return
+
+        if self._market_data_stale_since is None:
+            self._market_data_stale_since = now
+        elif now - self._market_data_alerted_at < self.MARKET_DATA_REMIND_SECONDS:
+            return
+        self._market_data_alerted_at = now
+        last = f"the newest is {newest / 60:.0f} min old" if newest is not None else "none in the last day"
+        shown = ", ".join(stale[:10]) + (f" and {len(stale) - 10} more" if len(stale) > 10 else "")
+        message = (
+            f"No new 1-minute candle for {len(stale)} of {len(ages)} coins in over "
+            f"{self.MARKET_DATA_STALE_SECONDS // 60} min ({last}): {shown}. The trading engine isn't seeing "
+            f"live prices, so no signals or new entries. Take-profits already on Binance still work. "
+            f"Check logs/trading_engine.log for WebSocket errors or 'too old' drops."
+        )
+        logger.critical(f"[MARKET DATA] {message}")
+        await send_alert("Market data stopped", message)
+
     # The emergency-request watch: how often it looks, and how often it
     # reminds while a request still needs a human.
     EMERGENCY_WATCH_SECONDS = 5
@@ -385,6 +462,7 @@ class SystemMonitor:
         self._loops.start("anomaly_scan", self._anomaly_scan_loop)
         self._loops.start("emergency_watch", self._emergency_watch_loop)
         self._loops.start("margin_watch", self._margin_watch_loop)
+        self._loops.start("market_data_watch", self._market_data_watch_loop)
         if self._healthcheck.enabled:
             self._loops.start("healthcheck", self._ping_healthcheck)
         self._loops.start("watch_engine", lambda: watch_heartbeat(
