@@ -2343,6 +2343,52 @@
             );
         };
 
+        // In-app confirm, instead of the browser's own window.confirm box.
+        // Enter confirms, Escape or a click outside cancels.
+        const _CONFIRM_TONES = {
+            emerald: { icon: 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400', button: 'bg-emerald-600 hover:bg-emerald-500' },
+            amber:   { icon: 'bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400',       button: 'bg-amber-500 hover:bg-amber-400' },
+            red:     { icon: 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400',               button: 'bg-red-600 hover:bg-red-500' },
+        };
+        const ConfirmDialog = ({ open, title, children, confirmLabel, tone = 'emerald', iconPath, busy = false, onConfirm, onCancel }) => {
+            const confirmRef = useRef(null);
+            useEffect(() => {
+                if (!open) return;
+                const onKey = (e) => { if (e.key === 'Escape' && !busy) onCancel(); };
+                window.addEventListener('keydown', onKey);
+                if (confirmRef.current) confirmRef.current.focus();
+                return () => window.removeEventListener('keydown', onKey);
+            }, [open, busy]);
+            if (!open) return null;
+            const t = _CONFIRM_TONES[tone] || _CONFIRM_TONES.emerald;
+            return (
+                <div className="fixed inset-0 z-[110] flex items-center justify-center bg-slate-900/20 dark:bg-black/70 backdrop-blur-sm px-4" onClick={() => !busy && onCancel()}>
+                    <div role="alertdialog" aria-modal="true" aria-labelledby="confirm-dialog-title"
+                        className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-2xl p-5" onClick={e => e.stopPropagation()}>
+                        <div className="flex items-start gap-3.5">
+                            <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${t.icon}`}>
+                                <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24"><path d={iconPath} /></svg>
+                            </div>
+                            <div className="min-w-0 flex-1">
+                                <h2 id="confirm-dialog-title" className="text-base font-bold text-slate-900 dark:text-white">{title}</h2>
+                                <div className="text-sm text-slate-600 dark:text-zinc-400 mt-1.5 space-y-2">{children}</div>
+                            </div>
+                        </div>
+                        <div className="flex items-center justify-end gap-2 mt-5">
+                            <button type="button" onClick={onCancel} disabled={busy}
+                                className="px-4 h-9 rounded-lg text-sm font-bold bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-white hover:bg-slate-200 dark:hover:bg-zinc-700 transition-colors disabled:opacity-50">
+                                Cancel
+                            </button>
+                            <button type="button" ref={confirmRef} onClick={onConfirm} disabled={busy}
+                                className={`px-4 h-9 rounded-lg text-sm font-bold text-white transition-colors disabled:opacity-60 outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-zinc-950 focus-visible:ring-slate-400 ${t.button}`}>
+                                {confirmLabel}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
         const BotGridWidget = ({ showToast, onOpenSettings, onOpenTrades }) => {
             const [statusFilter, setStatusFilter] = useState('All Bots');
             const [strategyFilter, setStrategyFilter] = useState('All');
@@ -2370,15 +2416,12 @@
                 return () => clearInterval(interval);
             }, []);
 
-            // Run all / Pause all: one request for every bot (POST /api/bots/bulk-action).
+            // Run all / Pause all: one request for every bot (POST /api/bots/bulk-action),
+            // after a confirm naming the bots it affects.
             const [bulkBusy, setBulkBusy] = useState(null);
-            const handleBulkAction = async (action) => {
-                const notRunning = bots.filter(b => b.status !== 'Running');
-                const running = bots.filter(b => b.status === 'Running');
-                const question = action === 'start'
-                    ? `Start ${notRunning.length} bot(s)` + (notRunning.some(b => b.status === 'Stopped') ? ', including stopped ones' : '') + '? They trade on their next signal.'
-                    : `Pause ${running.length} running bot(s)? They stop opening new trades. Open positions and their take-profits stay.`;
-                if (!window.confirm(question)) return;
+            const [bulkConfirm, setBulkConfirm] = useState(null);   // 'start' | 'pause' | null
+            const bulkTargets = (action) => action === 'start' ? bots.filter(b => b.status !== 'Running') : bots.filter(b => b.status === 'Running');
+            const runBulkAction = async (action) => {
                 setBulkBusy(action);
                 try {
                     const res = await fetch('http://localhost:8000/api/bots/bulk-action', {
@@ -2390,7 +2433,7 @@
                     if (res.ok) {
                         const changed = new Set(body.bot_ids || []);
                         setBots(prev => prev.map(b => changed.has(b.id) ? { ...b, status: body.new_state } : b));
-                        showToast(`${body.changed} bot(s) ${action === 'start' ? 'started' : 'paused'}`);
+                        showToast(`${body.changed} ${body.changed === 1 ? 'bot' : 'bots'} ${action === 'start' ? 'started' : 'paused'}`);
                     } else if (res.status === 401 || (res.status === 403 && !body.detail)) {
                         showToast('Couldn’t change bots: set the Internal API Key first (top-right key icon).');
                     } else {
@@ -2401,8 +2444,10 @@
                     showToast('Error connecting to API');
                 } finally {
                     setBulkBusy(null);
+                    setBulkConfirm(null);
                 }
             };
+            const handleBulkAction = (action) => setBulkConfirm(action);
 
             // Handle API calls for bot actions (Start/Pause/Stop)
             const handleBotAction = async (botId, action, botName) => {
@@ -2494,6 +2539,30 @@
 
             return (
                 <div className="flex flex-col gap-6 w-full">
+                    {bulkConfirm && (() => {
+                        const targets = bulkTargets(bulkConfirm);
+                        const n = targets.length;
+                        const stopped = targets.filter(b => b.status === 'Stopped').length;
+                        const names = targets.slice(0, 5).map(b => b.name).join(', ') + (n > 5 ? ` and ${n - 5} more` : '');
+                        const starting = bulkConfirm === 'start';
+                        const one = n === 1;
+                        return (
+                            <ConfirmDialog open
+                                title={`${starting ? 'Start' : 'Pause'} ${n} ${one ? 'bot' : 'bots'}?`}
+                                confirmLabel={bulkBusy ? (starting ? 'Starting…' : 'Pausing…') : `${starting ? 'Start' : 'Pause'} ${one ? 'bot' : 'all'}`}
+                                tone={starting ? 'emerald' : 'amber'}
+                                iconPath={starting ? 'M8 5v14l11-7z' : 'M6 5h4v14H6zM14 5h4v14h-4z'}
+                                busy={!!bulkBusy}
+                                onConfirm={() => runBulkAction(bulkConfirm)}
+                                onCancel={() => setBulkConfirm(null)}>
+                                <p>{starting
+                                    ? `${one ? 'It trades on its' : 'They trade on their'} next signal.`
+                                    : `${one ? 'It stops' : 'They stop'} opening new trades. Open positions and their take-profits stay as they are.`}</p>
+                                {starting && stopped > 0 && <p className="text-amber-700 dark:text-amber-400 font-semibold">Includes {stopped} stopped {stopped === 1 ? 'bot' : 'bots'}.</p>}
+                                {n > 0 && <p className="text-xs text-slate-500 dark:text-zinc-500">{names}</p>}
+                            </ConfirmDialog>
+                        );
+                    })()}
                     {/* Filter & Search Bar Area */}
                     <div className="flex flex-col gap-4">
                         <div className="flex flex-col lg:flex-row lg:flex-wrap lg:items-center justify-between gap-4">
