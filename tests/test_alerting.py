@@ -34,6 +34,7 @@ async def watcher(db_session, monkeypatch):
     monkeypatch.setattr(singleton_lock, "send_alert", capture)
     monkeypatch.setattr(singleton_lock, "PEER_CHECK_INTERVAL_SECONDS", 0.05)
     monkeypatch.setattr(singleton_lock, "PEER_STALE_AFTER_SECONDS", 0.3)
+    monkeypatch.setattr(singleton_lock, "PEER_MISSING_GRACE_SECONDS", 0.3)
 
     async def set_heartbeat(age_seconds):
         await db_session.execute(text("""
@@ -101,3 +102,41 @@ async def test_no_alert_during_the_startup_grace_period(watcher):
 
     running = False
     await asyncio.wait_for(task, timeout=2)
+
+
+async def test_a_restart_is_not_reported_but_a_heartbeat_missing_for_long_is(watcher, db_session):
+    # A planned restart deletes the heartbeat row and the new process writes
+    # one ~5 s later: that gap used to page "looks down (no heartbeat on record)".
+    alerts, set_heartbeat = watcher
+    state = {"beating": True, "stop": False}
+
+    async def peer():              # beats every 50 ms while "beating", like the real loop
+        while not state["stop"]:
+            if state["beating"]:
+                await set_heartbeat(0)
+            await asyncio.sleep(0.05)
+
+    async def drop_row():
+        state["beating"] = False
+        await asyncio.sleep(0.06)  # let a beat in flight land first
+        await db_session.execute(text("DELETE FROM process_heartbeats WHERE process_name = :p"), {"p": PEER})
+        await db_session.commit()
+
+    peer_task = asyncio.create_task(peer())
+    running = True
+    task = asyncio.create_task(singleton_lock.watch_heartbeat(PEER, lambda: running, consequence=""))
+    await asyncio.sleep(0.4)                                   # past the startup grace
+
+    await drop_row()                                           # the restart...
+    await asyncio.sleep(0.15)                                  # ...shorter than PEER_MISSING_GRACE_SECONDS
+    state["beating"] = True
+    await asyncio.sleep(0.3)
+    assert alerts == [], "a restart-length gap is not an outage"
+
+    await drop_row()                                           # gone for good
+    await _wait_for(lambda: alerts)
+    assert alerts == [f"'{PEER}' is down"]
+
+    running, state["stop"] = False, True
+    await asyncio.wait_for(task, timeout=2)
+    await asyncio.wait_for(peer_task, timeout=2)

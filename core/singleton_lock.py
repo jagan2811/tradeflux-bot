@@ -194,6 +194,11 @@ async def heartbeat_loop(
 # as down, and how often to remind while it stays down. Its own heartbeat
 # refreshes every HEARTBEAT_INTERVAL_SECONDS, so 60 s is six missed beats.
 PEER_STALE_AFTER_SECONDS = 60
+# A heartbeat row that's missing altogether (the supervisor deletes it when
+# the process exits, then starts a new one ~5 s later) is only "down" once
+# it has stayed missing this long -- every planned restart used to page
+# "'monitor_loop' looks down (no heartbeat on record)".
+PEER_MISSING_GRACE_SECONDS = 30
 PEER_CHECK_INTERVAL_SECONDS = 15
 PEER_REMIND_EVERY_SECONDS = 30 * 60
 
@@ -207,11 +212,13 @@ async def watch_heartbeat(process_name: str, is_running: Callable[[], bool], con
     every PEER_REMIND_EVERY_SECONDS while it stays down, and one when it's
     back. Nothing is reported for the first PEER_STALE_AFTER_SECONDS after
     this watcher starts, so processes started together don't page each
-    other. If this process can't read the database it says nothing about
+    other, nor for a heartbeat missing less than PEER_MISSING_GRACE_SECONDS
+    (a restart in progress). If this process can't read the database it says nothing about
     the other one -- that's its own heartbeat's problem.
     """
     started = time.monotonic()
     down_since: Optional[float] = None
+    missing_since: Optional[float] = None
     last_alert = 0.0
     while is_running():
         await asyncio.sleep(PEER_CHECK_INTERVAL_SECONDS)
@@ -226,11 +233,17 @@ async def watch_heartbeat(process_name: str, is_running: Callable[[], bool], con
             continue
 
         now = time.monotonic()
-        stale = age is None or float(age) > PEER_STALE_AFTER_SECONDS
+        if age is None:
+            missing_since = missing_since if missing_since is not None else now
+            stale = now - missing_since >= PEER_MISSING_GRACE_SECONDS
+        else:
+            missing_since = None
+            stale = float(age) > PEER_STALE_AFTER_SECONDS
         if stale and now - started < PEER_STALE_AFTER_SECONDS:
             continue
         if stale:
-            quiet = "no heartbeat on record" if age is None else f"no heartbeat for {float(age):.0f}s"
+            quiet = (f"no heartbeat on record for {now - missing_since:.0f}s" if age is None
+                     else f"no heartbeat for {float(age):.0f}s")
             if down_since is None:
                 down_since = now
                 last_alert = now
