@@ -117,6 +117,9 @@ _RISK_SETTINGS_NOT_READ = "risk settings haven't been read from the database yet
 # bars of history (max lookback 50 x 3); 200 covers every strategy here.
 _WARMUP_CANDLES = 200
 _WARMUP_CONCURRENCY = 5
+# A fill-in fetches a few candles per coin (weight 1 each); it runs alongside
+# live trading, so it should finish in seconds, not minutes.
+_BACKFILL_CONCURRENCY = 10
 
 
 async def fetch_bot_rows() -> list:
@@ -338,6 +341,12 @@ class TradingEngine:
         # Signals waiting for _signal_worker (see handle_message). Bounded so a
         # stuck worker can't grow it without limit; a full queue drops with a reason.
         self._signal_queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
+        # Live closed candles held per coin while that coin's missed candles
+        # are being filled in after a reconnect (_on_market_data_reconnected),
+        # so a strategy never sees a newer candle before the ones it missed.
+        self._held_candles: Dict[str, List[CandleEvent]] = {}
+        self._backfill_locks: Dict[str, asyncio.Lock] = {}
+        self._backfill_tasks: set = set()
 
         self._http_client: Optional[httpx.AsyncClient] = None
         self._last_tick_broadcast: Dict[str, float] = {}
@@ -1030,47 +1039,108 @@ class TradingEngine:
         await asyncio.gather(*(warm(sym, grp) for sym, grp in by_symbol.items()))
         logger.info(f"[WARM-UP] {warmed}/{sum(len(g) for g in by_symbol.values())} strategies warmed from recent 1m candles.")
 
-    async def _backfill_missed_candles(self) -> None:
-        """
-        Runs when the market-data socket reconnects, before it reads anything
-        (BinanceWebSocketAdapter.on_reconnected): candles that closed while it
-        was down are never delivered, so every strategy's indicators would
-        silently run on history with a gap (#19 in
-        SAFETY_AUDIT_2026-10-02_REVISED.md). Each strategy is fed the closed
-        1m candles newer than its last one, the way _warm_up does -- signals
-        from them are discarded, they're old. A gap longer than
-        _WARMUP_CANDLES minutes is refilled from the newest _WARMUP_CANDLES,
-        more than any strategy's lookback.
-        """
+    def _strategies_to_backfill(self) -> Dict[str, List[BaseStrategy]]:
         by_symbol: Dict[str, List[BaseStrategy]] = {}
         for strategy in self.active_strategies:
             if getattr(strategy, "needs_warmup", True) and getattr(strategy, "last_candle_ts", None) is not None:
                 by_symbol.setdefault(strategy.symbol, []).append(strategy)
+        return by_symbol
+
+    async def _on_market_data_reconnected(self) -> None:
+        """
+        The market-data socket's reconnect hook (BinanceWebSocketAdapter.
+        on_reconnected), awaited before the socket is read -- so it only
+        starts the fill-in and returns. Filling in used to run right here and
+        took ~100 s for 100 coins; the unread socket missed Binance's pings
+        and was dropped, and every reconnect started another fill-in: on
+        2-3 Oct 2026 that looped every ~2 minutes for 11 hours, every price
+        arriving ~100 s late and dropped as stale, no candles and no signals.
+        Live candles for a coin still being filled in are held and fed after
+        its missed ones (_release_held_candles).
+        """
+        by_symbol = self._strategies_to_backfill()
+        for symbol in by_symbol:
+            self._held_candles.setdefault(symbol, [])
+        task = asyncio.create_task(self._backfill_missed_candles(by_symbol))
+        self._backfill_tasks.add(task)
+        task.add_done_callback(self._backfill_tasks.discard)
+
+    async def _release_held_candles(self, symbol: str) -> None:
+        """Feeds a coin's live candles held during its fill-in, oldest first,
+        as live candles: their signals go through the stale check like any
+        other. Candles the fill-in already covered are skipped by the
+        feature engine's last_candle_ts check."""
+        while True:
+            held = self._held_candles.get(symbol)
+            if not held:
+                # No await between the check and the pop: a candle arriving
+                # now goes straight to the strategies, after everything held.
+                self._held_candles.pop(symbol, None)
+                return
+            batch = list(held)
+            held.clear()
+            for candle in batch:
+                try:
+                    for signal in await self.feature_engine.process_candle(candle):
+                        self._enqueue_signal(signal, candle.timestamp)
+                except Exception as e:
+                    logger.error(f"Processing a held candle for {symbol} failed: {e}")
+
+    async def _backfill_missed_candles(self, by_symbol: Optional[Dict[str, List[BaseStrategy]]] = None) -> None:
+        """
+        Candles that closed while the market-data socket was down are never
+        delivered, so every strategy's indicators would silently run on
+        history with a gap (#19 in SAFETY_AUDIT_2026-10-02_REVISED.md).
+        Started by _on_market_data_reconnected, alongside the socket. Each
+        strategy is fed the closed 1m candles newer than its last one, the
+        way _warm_up does -- signals from them are discarded, they're old.
+        Only the minutes actually missed are fetched (a short reconnect is
+        a couple of candles, not _WARMUP_CANDLES); a gap longer than
+        _WARMUP_CANDLES minutes is refilled from the newest _WARMUP_CANDLES,
+        more than any strategy's lookback.
+        """
+        if by_symbol is None:
+            by_symbol = self._strategies_to_backfill()
         if not by_symbol:
             return
 
-        semaphore = asyncio.Semaphore(_WARMUP_CONCURRENCY)
+        semaphore = asyncio.Semaphore(_BACKFILL_CONCURRENCY)
         filled: Dict[str, int] = {}
         unavailable: List[str] = []
 
-        async def fill(symbol: str, group: List[BaseStrategy]) -> None:
-            async with semaphore:
-                candles = await fetch_closed_klines(symbol, "1m", _WARMUP_CANDLES)
-            if not candles:
-                unavailable.append(symbol)
-                return
-            for strategy in group:
-                missed = [c for c in candles if c.timestamp > strategy.last_candle_ts]
-                if not missed:
-                    continue
-                try:
-                    await strategy.warm_up(missed)
-                    strategy.last_candle_ts = missed[-1].timestamp
-                    filled[symbol] = len(missed)
-                except Exception as e:
-                    logger.error(f"Filling in missed candles failed for bot {strategy.bot_id} ({symbol}): {e}")
+        async def fill(symbol: str, group: List[BaseStrategy], client: httpx.AsyncClient) -> None:
+            lock = self._backfill_locks.setdefault(symbol, asyncio.Lock())
+            try:
+                async with lock:
+                    oldest = min(s.last_candle_ts for s in group)
+                    gap_minutes = int((utcnow() - oldest).total_seconds() // 60) + 2
+                    try:
+                        async with semaphore:
+                            candles = await fetch_closed_klines(symbol, "1m", max(2, min(_WARMUP_CANDLES, gap_minutes)),
+                                                                client=client)
+                    except Exception as e:
+                        logger.error(f"Fetching missed candles for {symbol} failed: {e}")
+                        candles = []
+                    if not candles:
+                        unavailable.append(symbol)
+                        return
+                    for strategy in group:
+                        missed = [c for c in candles if c.timestamp > strategy.last_candle_ts]
+                        if not missed:
+                            continue
+                        try:
+                            await strategy.warm_up(missed)
+                            strategy.last_candle_ts = missed[-1].timestamp
+                            filled[symbol] = len(missed)
+                        except Exception as e:
+                            logger.error(f"Filling in missed candles failed for bot {strategy.bot_id} ({symbol}): {e}")
+            finally:
+                await self._release_held_candles(symbol)
 
-        await asyncio.gather(*(fill(symbol, group) for symbol, group in by_symbol.items()))
+        started = time.monotonic()
+        async with httpx.AsyncClient(timeout=settings.HTTP_TIMEOUT_SECONDS) as client:
+            await asyncio.gather(*(fill(symbol, group, client) for symbol, group in by_symbol.items()))
+        logger.info(f"[BACKFILL] Done in {time.monotonic() - started:.1f}s for {len(by_symbol)} coin(s).")
         if filled:
             logger.warning(f"[BACKFILL] Filled in {sum(filled.values())} missed candle(s) on {len(filled)} coin(s) "
                            f"after the market-data reconnect.")
@@ -1630,6 +1700,11 @@ class TradingEngine:
                     )
 
                     await self.aggregator.add_candle(candle_event)
+                    held = self._held_candles.get(symbol)
+                    if held is not None:
+                        # This coin's missed candles are still being filled in.
+                        held.append(candle_event)
+                        return
                     signals = await self.feature_engine.process_candle(candle_event)
                     # Handled by _signal_worker, not here: acting on a signal
                     # awaits broker calls (up to a 10 s timeout), and this
@@ -1810,7 +1885,7 @@ class TradingEngine:
         self._loops.start("dashboard_publisher", self._publish_to_dashboard)  # ← ticks/signals/logs to the dashboard
         self._loops.start("live_price_writer", self._write_live_prices)  # ← live_prices, all coins every 2 s            # ← acts on signals off the market-data socket
 
-        self.ws_adapter.on_reconnected = self._backfill_missed_candles
+        self.ws_adapter.on_reconnected = self._on_market_data_reconnected
         await self.ws_adapter.connect(self.handle_message)
 
     async def _on_lock_lapse(self, lapsed: bool) -> None:

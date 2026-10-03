@@ -45,10 +45,11 @@ class BinanceWebSocketAdapter(WebSocketAdapter):
         self._connections = 0
         # Awaited on every connection after the first, before any message is
         # read: candles that closed while the socket was down are never
-        # delivered (Binance doesn't replay a stream), so the engine fills
-        # them in from REST first (TradingEngine._backfill_missed_candles).
-        # The new socket buffers live messages meanwhile, and a live candle
-        # already filled in is skipped as a duplicate.
+        # delivered (Binance doesn't replay a stream), so the engine starts
+        # filling them in from REST (TradingEngine._on_market_data_reconnected).
+        # It must return within seconds: while it runs nothing reads the
+        # socket, so Binance's pings go unanswered and the connection drops
+        # after ~40 s (_PING_INTERVAL_SECONDS + _PING_TIMEOUT_SECONDS).
         self.on_reconnected: Optional[Callable[[], Awaitable[None]]] = None
 
     def _build_stream_url(self) -> str:
