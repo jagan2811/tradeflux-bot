@@ -180,3 +180,43 @@ async def test_resume_goes_through_when_every_check_passes(api, clean):
 
     assert res.status_code == 200, res.json()
     assert await emergency_events.kill_switch_flag(clean) is False
+
+
+async def test_resume_right_after_an_engine_start_says_to_wait(api, clean):
+    # 3 Oct 2026: Resume pressed 40 s after the engine restarted was refused
+    # with "orders haven't been reconciled in the last 2 minutes" -- the
+    # engine just hadn't checked with Binance yet.
+    await api.post("/api/emergency-stop")
+    await clean.execute(text("""
+        INSERT INTO process_heartbeats (process_name, instance_id, started_at, updated_at, pid)
+        VALUES ('trading_engine', 'test', NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC', 1)
+    """))
+    await clean.execute(text("""
+        INSERT INTO engine_health (id, instance_id, user_stream_connected, last_broker_reconcile_at, updated_at)
+        VALUES (1, 'test', TRUE, NULL, NOW() AT TIME ZONE 'UTC')
+    """))
+    await clean.commit()
+
+    res = await api.post("/api/emergency-reset")
+
+    assert res.status_code == 409
+    checks = {c["key"]: c for c in res.json()["detail"]["checks"]}
+    assert checks["reconcile"]["ok"] is False and "just started" in checks["reconcile"]["text"]
+
+
+async def test_the_broker_sweep_runs_as_soon_as_its_loop_starts(monkeypatch):
+    from apps.worker.trading_engine import TradingEngine
+    engine = TradingEngine.__new__(TradingEngine)
+    engine.is_running = True
+    sweeps = []
+
+    class _OM:
+        async def reconcile_broker_state(self):
+            sweeps.append(1)
+
+    engine.order_manager = _OM()
+    monkeypatch.setattr("apps.worker.trading_engine.settings.BROKER_RECONCILE_INTERVAL_SECONDS", 3600)
+    loop = asyncio.create_task(engine._periodic_broker_reconciliation())
+    await asyncio.sleep(0.2)
+    loop.cancel()
+    assert sweeps == [1], "swept before the first wait, not an interval later"

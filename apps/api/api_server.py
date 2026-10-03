@@ -3398,6 +3398,9 @@ async def _resume_checks(session: AsyncSession) -> list[dict]:
     reconcile_age = _age_seconds(health["last_broker_reconcile_at"]) if health else None
     if reconcile_age is not None and reconcile_age <= _RECONCILE_STALE_SECONDS:
         add("reconcile", True, f"Orders reconciled {reconcile_age:.0f}s ago")
+    elif health and health["last_broker_reconcile_at"] is None:
+        add("reconcile", False, "The trading engine has just started and hasn't checked orders with Binance yet. "
+                                "Try again in a minute.")
     else:
         add("reconcile", False, "Orders haven't been reconciled with Binance in the last 2 minutes.")
 

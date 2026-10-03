@@ -1393,12 +1393,15 @@ class TradingEngine:
         surfacing conditional orders resting on the broker with no DB row
         at all -- confirmed live, both previously invisible until now.
         """
+        # Sweep first, then wait: waiting first left the Resume check
+        # ("orders reconciled in the last 2 minutes") failing for a while
+        # after every engine start.
         while self.is_running:
-            await asyncio.sleep(settings.BROKER_RECONCILE_INTERVAL_SECONDS)
             try:
                 await self.order_manager.reconcile_broker_state()
             except Exception as e:
                 logger.error(f"Broker-state reconciliation failed: {e}")
+            await asyncio.sleep(settings.BROKER_RECONCILE_INTERVAL_SECONDS)
 
     async def _poll_funding_fees(self):
         """
@@ -1835,6 +1838,12 @@ class TradingEngine:
         await self._check_account_modes()
         await self._load_risk_limits()
         await self.order_manager.resolve_stale_orders()
+        # Also the broker's side, before the (slow) warm-up: Resume needs a
+        # recent reconcile, and the periodic sweep only starts after warm-up.
+        try:
+            await self.order_manager.reconcile_broker_state()
+        except Exception as e:
+            logger.error(f"Broker-state reconciliation at start failed (the periodic sweep retries): {e}")
         # Only now, with the ledger loaded: a fill-stream reconnect reconciles
         # at once (anything missed before this point, startup just resolved).
         self.broker.set_resync_handler(self._resync_with_broker)
