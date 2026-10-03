@@ -96,6 +96,10 @@
     <script type="text/babel">
         const { useState, useEffect, useRef, useMemo } = React;
 
+        // Highest leverage a bot may use -- core/config/settings.py MAX_LEVERAGE,
+        // also the reference the exposure caps scale by. Keep the two in step.
+        const _MAX_LEVERAGE = 50;
+
         // Two fields side by side (Create Bot, bot settings). Labels stay at the
         // top and each input sits at the bottom of its cell, so a label that
         // wraps to two lines (e.g. "Target ROI % per Trade (on margin)") no
@@ -884,7 +888,7 @@
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Leverage</label>
                                         <div className="relative">
-                                            <input type="number" min="1" max="20" step="1" value={form.leverage}
+                                            <input type="number" min="1" max={_MAX_LEVERAGE} step="1" value={form.leverage}
                                                 onChange={e => setField('leverage', e.target.value)} className={inputCls + " pr-8"} />
                                             <span className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500">x</span>
                                         </div>
@@ -1906,7 +1910,7 @@
                             <div>
                                 <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Leverage</label>
                                 <div className="relative">
-                                    <input type="number" min="1" max="20" step="1" value={form.leverage}
+                                    <input type="number" min="1" max={_MAX_LEVERAGE} step="1" value={form.leverage}
                                         onChange={e => setField('leverage', e.target.value)} className={inputCls + " pr-8"} />
                                     <span className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500">x</span>
                                 </div>
@@ -5605,7 +5609,7 @@
                                         onCommit={(v) => saveRiskLimits(maxTrades, v, killSwitchPct)}
                                     />
                                 </div>
-                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 text-center">Caps the total size of all open positions at this % of your equity × 20 (the maximum leverage), whatever each bot's own leverage. At 10% that's 2× your equity. Green = safe, red = maxed out.</p>
+                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 text-center">Caps the total size of all open positions at this % of your equity × {_MAX_LEVERAGE} (the maximum leverage), whatever each bot's own leverage. At 10% that's {_MAX_LEVERAGE / 10}× your equity. Green = safe, red = maxed out.</p>
                             </div>
 
                             <div className="flex flex-col items-center gap-3">
@@ -6690,8 +6694,8 @@
             if (c.stop_loss_mode === 'off') w.push(c.daily_drawdown_enabled
                 ? 'No stop-loss: losing positions stay open until the daily drawdown limit closes them.'
                 : 'No stop-loss and no drawdown protection: a losing position is only closed by its take-profit or liquidation.');
-            if (c.leverage > 20) w.push(`Leverage ${c.leverage}x is above the live bots' 20x cap: a ${(100 / c.leverage).toFixed(1)}% move against a position wipes its margin.`);
-            const exposure = c.max_aggregate_notional_pct * (c.reference_leverage || 20) * 100;
+            if (c.leverage > _MAX_LEVERAGE) w.push(`Leverage ${c.leverage}x is above the live bots' ${_MAX_LEVERAGE}x cap: a ${(100 / c.leverage).toFixed(1)}% move against a position wipes its margin.`);
+            const exposure = c.max_aggregate_notional_pct * (c.reference_leverage || _MAX_LEVERAGE) * 100;
             if (exposure > 100) w.push(`Positions together can reach ${exposure.toFixed(0)}% of equity.`);
             if (c.sizing_mode === 'fixed_notional' && c.sizing_value * c.max_concurrent_positions > c.initial_equity * 2)
                 w.push(`Up to ${fmtUsdPlain(c.sizing_value * c.max_concurrent_positions)} in positions at once on ${fmtUsdPlain(c.initial_equity)}.`);
@@ -7154,7 +7158,7 @@
                                     </div>
                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
                                         <BtField label="Margin budget" htmlFor="bt-budget"
-                                                 hint={`Positions together up to ${(c.max_aggregate_notional_pct * (c.reference_leverage || 20) * 100).toFixed(0)}% of equity (budget × 20x, as live)`}>
+                                                 hint={`Positions together up to ${(c.max_aggregate_notional_pct * (c.reference_leverage || _MAX_LEVERAGE) * 100).toFixed(0)}% of equity (budget × ${c.reference_leverage || _MAX_LEVERAGE}x, as live)`}>
                                             <BtNumber id="bt-budget" suffix="% of equity" value={+(c.max_aggregate_notional_pct * 100).toFixed(3)} step={0.5} min={0.1}
                                                       onChange={v => setC({ max_aggregate_notional_pct: v == null ? null : v / 100 })} />
                                         </BtField>
