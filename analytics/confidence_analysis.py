@@ -31,6 +31,7 @@ from sqlalchemy import text
 
 from analytics.signal_analytics import SignalFilters
 from analytics.strategy_scorecard import trade_result
+from analytics.trade_size import ENTRY_QTY_JOIN, TRADE_SIZE
 
 DEFAULT_EDGES = [50, 60, 70, 75, 80, 85, 90, 95, 100]
 DEFAULT_THRESHOLDS = [70, 75, 80, 85, 90, 95]
@@ -377,14 +378,15 @@ async def load(session, f: SignalFilters, edges: Sequence[float], thresholds: Se
                {', ' + level_cols if level_cols else ''}
         FROM sig
     """), params)).mappings().one()
-    rows = (await session.execute(text(cte + """
+    rows = (await session.execute(text(cte + f"""
         SELECT sig.id AS signal_id, sig.created_at, sig.symbol, sig.strategy_id, sig.confidence,
-               p.id AS position_id, p.side::text AS side, p.size, p.avg_entry_price AS entry,
+               p.id AS position_id, p.side::text AS side, {TRADE_SIZE} AS size, p.avg_entry_price AS entry,
                p.status::text AS status, p.realized_pnl, p.commission_paid, p.opened_at, p.closed_at,
                lp.price AS mark, x.leg AS exit_leg, x.client_order_id AS exit_client_order_id
         FROM sig
         JOIN positions p ON p.id = sig.trade_id
         LEFT JOIN live_prices lp ON lp.symbol = p.symbol
+        {ENTRY_QTY_JOIN}
         LEFT JOIN LATERAL (
             SELECT o.leg, o.client_order_id FROM order_executions o
             WHERE o.position_id = p.id AND COALESCE(o.filled_quantity, 0) > 0

@@ -33,6 +33,7 @@ from analytics.trade_history import fill_realized_pnl, summarize_fills
 from analytics.order_history import STATUS_GROUPS, slippage_pct, summarize_orders
 from analytics.positions_trend import bucket_ends, build_positions_trend, change_pct
 from analytics import confidence_analysis, signal_analytics
+from analytics.trade_size import ENTRY_QTY_JOIN, TRADE_SIZE
 from monitoring import anomaly_scanner
 from scripts.reset_local_state_after_exchange_reset import (
     archive_and_clear_ledger, check_exchange_clear, exchange_balance_state, get_table_counts, kill_switch_is_active,
@@ -1397,8 +1398,8 @@ async def _live_test_settings_now(session: AsyncSession) -> dict:
 
 async def _live_test_period(session: AsyncSession, start: datetime, end: datetime) -> dict:
     """analytics/live_test.period_stats for trades opened in [start, end)."""
-    rows = (await session.execute(text("""
-        SELECT p.side::text AS side, p.status::text AS status, p.size, p.avg_entry_price AS entry,
+    rows = (await session.execute(text(f"""
+        SELECT p.side::text AS side, p.status::text AS status, {TRADE_SIZE} AS size, p.avg_entry_price AS entry,
                p.realized_pnl, p.commission_paid AS entry_fee, DATE(p.opened_at) AS opened_day, lp.price AS mark,
                (SELECT COALESCE(SUM(o.commission_paid), 0) FROM order_executions o
                 WHERE o.position_id = p.id AND o.client_order_id LIKE 'NXS_EXIT_%') AS exit_fees,
@@ -1411,6 +1412,7 @@ async def _live_test_period(session: AsyncSession, start: datetime, end: datetim
         LEFT JOIN LATERAL (SELECT price, avg_fill_price FROM order_executions o
                            WHERE o.position_id = p.id AND o.leg = 'TP' AND CAST(o.status AS TEXT) = 'FILLED'
                            ORDER BY o.id DESC LIMIT 1) tp ON TRUE
+        {ENTRY_QTY_JOIN}
         WHERE p.opened_at >= :start AND p.opened_at < :end
     """), {"start": start, "end": end})).mappings().fetchall()
 
@@ -2130,11 +2132,12 @@ async def get_trade_analytics(
     # A deleted bot's bot_configs row is gone with it -- fall back to 5x,
     # the same default every bot is created with, rather than 1x (which
     # would understate every return on margin by the leverage factor).
-    closed_rows = (await session.execute(text("""
-        SELECT p.symbol, p.size, p.avg_entry_price, p.realized_pnl, p.commission_paid,
+    closed_rows = (await session.execute(text(f"""
+        SELECT p.symbol, {TRADE_SIZE} AS size, p.avg_entry_price, p.realized_pnl, p.commission_paid,
                p.opened_at, p.closed_at, COALESCE(bc.leverage, 5.0) AS leverage
         FROM positions p
         LEFT JOIN bot_configs bc ON bc.bot_id = p.bot_id
+        {ENTRY_QTY_JOIN}
         WHERE p.status = 'CLOSED'
           AND (CAST(:cutoff AS TIMESTAMP) IS NULL OR p.closed_at >= :cutoff)
     """), params)).mappings().fetchall()
@@ -2182,14 +2185,15 @@ async def get_strategy_scorecard(
     are computed in analytics/strategy_scorecard.py.
     """
     cutoff = utcnow() - timedelta(days=days) if days else None
-    rows = (await session.execute(text("""
+    rows = (await session.execute(text(f"""
         WITH p AS (
-            SELECT p.id, p.strategy_id, p.symbol, p.side::text AS side, p.size, p.avg_entry_price,
+            SELECT p.id, p.strategy_id, p.symbol, p.side::text AS side, {TRADE_SIZE} AS size, p.avg_entry_price,
                    p.status::text AS status, p.realized_pnl, p.commission_paid, p.opened_at, p.closed_at,
                    COALESCE(bc.leverage, 5.0) AS leverage, lp.price AS mark
             FROM positions p
             LEFT JOIN bot_configs bc ON bc.bot_id = p.bot_id
             LEFT JOIN live_prices lp ON lp.symbol = p.symbol
+            {ENTRY_QTY_JOIN}
             WHERE p.status = 'OPEN'
                OR (p.status = 'CLOSED' AND (CAST(:cutoff AS TIMESTAMP) IS NULL OR p.closed_at >= :cutoff))
         )
@@ -2339,7 +2343,8 @@ async def _load_ledger_events(session: AsyncSession) -> Optional[dict]:
         "opened_at": r["opened_at"],
         "closed_at": r["closed_at"],
     } for r in (await session.execute(text(
-        "SELECT symbol, side, size, avg_entry_price, opened_at, closed_at FROM positions WHERE opened_at IS NOT NULL"
+        f"SELECT p.symbol, p.side, {TRADE_SIZE} AS size, p.avg_entry_price, p.opened_at, p.closed_at "
+        f"FROM positions p {ENTRY_QTY_JOIN} WHERE p.opened_at IS NOT NULL"
     ))).mappings().fetchall()]
     return {
         "inception": inception,
