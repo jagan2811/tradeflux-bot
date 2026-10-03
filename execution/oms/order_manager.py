@@ -156,6 +156,9 @@ class OrderManager:
         # monitor has flagged a breach, or when current equity is past it.
         self.equity_peak: Optional[float] = None
         self.peak_drawdown_breached = False
+        # The limit in force (risk/peak_drawdown.effective_limit), kept current
+        # by TradingEngine._load_risk_limits with the peak itself.
+        self.peak_drawdown_limit = settings.MAX_DRAWDOWN_FROM_PEAK_PCT
         # Order types and the correlated-exposure cap, set live from the Risk
         # tab (TradingEngine._poll_order_execution). All off = market orders
         # and no cap, the original behaviour.
@@ -524,7 +527,7 @@ class OrderManager:
         flagged by the monitor (it stays until reset from the Risk tab), or
         current equity already past it -- so the limit holds with the monitor
         down too."""
-        limit = settings.MAX_DRAWDOWN_FROM_PEAK_PCT
+        limit = self.peak_drawdown_limit
         if self.peak_drawdown_breached:
             raise RiskViolationError(
                 f"equity hit the {limit * 100:g}% drawdown-from-peak limit; new entries are blocked until "

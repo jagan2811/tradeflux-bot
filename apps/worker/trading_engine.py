@@ -846,6 +846,10 @@ class TradingEngine:
                 peak_state = await peak_drawdown.read_state(session)
             self.order_manager.equity_peak = peak_state["peak"]
             self.order_manager.peak_drawdown_breached = peak_state["breached"]
+            if peak_state["limit"] != self.order_manager.peak_drawdown_limit:
+                logger.info(f"[RISK LIMITS] Drawdown from peak: {self.order_manager.peak_drawdown_limit:.0%} -> "
+                            f"{peak_state['limit']:.0%}")
+                self.order_manager.peak_drawdown_limit = peak_state["limit"]
         except Exception as e:
             logger.error(f"Drawdown-from-peak state read failed (keeping the last): {e}")
 

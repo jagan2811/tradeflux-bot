@@ -19,7 +19,7 @@ from risk.peak_drawdown import breaches, drawdown_from_peak
 from tests.test_limit_orders_live import _settle
 from tests.test_order_manager_integration import om  # noqa: F401 -- the fixture
 
-_KEYS = (peak_drawdown.PEAK_KEY, peak_drawdown.PEAK_AT_KEY, peak_drawdown.BREACHED_AT_KEY)
+_KEYS = (peak_drawdown.PEAK_KEY, peak_drawdown.PEAK_AT_KEY, peak_drawdown.BREACHED_AT_KEY, peak_drawdown.LIMIT_KEY)
 
 
 # --- The rule ---------------------------------------------------------------------------------
@@ -189,3 +189,57 @@ async def test_the_dashboard_shows_the_limit_and_its_reset_lifts_it(api, clean_s
 async def test_the_reset_needs_the_api_key(api, clean_state):
     response = await api.post("/api/risk/drawdown-from-peak/reset", headers={"X-API-Key": "wrong"})
     assert response.status_code == 401
+
+
+# --- The limit, set on the Risk tab -----------------------------------------------------------
+
+@pytest.mark.parametrize("saved, expected", [
+    (0.10, 0.10), (0.05, 0.05), (0.50, 0.50),            # in range: the Risk tab's
+    (None, 0.20), (0.04, 0.20), (0.9, 0.20),              # unset or out of range: .env's
+    (float("nan"), 0.20), ("junk", 0.20),
+])
+def test_the_limit_in_force_is_the_risk_tabs_only_when_it_is_in_range(monkeypatch, saved, expected):
+    monkeypatch.setattr(settings, "MAX_DRAWDOWN_FROM_PEAK_PCT", 0.20)
+    assert peak_drawdown.effective_limit(saved) == expected
+
+
+async def test_the_monitor_blocks_at_the_risk_tabs_limit(clean_state, alerts):
+    session = clean_state
+    await peak_drawdown.set_limit(session, 0.10)
+    monitor = SystemMonitor()
+    await monitor._check_peak_drawdown(session, 10_000.0)
+    await monitor._check_peak_drawdown(session, 8_900.0)          # 11%: fine at .env's 20%, not at 10%
+    state = await peak_drawdown.read_state(session)
+    assert state["breached"] and state["limit"] == 0.10
+    assert alerts == ["Drawdown limit hit -- entries blocked"]
+
+
+async def test_the_engine_refuses_entries_at_the_limit_it_was_given(om, equity_now):
+    om.equity_peak, om.peak_drawdown_limit = 10_000.0, 0.10
+    equity_now["current"] = 8_900.0
+    outcome = await om.submit_entry(_signal())
+    assert outcome.client_order_id is None and "past the 10% drawdown limit" in outcome.blocked_reason
+
+
+async def test_the_dashboard_sets_the_limit_within_its_range(api, clean_state):
+    view = (await api.get("/api/risk/drawdown-from-peak")).json()
+    assert view["limit_pct"] == 0.20 and view["limit_set_on_dashboard"] is False
+    assert (view["limit_min_pct"], view["limit_max_pct"]) == (0.05, 0.50)
+
+    saved = await api.post("/api/risk/drawdown-from-peak/limit", json={"limit_pct": 0.15})
+    assert saved.status_code == 200
+    assert saved.json()["limit_pct"] == 0.15 and saved.json()["limit_set_on_dashboard"] is True
+    assert (await api.get("/api/risk/drawdown-from-peak")).json()["limit_pct"] == 0.15
+
+    for bad in (0.04, 0.51, -1):
+        assert (await api.post("/api/risk/drawdown-from-peak/limit", json={"limit_pct": bad})).status_code == 422
+    denied = await api.post("/api/risk/drawdown-from-peak/limit", json={"limit_pct": 0.3}, headers={"X-API-Key": "wrong"})
+    assert denied.status_code == 401
+    assert (await api.get("/api/risk/drawdown-from-peak")).json()["limit_pct"] == 0.15
+
+
+async def test_raising_the_limit_does_not_lift_a_block(api, clean_state):
+    await peak_drawdown.raise_peak(clean_state, 1_000_000.0)
+    await peak_drawdown.mark_breached(clean_state)
+    view = (await api.post("/api/risk/drawdown-from-peak/limit", json={"limit_pct": 0.50})).json()
+    assert view["limit_pct"] == 0.50 and view["breached"] is True

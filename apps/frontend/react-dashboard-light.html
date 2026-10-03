@@ -5082,6 +5082,7 @@
             const [state, setState] = useState(null);
             const [confirming, setConfirming] = useState(false);
             const [busy, setBusy] = useState(false);
+            const [savingLimit, setSavingLimit] = useState(false);
 
             const load = async () => {
                 try {
@@ -5118,7 +5119,29 @@
                 }
             };
 
-            const limitPct = state ? state.limit_pct * 100 : null;
+            // Whole percent on screen, a fraction in the API.
+            const saveLimit = async (pct) => {
+                setSavingLimit(true);
+                try {
+                    const res = await fetch('http://localhost:8000/api/risk/drawdown-from-peak/limit', {
+                        method: 'POST',
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ limit_pct: pct / 100 }),
+                    });
+                    if (res.ok) {
+                        setState(await res.json());
+                        showToast(`Drawdown limit set to ${pct}% below the peak — live within 5s`);
+                    } else {
+                        showToast(riskSaveError(res));
+                    }
+                } catch (err) {
+                    showToast('Error connecting to API');
+                } finally {
+                    setSavingLimit(false);
+                }
+            };
+
+            const limitPct = state ? Math.round(state.limit_pct * 100) : null;
             const ddPct = state && state.drawdown_pct != null ? state.drawdown_pct * 100 : null;
             const share = ddPct != null && limitPct ? Math.min(100, (ddPct / limitPct) * 100) : 0;
             return (
@@ -5134,6 +5157,20 @@
                             {state == null ? '…' : state.breached ? 'ENTRIES BLOCKED' : 'OK'}
                         </span>
                     </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-bold text-slate-700 dark:text-zinc-300">Block entries at</span>
+                        <RiskStepper id="risk-peak-drawdown-limit" value={limitPct ?? 20}
+                                     min={state ? Math.round(state.limit_min_pct * 100) : 5}
+                                     max={state ? Math.round(state.limit_max_pct * 100) : 50} step={1} suffix="%"
+                                     disabled={state == null || savingLimit} onChange={saveLimit} />
+                        <span className="text-[11px] text-slate-500 dark:text-zinc-500">
+                            below the peak{state && !state.limit_set_on_dashboard ? ' (default from .env)' : ''}
+                            {limitPct != null && state?.peak ? ` · ${fmtUsd2(state.peak * (1 - limitPct / 100))} today` : ''}
+                        </span>
+                    </div>
+                    {state?.breached && (
+                        <p className="text-[11px] text-slate-500 dark:text-zinc-500">Raising the limit doesn't lift a block that's already on. Use Reset for that.</p>
+                    )}
                     <div className="grid grid-cols-3 gap-3 text-xs">
                         <div>
                             <div className="text-slate-500 dark:text-zinc-500">Peak</div>

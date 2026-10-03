@@ -104,16 +104,17 @@ class SystemMonitor:
     async def _check_peak_drawdown(self, session, equity: float) -> None:
         """
         Raises the stored equity peak, and blocks new entries (with an alert,
-        once) when equity has fallen settings.MAX_DRAWDOWN_FROM_PEAK_PCT
+        once) when equity has fallen the limit (the Risk tab's, else .env's)
         below it -- the multi-day limit the daily one can't be (see
         risk/peak_drawdown.py). The block stays until it's reset from the
         Risk tab. Never raises: the daily check runs either way.
         """
         try:
             peak = await peak_drawdown.raise_peak(session, equity)
-            if (await peak_drawdown.read_state(session))["breached"]:
+            state = await peak_drawdown.read_state(session)
+            if state["breached"]:
                 return
-            limit = settings.MAX_DRAWDOWN_FROM_PEAK_PCT
+            limit = state["limit"]
             if peak_drawdown.breaches(peak, equity, limit):
                 await peak_drawdown.mark_breached(session)
                 message = peak_drawdown.breach_message(peak, equity, limit)

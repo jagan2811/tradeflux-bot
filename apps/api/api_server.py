@@ -697,9 +697,10 @@ async def health_check(
                     f"Margin ratio is {margin['margin_ratio']:.0%} -- Binance liquidates at 100%. "
                     f"Close positions or add margin."
                 )})
-            if (await peak_drawdown.read_state(session))["breached"]:
+            peak_state = await peak_drawdown.read_state(session)
+            if peak_state["breached"]:
                 problems.append({"key": "peak_drawdown", "text": (
-                    f"Equity hit the {settings.MAX_DRAWDOWN_FROM_PEAK_PCT * 100:g}% drawdown-from-peak limit. "
+                    f"Equity hit the {peak_state['limit'] * 100:g}% drawdown-from-peak limit. "
                     f"New entries are blocked until you reset it on the Risk tab."
                 )})
             now = utcnow()
@@ -1591,7 +1592,11 @@ async def _current_risk_equity(session: AsyncSession) -> float:
 def _peak_drawdown_view(state: dict, equity: Optional[float]) -> dict:
     peak = state["peak"]
     return {
-        "limit_pct": settings.MAX_DRAWDOWN_FROM_PEAK_PCT,
+        "limit_pct": state["limit"],
+        "limit_default_pct": settings.MAX_DRAWDOWN_FROM_PEAK_PCT,
+        "limit_min_pct": peak_drawdown.LIMIT_MIN,
+        "limit_max_pct": peak_drawdown.LIMIT_MAX,
+        "limit_set_on_dashboard": state["limit_saved"] is not None and state["limit"] == state["limit_saved"],
         "peak": peak,
         "peak_at": _epoch_iso(state["peak_at"]),
         "equity": equity,
@@ -1606,6 +1611,33 @@ async def get_peak_drawdown(session: AsyncSession = Depends(get_db_session)):
     """The Risk tab's drawdown-from-peak card (risk/peak_drawdown.py): the
     limit, the equity peak, how far below it equity is, and whether entries
     are blocked. equity is None when it can't be read right now."""
+    state = await peak_drawdown.read_state(session)
+    try:
+        equity = await _current_risk_equity(session)
+    except Exception as e:
+        logger.warning(f"Drawdown-from-peak: couldn't read equity: {e}")
+        equity = None
+    return _peak_drawdown_view(state, equity)
+
+
+class PeakDrawdownLimitPayload(BaseModel):
+    limit_pct: float = Field(ge=peak_drawdown.LIMIT_MIN, le=peak_drawdown.LIMIT_MAX)
+
+
+@app.post("/api/risk/drawdown-from-peak/limit")
+async def set_peak_drawdown_limit(
+    payload: PeakDrawdownLimitPayload,
+    session: AsyncSession = Depends(get_db_session),
+    _local:  None        = Depends(verify_local_access),
+    _key:    None        = Depends(verify_api_key),
+):
+    """Sets how far equity may fall below its peak before entries are
+    blocked (a fraction, within .env's own allowed range). The monitor and
+    the engine use it from their next check. Raising it doesn't lift a block
+    that's already on -- Reset does that."""
+    before = (await peak_drawdown.read_state(session))["limit"]
+    await peak_drawdown.set_limit(session, round(payload.limit_pct, 4))
+    logger.warning(f"Drawdown-from-peak limit changed on the dashboard: {before:.0%} -> {payload.limit_pct:.0%}.")
     state = await peak_drawdown.read_state(session)
     try:
         equity = await _current_risk_equity(session)
@@ -3373,8 +3405,9 @@ async def _resume_checks(session: AsyncSession) -> list[dict]:
     if running:
         add("running", False, "An emergency action is still running. Wait for it to finish.")
 
-    if (await peak_drawdown.read_state(session))["breached"]:
-        add("peak_drawdown", False, f"Equity hit the {settings.MAX_DRAWDOWN_FROM_PEAK_PCT * 100:g}% drawdown-from-peak "
+    peak_state = await peak_drawdown.read_state(session)
+    if peak_state["breached"]:
+        add("peak_drawdown", False, f"Equity hit the {peak_state['limit'] * 100:g}% drawdown-from-peak "
                                     f"limit. Reset it on the Risk tab first.")
 
     baseline = (await session.execute(text(
