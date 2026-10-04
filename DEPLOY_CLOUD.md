@@ -129,6 +129,9 @@ On your PC or phone (Tailscale on and logged in), open **`https://nexus-bot.<you
    separately, so this is needed once per browser.
 2. Check **System Health** is green and **Positions** shows your open trades.
 3. Press **Resume** to lift the emergency stop.
+4. In **Bot Center**, press **Run all**. The emergency stop in step 6a marked every bot Stopped, and
+   Resume deliberately leaves them that way -- until you start them, no bot evaluates anything and
+   Live Signals stays empty.
 
 ## 8. Finish
 
