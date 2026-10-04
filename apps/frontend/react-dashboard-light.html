@@ -12381,6 +12381,9 @@
         const TabGoalBoard = ({ showToast }) => {
             const [achievedDays, setAchievedDays] = useState(new Set());
             const [isLoading, setIsLoading] = useState(true);
+            // Closed trades netting at least $1 after fees, toward 10,000
+            // (/api/goal-board/trades -- survives Reset Account).
+            const [goalTrades, setGoalTrades] = useState(null);
             const [pendingDay, setPendingDay] = useState(null);
             // Per-viewer display preference, not shared progress -- kept in
             // localStorage like the ticker watchlist, not the DB-backed
@@ -12413,6 +12416,9 @@
             const [pendingUncheckDay, setPendingUncheckDay] = useState(null);
 
             const fetchProgress = async () => {
+                fetch('http://localhost:8000/api/goal-board/trades')
+                    .then(r => r.ok ? r.json() : null).then(d => d && setGoalTrades(d))
+                    .catch(err => console.error('Goal trades fetch error:', err));
                 try {
                     const res = await fetch('http://localhost:8000/api/goal-board');
                     if (res.ok) {
@@ -12529,6 +12535,40 @@
                     </div>
 
                     <LiquidationRiskCalculator totalMargin={_GOAL_BOARD_START_CAPITAL} marginUsedPct={marginUsedPct} />
+
+                    {(() => {
+                        const g = goalTrades;
+                        const pct = g && g.target ? Math.min(100, (g.count / g.target) * 100) : 0;
+                        const pctLabel = pct === 0 ? '0' : pct < 1 ? pct.toFixed(2) : pct < 10 ? pct.toFixed(1) : Math.round(pct).toString();
+                        return (
+                            <div className="panel p-5 rounded-2xl">
+                                <div className="flex items-start justify-between gap-4">
+                                    <div className="min-w-0">
+                                        <p className="text-[11px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider font-bold mb-1">
+                                            Successful trades · at least ${g ? g.min_profit.toFixed(0) : '1'} profit each
+                                        </p>
+                                        <p className="text-3xl font-black text-slate-900 dark:text-white number">
+                                            {g ? g.count.toLocaleString('en-US') : '—'}
+                                            <span className="text-lg font-bold text-slate-400 dark:text-zinc-500"> / {g ? g.target.toLocaleString('en-US') : '10,000'}</span>
+                                        </p>
+                                    </div>
+                                    <div className="text-right shrink-0">
+                                        <p className="text-sm font-black text-emerald-600 dark:text-emerald-400 number">{g ? `+${g.today.toLocaleString('en-US')} today` : ''}</p>
+                                        <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-0.5">{g ? `${pctLabel}% of the goal` : ''}</p>
+                                    </div>
+                                </div>
+                                <div className="w-full h-2 bg-slate-100 dark:bg-zinc-800 rounded-full mt-3 overflow-hidden">
+                                    <div className="h-full bg-emerald-500 rounded-full transition-all duration-300" style={{ width: `${g && g.count > 0 ? Math.max(pct, 0.75) : 0}%` }}></div>
+                                </div>
+                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-2">
+                                    {g ? <>Closed trades netting ${g.min_profit.toFixed(0)}+ after fees, counted since {new Date(g.since).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}
+                                        {g.closed > 0 ? ` · ${g.count} of ${g.closed} closed trades qualified` : ''}
+                                        {g.last_at ? ` · last ${new Date(g.last_at).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false })}` : ''}.
+                                        {' '}Kept through Reset Account.</> : 'Loading…'}
+                                </p>
+                            </div>
+                        );
+                    })()}
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                         <div className="panel p-5 rounded-2xl">

@@ -527,6 +527,56 @@ async def get_goal_board_progress(session: AsyncSession = Depends(get_db_session
     achieved_days = await repo.list_achieved_goal_days()
     return {"achieved_days": achieved_days}
 
+# The Goal Board's trade tracker: closed trades netting at least this much
+# after fees, counted toward GOAL_TRADES_TARGET.
+GOAL_TRADE_MIN_PROFIT = 1.0
+GOAL_TRADES_TARGET = 10_000
+_GOAL_TRADES_SINCE_KEY = "goal_trades_since"
+
+
+@app.get("/api/goal-board/trades")
+async def get_goal_board_trades(session: AsyncSession = Depends(get_db_session)):
+    """
+    How many closed trades made at least GOAL_TRADE_MIN_PROFIT net of fees
+    (realized P&L minus commission), out of GOAL_TRADES_TARGET -- counted
+    from when the tracker started (recorded on its first read), and including
+    trades a Reset Account has since moved to ledger_archive, so a reset
+    never loses progress.
+    """
+    since_epoch = (await session.execute(text(
+        "SELECT value FROM system_settings WHERE key = :k"), {"k": _GOAL_TRADES_SINCE_KEY})).scalar()
+    if since_epoch is None:
+        since_epoch = time.time()
+        await session.execute(text("""
+            INSERT INTO system_settings (key, value) VALUES (:k, :v) ON CONFLICT (key) DO NOTHING
+        """), {"k": _GOAL_TRADES_SINCE_KEY, "v": since_epoch})
+        await session.commit()
+    since = utcfromtimestamp(float(since_epoch))
+    now = utcnow()
+    row = (await session.execute(text("""
+        WITH closed AS (
+            SELECT closed_at, realized_pnl - COALESCE(commission_paid, 0) AS net
+            FROM positions WHERE status = 'CLOSED'
+            UNION ALL
+            SELECT CAST(row->>'closed_at' AS TIMESTAMP),
+                   CAST(row->>'realized_pnl' AS DOUBLE PRECISION) - COALESCE(CAST(row->>'commission_paid' AS DOUBLE PRECISION), 0)
+            FROM ledger_archive WHERE source_table = 'positions' AND row->>'status' = 'CLOSED'
+        )
+        SELECT COUNT(*) FILTER (WHERE net >= :min) AS hit,
+               COUNT(*) FILTER (WHERE net >= :min AND closed_at >= :today) AS hit_today,
+               COUNT(*) AS closed,
+               MAX(closed_at) FILTER (WHERE net >= :min) AS last_hit
+        FROM closed WHERE closed_at >= :since
+    """), {"min": GOAL_TRADE_MIN_PROFIT, "since": since,
+           "today": datetime(now.year, now.month, now.day)})).mappings().one()
+    return {
+        "count": int(row["hit"] or 0), "target": GOAL_TRADES_TARGET, "min_profit": GOAL_TRADE_MIN_PROFIT,
+        "today": int(row["hit_today"] or 0), "closed": int(row["closed"] or 0),
+        "last_at": row["last_hit"].isoformat() + "Z" if row["last_hit"] else None,
+        "since": since.isoformat() + "Z",
+    }
+
+
 @app.post("/api/goal-board/{day}/achieve", dependencies=[Depends(verify_api_key)])
 async def mark_goal_board_day_achieved(day: int, session: AsyncSession = Depends(get_db_session)):
     if not (1 <= day <= _GOAL_BOARD_MAX_DAY):
