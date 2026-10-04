@@ -8,3 +8,7 @@ __pycache__/
 logs/
 data/
 backtest_results/
+
+# Database dumps (cloud move, backups)
+*.dump
+nexus.tar.gz

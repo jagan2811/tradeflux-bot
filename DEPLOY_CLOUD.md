@@ -70,6 +70,10 @@ docker compose build
 In the Binance **demo** account → API Management → your key → **Restrict access to trusted IPs**:
 **add `<SERVER_IP>`** and keep your home IP for now. Withdrawals stay disabled.
 
+> The **demo** site (demo.binance.com) has no IP restriction for its keys, so skip this step there.
+> Before trading real money, create a **new mainnet key** restricted to `<SERVER_IP>` only, Futures
+> enabled, withdrawals off.
+
 ## 6. Move over (about 10 minutes)
 
 Open positions keep their take-profits on Binance throughout, and the server's bot picks them up.
@@ -96,15 +100,16 @@ scp D:\trading_bot_v3\trading_db.dump bot@<SERVER_IP>:/opt/nexus/
 
 ```bash
 cd /opt/nexus/app
-docker compose up -d timescaledb
+docker compose up -d --wait timescaledb
 docker cp ../trading_db.dump trading_db:/tmp/trading_db.dump
-docker exec trading_db pg_restore -U postgres -d trading_db --no-owner /tmp/trading_db.dump
+docker exec trading_db sh -c "pg_restore -l /tmp/trading_db.dump | grep -v _timescaledb > /tmp/restore.list && pg_restore -U postgres -d trading_db --no-owner -L /tmp/restore.list /tmp/trading_db.dump && echo RESTORE OK"
 docker exec trading_db psql -U postgres -d trading_db -c "SELECT count(*) AS bots FROM bots;"
 docker compose up -d
 docker compose ps
 ```
 
-A pg_restore line about `extension "timescaledb" already exists` is harmless. The bots count should
+The restore skips TimescaleDB's own catalog rows (`_timescaledb_*`): the bot has no hypertables, and
+those rows clash when the server's TimescaleDB is a newer version than the PC's. The bots count should
 match your PC's. `docker compose ps` should show `api`, `worker`, `monitor` and `backtest_worker`
 **running**, and `migrate` **exited (0)**.
 
