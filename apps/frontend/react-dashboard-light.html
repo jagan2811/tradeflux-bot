@@ -9486,7 +9486,7 @@
                         <div>
                             <h1 className="text-2xl font-bold text-slate-900 dark:text-white tracking-tight">Order History</h1>
                             <p className="text-sm text-slate-500 dark:text-zinc-400 mt-1">
-                                {s ? <><span className="font-bold text-slate-900 dark:text-white number">{s.counts.all.toLocaleString()}</span> orders{span && <> · <span className="font-bold text-slate-900 dark:text-white">{span}</span></>} · <span className="font-bold text-slate-900 dark:text-white number">{s.fill_rate_pct != null ? `${s.fill_rate_pct.toFixed(1)}%` : '—'}</span> fill rate</> : 'Loading orders...'}
+                                {s ? <><span className="font-bold text-slate-900 dark:text-white number">{s.counts.all.toLocaleString()}</span> orders{span && <> · <span className="font-bold text-slate-900 dark:text-white">{span}</span></>} · <span className="font-bold text-slate-900 dark:text-white number">{s.fill_rate_pct != null ? `${s.fill_rate_pct.toFixed(1)}%` : '—'}</span> of entry size filled</> : 'Loading orders...'}
                             </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
@@ -9515,10 +9515,10 @@
                                     <div key={b.time} className="flex-1 rounded-sm bg-indigo-500/80" style={{ height: `${Math.max(10, b.orders / miniMax * 100)}%` }} title={`${fmtBucket(b.time, true)}: ${b.orders} orders`}></div>
                                 ))}
                             </div>)}
-                        {statCard('Fill Rate', 'M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z',
+                        {statCard('Entry Fill Rate', 'M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z',
                             'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
                             s && s.fill_rate_pct != null ? `${s.fill_rate_pct.toFixed(1)}%` : '—',
-                            s ? `${s.counts.filled} filled · ${s.counts.rejected} rejected · ${s.counts.expired} expired${s.counts.cancelled ? ` · ${s.counts.cancelled} cancelled` : ''}` : '—',
+                            s ? `of intended entry size bought · ${s.counts.filled} filled · ${s.counts.partial} partial${s.counts.cancelled ? ` · ${s.counts.cancelled} cancelled` : ''}` : '—',
                             <div className="h-1.5 rounded-full bg-slate-100 dark:bg-zinc-800 overflow-hidden">
                                 <div className="h-full rounded-full bg-emerald-500" style={{ width: `${s && s.fill_rate_pct != null ? s.fill_rate_pct : 0}%` }}></div>
                             </div>)}
@@ -9655,7 +9655,7 @@
                                 )}
                                 <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
                                     <div className="text-xl font-black text-slate-900 dark:text-white number">{s && s.fill_rate_pct != null ? `${s.fill_rate_pct.toFixed(1)}%` : '—'}</div>
-                                    <div className="text-[11px] text-slate-500 dark:text-zinc-500">Fill rate</div>
+                                    <div className="text-[11px] text-slate-500 dark:text-zinc-500" title="Share of the money entry orders set out to invest that they actually invested">Entry size filled</div>
                                 </div>
                             </div>
                             <div className="flex flex-col gap-3 pt-4 mt-4 border-t border-slate-100 dark:border-zinc-800">

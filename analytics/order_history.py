@@ -26,17 +26,44 @@ def slippage_pct(side: str, expected: float, filled: float) -> Optional[float]:
     return move if side == "BUY" else -move
 
 
+def outcome_group(order: Dict) -> str:
+    """The order's outcome for Order History: its status group, except an
+    order that ended (cancelled, expired, rejected) after filling part of its
+    size counts as partial -- a limit entry cancelled at its timeout with a
+    position for what filled is a partial fill, not a cancellation."""
+    group = STATUS_GROUPS[order["status"]]
+    if group in ("cancelled", "expired", "rejected") and (order.get("filled_pct") or 0) > 0:
+        return "partial"
+    return group
+
+
+def entry_fill_rate_pct(orders: Sequence[Dict]) -> Optional[float]:
+    """Share of the money entry orders set out to invest that they actually
+    invested (filled notional / ordered notional) -- what a fill rate means for
+    sizing. Counting orders instead read 51% when 72 of 77 "cancelled" entries
+    had in fact opened positions, at a median 10% of their size (4 Oct 2026).
+    Exits are left out: a take-profit replaced on a resize ends cancelled
+    without that saying anything about fills. None without entries."""
+    entries = [o for o in orders if o.get("leg") == "ENTRY" and o.get("ordered_total")]
+    wanted = sum(o["ordered_total"] for o in entries)
+    if not wanted:
+        return None
+    got = sum(o["total"] for o in entries if o["slippage_pct"] is not None or (o.get("filled_pct") or 0) > 0)
+    return got / wanted * 100.0
+
+
 def summarize_orders(orders: Sequence[Dict], now: datetime) -> Dict:
     """
     Headline figures and a time series for the Order History tab. Each order
-    dict needs type, status, total (notional), slippage_pct and cost (both
-    None unless it filled), fill_seconds (None unless it filled) and
-    completed (datetime).
+    dict needs type, status, leg, total (filled notional if it traded, else
+    ordered), ordered_total, filled_pct, slippage_pct and cost (both None
+    unless it filled), fill_seconds (None unless it filled) and completed
+    (datetime).
     """
     filled = [o for o in orders if o["slippage_pct"] is not None]
     counts = {"all": len(orders), **{g: 0 for g in STATUS_GROUPS.values()}}
     for o in orders:
-        counts[STATUS_GROUPS[o["status"]]] += 1
+        counts[outcome_group(o)] += 1
 
     fill_times = [o["fill_seconds"] for o in filled if o["fill_seconds"] is not None]
     market_times = [o["fill_seconds"] for o in filled if o["type"] == "MARKET" and o["fill_seconds"] is not None]
@@ -76,7 +103,7 @@ def summarize_orders(orders: Sequence[Dict], now: datetime) -> Dict:
     return {
         "counts": counts,
         "notional": sum(o["total"] for o in orders),
-        "fill_rate_pct": counts["filled"] / len(orders) * 100.0 if orders else None,
+        "fill_rate_pct": entry_fill_rate_pct(orders),
         "avg_slippage_pct": statistics.fmean(o["slippage_pct"] for o in filled) if filled else None,
         "cost_impact": sum(o["cost"] for o in filled),
         "slippage_by_type": {t: statistics.fmean(v) for t, v in by_type.items()},

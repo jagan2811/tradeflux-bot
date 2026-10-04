@@ -137,6 +137,19 @@ class TradingRepository:
         )
         return list(result.scalars().all())
 
+    async def list_working_entries_with_position(self) -> List[OrderExecution]:
+        """Limit entries that opened their position at a first fill and are
+        still working (NEW or PARTIALLY_FILLED) -- see OrderManager.
+        _grow_entry_position."""
+        result = await self.session.execute(
+            select(OrderExecution).where(
+                OrderExecution.position_id.is_not(None),
+                OrderExecution.leg == "ENTRY",
+                OrderExecution.status.in_([OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED]),
+            )
+        )
+        return list(result.scalars().all())
+
     async def get_stale_orders(self, older_than_seconds: float) -> List[OrderExecution]:
         """
         Orders that look abandoned: still PENDING_NEW (no broker ack at

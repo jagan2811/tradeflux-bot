@@ -12,9 +12,10 @@ import numpy as np
 import pytest
 from sqlalchemy import text
 
-from core.models.enums import OrderSide, OrderStatus, OrderType
+from core.models.enums import OrderSide, OrderStatus, OrderType, PositionStatus
 from core.models.events import SignalEvent
 from core.time_utils import utcnow
+from database.models.position import Position
 from database.repository import TradingRepository
 from execution.oms.order_manager import LIMIT_ENTRY_TIMEOUT_REASON
 from execution.oms.position_store import PositionStore
@@ -111,15 +112,17 @@ async def test_a_partly_filled_limit_entry_opens_the_filled_part_at_timeout_with
     assert "Entry Order Partially Filled Then Died" not in alerts
 
 
-# A partial fill gets its position and take-profit/stop-loss at once, not at the
-# timeout (#4 in SAFETY_AUDIT_2026-10-02_REVISED.md).
+# A limit entry opens its position at its first fill, protected at once, and
+# keeps filling into it (OrderManager._grow_entry_position). It used to cancel
+# its unfilled rest at the first partial fill -- on the demo's thin books that
+# left positions at a median 10% of their intended size (4 Oct 2026).
 
-def _partial_fill(order, qty, price=99.0):
+def _partial_fill(order, qty, price=99.0, status=OrderStatus.PARTIALLY_FILLED, last=None):
     from core.models.events import ExecutionReportEvent
     return ExecutionReportEvent(
         order_id=order.exchange_order_id or "1", client_order_id=order.client_order_id, symbol="BTCUSDT",
-        side=OrderSide.BUY, status=OrderStatus.PARTIALLY_FILLED, filled_quantity=qty, average_price=price,
-        last_filled_quantity=qty, last_filled_price=price,
+        side=OrderSide.BUY, status=status, filled_quantity=qty, average_price=price,
+        last_filled_quantity=last if last is not None else qty, last_filled_price=price,
     )
 
 
@@ -132,62 +135,121 @@ def _exchange_ends_entry(broker, client_order_id, status, filled):
 async def _protective_legs(db_session, position_id):
     db_session.expire_all()
     rows = await TradingRepository(db_session).get_recent_orders(limit=50)
-    return sorted(o.leg for o in rows if o.position_id == position_id and o.leg in ("TP", "SL") and o.status == OrderStatus.NEW)
+    return sorted((o.leg, o.quantity) for o in rows
+                  if o.position_id == position_id and o.leg in ("TP", "SL") and o.status == OrderStatus.NEW)
 
 
-async def test_a_partly_filled_limit_entry_is_protected_at_once(om, db_session, monkeypatch):
-    alerts = []
+@pytest.fixture
+def resting_entry(om, db_session, monkeypatch):
+    """A limit buy resting at 99 (market 100), with bracket resizes applied at once."""
+    monkeypatch.setattr(type(om), "BRACKET_RESIZE_DELAY_SECONDS", 0.0)
 
-    async def fake_send_alert(title, message, level="critical"):
-        alerts.append(title)
+    async def make():
+        om.limit_entries_enabled = True
+        await om.submit_entry(_signal(price=99.0))
+        await _settle(om.broker)
+        return await _entry(db_session)
+    return make
 
-    monkeypatch.setattr("execution.oms.order_manager.send_alert", fake_send_alert)
-    om.limit_entries_enabled = True
-    await om.submit_entry(_signal(price=99.0))       # market is 100: rests
-    await _settle(om.broker)
-    order = await _entry(db_session)
+
+async def test_a_partly_filled_limit_entry_is_protected_at_once_and_keeps_working(om, db_session, monkeypatch, resting_entry):
+    order = await resting_entry()
+    cancels = []
     real_cancel = om.broker.cancel_order
 
-    async def cancel_the_rest(symbol, client_order_id):
-        if client_order_id != order.client_order_id:
-            return await real_cancel(symbol, client_order_id)
-        _exchange_ends_entry(om.broker, client_order_id, "CANCELED", 0.4)
-        return {"status": "CANCELED"}
+    async def recording_cancel(symbol, client_order_id):
+        cancels.append(client_order_id)
+        return await real_cancel(symbol, client_order_id)
 
-    monkeypatch.setattr(om.broker, "cancel_order", cancel_the_rest)
+    monkeypatch.setattr(om.broker, "cancel_order", recording_cancel)
     await om.on_execution_report(_partial_fill(order, 0.4))
     await _settle(om.broker)
 
     snap = om.position_store.get(999, "BTCUSDT")
     assert snap is not None and snap.size == pytest.approx(0.4) and snap.avg_entry_price == pytest.approx(99.0)
-    assert await _protective_legs(db_session, snap.id) == ["SL", "TP"]
+    assert await _protective_legs(db_session, snap.id) == [("SL", pytest.approx(0.4)), ("TP", pytest.approx(0.4))]
     db_session.expire_all()
     entry = await _entry(db_session)
-    assert entry.status == OrderStatus.CANCELED and entry.filled_quantity == pytest.approx(0.4)
-    assert "Entry Order Partially Filled Then Died" not in alerts
+    assert entry.status == OrderStatus.PARTIALLY_FILLED and entry.position_id == snap.id
+    assert order.client_order_id not in cancels, "the rest keeps working"
 
 
-async def test_an_entry_that_filled_completely_before_the_cancel_opens_in_full(om, db_session, monkeypatch):
-    from core.exceptions import OrderNotFoundError
-    om.limit_entries_enabled = True
-    await om.submit_entry(_signal(price=99.0))
-    await _settle(om.broker)
-    order = await _entry(db_session)
-    real_cancel = om.broker.cancel_order
-
-    async def already_filled(symbol, client_order_id):
-        if client_order_id != order.client_order_id:
-            return await real_cancel(symbol, client_order_id)
-        _exchange_ends_entry(om.broker, client_order_id, "FILLED", 1.0)
-        raise OrderNotFoundError('API HTTP Error: {"code":-2011,"msg":"Unknown order sent."}')
-
-    monkeypatch.setattr(om.broker, "cancel_order", already_filled)
+async def test_later_fills_grow_the_position_and_resize_its_protection(om, db_session, resting_entry):
+    order = await resting_entry()
     await om.on_execution_report(_partial_fill(order, 0.4))
+    await _settle(om.broker)
+    await om.on_execution_report(_partial_fill(order, 0.7, price=98.9, last=0.3))
+    await _settle(om.broker)
+    await om.on_execution_report(_partial_fill(order, 1.0, price=98.8, status=OrderStatus.FILLED, last=0.3))
+    await _settle(om.broker)
+    await asyncio.sleep(0.3)                          # the batched resize
     await _settle(om.broker)
 
     snap = om.position_store.get(999, "BTCUSDT")
-    assert snap is not None and snap.size == pytest.approx(1.0)
-    assert await _protective_legs(db_session, snap.id) == ["SL", "TP"]
+    assert snap.size == pytest.approx(1.0) and snap.avg_entry_price == pytest.approx(98.8)
+    assert await _protective_legs(db_session, snap.id) == [("SL", pytest.approx(1.0)), ("TP", pytest.approx(1.0))]
+    db_session.expire_all()
+    position = await db_session.get(Position, snap.id)
+    assert position.size == pytest.approx(1.0) and position.status == PositionStatus.OPEN
+    assert om.position_store.committed_notional(om.mark_prices) == pytest.approx(1.0 * (om.mark_prices.get("BTCUSDT") or 98.8))
+
+
+async def test_the_working_rest_still_counts_toward_the_exposure_caps(om, db_session, resting_entry):
+    order = await resting_entry()
+    await om.on_execution_report(_partial_fill(order, 0.4))
+    await _settle(om.broker)
+    mark = om.mark_prices.get("BTCUSDT") or 99.0
+    assert om.position_store.committed_notional(om.mark_prices) == pytest.approx(0.4 * mark + 0.6 * 99.0)
+
+
+async def test_the_timeout_cancels_the_rest_and_the_position_keeps_what_filled(om, db_session, monkeypatch, resting_entry):
+    order = await resting_entry()
+    await om.on_execution_report(_partial_fill(order, 0.4))
+    await _settle(om.broker)
+    real_cancel = om.broker.cancel_order
+
+    async def cancel_after_more_filled(symbol, client_order_id):
+        if client_order_id != order.client_order_id:
+            return await real_cancel(symbol, client_order_id)
+        _exchange_ends_entry(om.broker, client_order_id, "CANCELED", 0.6)
+        return {"status": "CANCELED"}
+
+    monkeypatch.setattr(om.broker, "cancel_order", cancel_after_more_filled)
+    await db_session.execute(text("UPDATE order_executions SET created_at = created_at - interval '6 minutes' "
+                                  "WHERE bot_id = 999 AND leg = 'ENTRY'"))
+    await db_session.commit()
+    await om.cancel_expired_limit_entries()
+    await _settle(om.broker)
+    await asyncio.sleep(0.3)
+    await _settle(om.broker)
+
+    snap = om.position_store.get(999, "BTCUSDT")
+    assert snap.size == pytest.approx(0.6)
+    assert await _protective_legs(db_session, snap.id) == [("SL", pytest.approx(0.6)), ("TP", pytest.approx(0.6))]
+    db_session.expire_all()
+    assert (await _entry(db_session)).status == OrderStatus.CANCELED
+    mark = om.mark_prices.get("BTCUSDT") or 99.0
+    assert om.position_store.committed_notional(om.mark_prices) == pytest.approx(0.6 * mark), "reservation released"
+
+
+async def test_a_take_profit_closing_the_position_cancels_the_working_entry(om, db_session, monkeypatch, resting_entry):
+    order = await resting_entry()
+    await om.on_execution_report(_partial_fill(order, 0.4))
+    await _settle(om.broker)
+    snap = om.position_store.get(999, "BTCUSDT")
+    [tp] = [o for o in await TradingRepository(db_session).get_recent_orders(limit=50)
+            if o.position_id == snap.id and o.leg == "TP"]
+    from core.models.events import ExecutionReportEvent
+    await om.on_execution_report(ExecutionReportEvent(
+        order_id=tp.exchange_order_id or "2", client_order_id=tp.client_order_id, symbol="BTCUSDT", side=OrderSide.SELL,
+        status=OrderStatus.FILLED, filled_quantity=0.4, average_price=tp.price, last_filled_quantity=0.4,
+        last_filled_price=tp.price,
+    ))
+    await _settle(om.broker)
+
+    assert om.position_store.get(999, "BTCUSDT") is None
+    db_session.expire_all()
+    assert (await _entry(db_session)).status == OrderStatus.CANCELED, "no fills into a closed position"
 
 
 async def test_a_market_entrys_partial_fill_is_left_to_finish(om, db_session, monkeypatch):

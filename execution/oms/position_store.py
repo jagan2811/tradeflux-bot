@@ -86,6 +86,11 @@ class PositionStore:
         # +1 for a pending long, -1 for a short -- for the BTC-weighted
         # exposure cap (committed_exposures), which nets the two.
         self._pending_side: Dict[Tuple[int, str], int] = {}
+        # (notional, side) still to fill on a limit entry that already opened
+        # its position and keeps filling into it (OrderManager.
+        # _grow_entry_position) -- counted toward the portfolio limits like a
+        # pending entry until it ends.
+        self._entry_remainder: Dict[Tuple[int, str], Tuple[float, int]] = {}
 
         # symbol -> (signed quantity, entry price) for positions Binance holds
         # on coins where this ledger has none -- set by the engine's untracked-
@@ -109,6 +114,11 @@ class PositionStore:
             self._pending = {(o.bot_id, o.symbol): (o.client_order_id, now) for o in pending}
             self._pending_notional = {(o.bot_id, o.symbol): (o.price or 0.0) * (o.quantity or 0.0) for o in pending}
             self._pending_side = {(o.bot_id, o.symbol): _side_sign(o.side) for o in pending}
+            self._entry_remainder = {
+                (o.bot_id, o.symbol): (max(0.0, (o.quantity or 0.0) - (o.filled_quantity or 0.0)) * (o.price or 0.0),
+                                       _side_sign(o.side))
+                for o in await repo.list_working_entries_with_position()
+            }
         logger.info(f"PositionStore loaded {len(self._cache)} open position(s) and {len(self._pending)} unresolved entr(ies) from DB.")
 
     def mark_pending(self, bot_id: int, symbol: str, client_order_id: str, notional: float = 0.0, side: int = 1) -> None:
@@ -140,6 +150,12 @@ class PositionStore:
             self._pending.pop(key, None)
             self._pending_notional.pop(key, None)
             self._pending_side.pop(key, None)
+
+    def set_entry_remainder(self, bot_id: int, symbol: str, notional: float, side: int) -> None:
+        self._entry_remainder[(bot_id, symbol)] = (max(0.0, notional), side)
+
+    def clear_entry_remainder(self, bot_id: int, symbol: str) -> None:
+        self._entry_remainder.pop((bot_id, symbol), None)
 
     def is_flat(self, bot_id: int, symbol: str) -> bool:
         key = (bot_id, symbol)
@@ -203,7 +219,7 @@ class PositionStore:
         )
         return self.aggregate_notional(mark_prices) + external + sum(
             self._pending_notional.get(key, 0.0) for key in self._reserved_keys()
-        )
+        ) + sum(notional for notional, _ in self._entry_remainder.values())
 
     def committed_exposures(self, mark_prices: Dict[str, float]) -> List[Tuple[str, int, float]]:
         """(symbol, side, notional) for everything committed_notional counts --
@@ -216,6 +232,7 @@ class PositionStore:
             for snap in self._cache.values()
         ]
         out += [(key[1], self._pending_side.get(key, 1), self._pending_notional.get(key, 0.0)) for key in self._reserved_keys()]
+        out += [(key[1], side, notional) for key, (notional, side) in self._entry_remainder.items()]
         out += [
             (symbol, 1 if qty > 0 else -1, abs(qty) * (mark_prices.get(symbol) or entry or 0.0))
             for symbol, (qty, entry) in self.external_positions.items()

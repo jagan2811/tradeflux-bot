@@ -38,12 +38,18 @@ logger = setup_logger("OrderManager")
 # review_reason written on a limit entry the timeout sweep cancels -- marks a
 # partial fill that then got cancelled as expected, not an incident.
 LIMIT_ENTRY_TIMEOUT_REASON = "limit entry not filled in time"
-# review_reason written on a limit entry whose unfilled rest is cancelled as
-# soon as part of it fills (_settle_partial_limit_entry) -- also expected.
+# review_reason on limit entries from before 4 Oct 2026, whose unfilled rest
+# was cancelled as soon as part filled -- also expected. (Entries now keep
+# filling into their position: _grow_entry_position.)
 PARTIAL_LIMIT_ENTRY_REASON = "rest of a partly filled limit entry cancelled"
 # review_reason on a resting limit entry the sweep cancels because the
 # emergency stop is on (cancel_expired_limit_entries).
 EMERGENCY_STOP_ENTRY_REASON = "cancelled: emergency stop active"
+
+def _order_side_sign(order) -> int:
+    side = order.side.value if hasattr(order.side, "value") else str(order.side)
+    return 1 if side == "BUY" else -1
+
 
 _ACK_STATUS_MAP = {
     "NEW": OrderStatus.NEW,
@@ -176,6 +182,8 @@ class OrderManager:
         self.limit_take_profit_enabled = False
         self.btc_exposure_cap_pct: Optional[float] = None
         self.beta_tracker = None
+        # position id -> the pending _resize_brackets_soon task.
+        self._bracket_resize_tasks: Dict[int, asyncio.Task] = {}
 
     async def _get_daily_equity_baseline(self) -> float:
         """
@@ -443,7 +451,7 @@ class OrderManager:
         async with AsyncSessionLocal() as session:
             rows = (await session.execute(text("""
                 SELECT client_order_id, bot_id, symbol FROM order_executions
-                WHERE leg = 'ENTRY' AND CAST(order_type AS TEXT) = 'LIMIT' AND position_id IS NULL
+                WHERE leg = 'ENTRY' AND CAST(order_type AS TEXT) = 'LIMIT'
                   AND CAST(status AS TEXT) IN ('NEW', 'PARTIALLY_FILLED') AND created_at < :cutoff
             """), {"cutoff": cutoff})).fetchall()
         for client_order_id, bot_id, symbol in rows:
@@ -507,7 +515,7 @@ class OrderManager:
             order = await repo.get_order_by_client_id(client_order_id)
             if order is None or OrderStateMachine.is_terminal(order.status):
                 return
-            if order.position_id is None and order.order_type == OrderType.LIMIT and order.exchange_order_id:
+            if self._is_entry_order(order) and order.order_type == OrderType.LIMIT and order.exchange_order_id:
                 # A resting limit entry can have partly filled before the
                 # cancel: read its real final state back from Binance instead
                 # of assuming nothing filled.
@@ -1124,7 +1132,10 @@ class OrderManager:
                     return
 
             order_commission = (order.commission_paid or 0.0) + (event.commission_paid or 0.0)
-            is_entry = order.position_id is None
+            is_entry = self._is_entry_order(order)
+            # A limit entry opens its position at its first fill and keeps
+            # filling into it (_grow_entry_position); this is that later part.
+            grows_position = is_entry and order.position_id is not None
             entry_died_after_filling = (
                 new_status in (OrderStatus.REJECTED, OrderStatus.EXPIRED, OrderStatus.CANCELED)
                 and is_entry and (event.filled_quantity or 0) > 0
@@ -1158,25 +1169,42 @@ class OrderManager:
             # order status. They used to be separate commits: a crash in
             # between left an order FILLED (never re-checked -- it's
             # terminal) with no position opened or closed for it.
-            if (new_status == OrderStatus.FILLED and is_entry) or entry_died_after_filling:
-                after_commit = await self._book_entry_fill(session, order, event, order_commission)
+            entry_filled_more = is_entry and (event.filled_quantity or 0.0) > previous_filled_quantity
+            entry_still_working = new_status == OrderStatus.PARTIALLY_FILLED
+            if is_entry and grows_position:
+                if entry_filled_more:
+                    after_commit = await self._grow_entry_position(
+                        session, order, event, previous_filled_quantity, still_working=entry_still_working,
+                    )
+                elif not entry_still_working:
+                    # Ended without filling more: just its reservation to release.
+                    async def after_commit(order=order):
+                        self.position_store.clear_entry_remainder(order.bot_id, order.symbol)
+            elif is_entry and ((new_status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED)) or entry_died_after_filling):
+                after_commit = await self._book_entry_fill(
+                    session, order, event, order_commission, still_working=entry_still_working,
+                )
+            elif is_entry:
+                pass
             elif new_status == OrderStatus.FILLED or exit_died_after_filling:
                 # (_book_exit_fill shrinks the position for a part, or
                 # closes it if the part was all of it.)
                 after_commit = await self._book_exit_fill(session, order, event, previous_filled_quantity)
-            elif new_status == OrderStatus.PARTIALLY_FILLED and not is_entry:
+            elif new_status == OrderStatus.PARTIALLY_FILLED:
                 after_commit = await self._book_exit_partial_fill(session, order, event, previous_filled_quantity)
             await session.commit()
 
         # Side effects (in-memory ledger, brackets, cancelling siblings) run
         # only once the database change is durable.
         if new_status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) or entry_died_after_filling:
-            if entry_died_after_filling and (order_snapshot.review_reason or "") in (
-                LIMIT_ENTRY_TIMEOUT_REASON, PARTIAL_LIMIT_ENTRY_REASON,
+            if entry_died_after_filling and (
+                grows_position or (order_snapshot.review_reason or "") in (
+                    LIMIT_ENTRY_TIMEOUT_REASON, PARTIAL_LIMIT_ENTRY_REASON, EMERGENCY_STOP_ENTRY_REASON,
+                )
             ):
                 logger.info(
-                    f"[LIMIT ENTRY PARTIAL] {event.client_order_id} ({order_snapshot.symbol}): filled "
-                    f"{event.filled_quantity}, the rest cancelled -- opened a position for that quantity."
+                    f"[LIMIT ENTRY ENDED] {event.client_order_id} ({order_snapshot.symbol}): {new_status.value} after "
+                    f"filling {event.filled_quantity} of {order_snapshot.quantity} -- the position keeps that quantity."
                 )
             elif entry_died_after_filling:
                 logger.critical(
@@ -1192,8 +1220,6 @@ class OrderManager:
                 )
             if after_commit is not None:
                 await after_commit()
-            if new_status == OrderStatus.PARTIALLY_FILLED and is_entry:
-                await self._settle_partial_limit_entry(order_snapshot, event)
         elif exit_died_after_filling:
             logger.warning(
                 f"[EXIT PARTIAL THEN {new_status.value}] {event.client_order_id} ({order_snapshot.symbol}): "
@@ -1205,6 +1231,8 @@ class OrderManager:
             # (An entry that died AFTER filling some quantity was booked as a
             # position above -- discarding it would leave real exchange
             # exposure with no record in this app at all.)
+            if after_commit is not None:
+                await after_commit()           # a growing entry's reservation release
             log = logger.info if order_snapshot.position_id is not None else logger.warning
             log(
                 f"Order {event.client_order_id} ended in {new_status.value} — "
@@ -1217,30 +1245,130 @@ class OrderManager:
                 # PositionStore.mark_pending/D8 in ORDER_LIFECYCLE_AUDIT.md.
                 self.position_store.clear_pending(order_snapshot.bot_id, order_snapshot.symbol, order_snapshot.client_order_id)
 
-    async def _settle_partial_limit_entry(self, order, event: ExecutionReportEvent) -> None:
+    @staticmethod
+    def _is_entry_order(order) -> bool:
+        """An order that opens (or grows) a position. Its leg says so; orders
+        from before the leg column fall back to "no position linked and not
+        an exit id" -- no longer enough on its own, since a limit entry now
+        links its position at its first fill."""
+        if order.leg:
+            return order.leg == "ENTRY"
+        return order.position_id is None and not (order.client_order_id or "").startswith("NXS_EXIT_")
+
+    # How long bracket resizes for a growing entry wait to batch fills: a limit
+    # entry on a thin book fills in many small pieces within seconds, and each
+    # resize is a place-then-cancel round trip on Binance.
+    BRACKET_RESIZE_DELAY_SECONDS = 3.0
+
+    async def _grow_entry_position(
+        self, session, order, event: ExecutionReportEvent, previous_filled_quantity: float, *, still_working: bool,
+    ):
         """
-        An entry has partly filled. A position only opens once the entry
-        order ends, so the filled part is real exposure with no take-profit or
-        stop-loss for as long as the rest rests -- for a limit entry, up to
-        its timeout (#4 in SAFETY_AUDIT_2026-10-02_REVISED.md). The unfilled
-        rest is cancelled at once instead: the order then ends with its
-        filled quantity, and the cancel's read-back (_cancel_and_mark) opens
-        the position for it with its protective orders -- smaller than
-        planned, never unprotected. A market entry's partial fills complete
-        within moments, so it's left to finish. Runs under the (bot_id,
-        symbol) lock, like every _apply_execution_report caller.
+        More of a limit entry filled after its first fill opened the
+        position: grow the position by the new part, at the order's average
+        fill price, and resize its take-profit / stop-loss to match.
+
+        Entries used to cancel their unfilled rest at the first partial fill,
+        so the filled part was protected at once -- but on the demo's thin
+        books nearly every entry fills in pieces, and positions came out at a
+        median 10% of their intended size (4 Oct 2026: $1,172 of $7,814).
+        Now the rest keeps working until it fills, times out
+        (cancel_expired_limit_entries) or the position closes (its sibling
+        cancel), and the position is protected from its first fill on.
+
+        If the position closed while the entry was still filling (its
+        take-profit filled), the new part opens a fresh position rather than
+        growing a closed one. Runs inside the caller's transaction.
         """
-        if order.order_type != OrderType.LIMIT:
-            logger.info(f"[PARTIAL FILL] {event.client_order_id} market entry partially filled "
-                        f"(cumulative {event.filled_quantity}) -- waiting for it to finish.")
-            return
-        logger.warning(
-            f"[LIMIT ENTRY PARTIAL] {event.client_order_id} ({order.symbol}): {event.filled_quantity} of "
-            f"{order.quantity} filled -- cancelling the rest so that part gets its position and protection now."
+        position = await session.get(Position, order.position_id)
+        added = max(0.0, (event.filled_quantity or 0.0) - previous_filled_quantity)
+        if position is None or position.status != PositionStatus.OPEN:
+            logger.warning(
+                f"[LIMIT ENTRY GROW] {order.client_order_id} ({order.symbol}): {added} more filled after position "
+                f"{order.position_id} closed -- opening a new position for it."
+            )
+            part = event.model_copy(update={"filled_quantity": added})
+            return await self._book_entry_fill(
+                session, order, part, event.commission_paid or 0.0, still_working=still_working,
+            )
+
+        new_size = (position.size or 0.0) + added
+        # All of the position's entry quantity comes from this one order, so
+        # its average fill price is the position's average entry.
+        avg_entry = event.average_price or position.avg_entry_price
+        repo = TradingRepository(session)
+        await repo.update_position(
+            position.id, commit=False, size=new_size, avg_entry_price=avg_entry,
+            commission_paid=(position.commission_paid or 0.0) + (event.commission_paid or 0.0),
         )
+        remainder = self._entry_remainder_notional(order, event)
+
+        async def after_commit():
+            snap = self.position_store.get(order.bot_id, order.symbol)
+            if snap is not None and snap.id == position.id:
+                snap.size, snap.avg_entry_price = new_size, avg_entry
+            if still_working:
+                self.position_store.set_entry_remainder(order.bot_id, order.symbol, remainder, _order_side_sign(order))
+            else:
+                self.position_store.clear_entry_remainder(order.bot_id, order.symbol)
+            logger.info(
+                f"[LIMIT ENTRY GROW] pos={position.id} {order.symbol}: +{added} filled -> size {new_size} "
+                f"@ avg {avg_entry} ({event.filled_quantity} of {order.quantity}"
+                f"{', still working' if still_working else ''})."
+            )
+            self._resize_brackets_soon(position.id)
+        return after_commit
+
+    @staticmethod
+    def _entry_remainder_notional(order, event: ExecutionReportEvent) -> float:
+        """The approved notional still to fill on a working entry -- it keeps
+        its share of the exposure caps until the entry ends."""
+        left = max(0.0, (order.quantity or 0.0) - (event.filled_quantity or 0.0))
+        return left * (order.price or 0.0)
+
+    def _resize_brackets_soon(self, position_id: int) -> None:
+        """Resizes the position's protective orders after a short pause,
+        batching the fills that arrive meanwhile (one task per position)."""
+        tasks = self._bracket_resize_tasks
+        task = tasks.get(position_id)
+        if task is not None and not task.done():
+            return
+
+        async def run():
+            await asyncio.sleep(self.BRACKET_RESIZE_DELAY_SECONDS)
+            tasks.pop(position_id, None)
+            try:
+                await self._resize_brackets(position_id)
+            except Exception as e:
+                logger.error(f"Resizing the protective orders of position {position_id} failed: {e}")
+
+        tasks[position_id] = asyncio.create_task(run())
+
+    async def _resize_brackets(self, position_id: int) -> None:
+        """Replaces each resting take-profit / stop-loss of the position whose
+        quantity no longer matches its size, at the same price
+        (_update_exit_bracket's place-then-cancel)."""
+        snap = next((p for p in self.position_store.all_open() if p.id == position_id), None)
+        if snap is None:
+            return
         async with AsyncSessionLocal() as session:
-            await TradingRepository(session).update_order(event.client_order_id, review_reason=PARTIAL_LIMIT_ENTRY_REASON)
-        await self._cancel_and_mark(order.symbol, event.client_order_id, "rest of a partly filled limit entry")
+            legs = {
+                o.leg: o for o in await TradingRepository(session).get_open_orders(symbol=snap.symbol)
+                if o.position_id == position_id and o.leg in ("TP", "SL")
+            }
+        for leg, resting in legs.items():
+            if abs((resting.quantity or 0.0) - abs(snap.size)) <= max(1e-12, abs(snap.size) * 1e-9):
+                continue
+            if leg == "TP":
+                await self._update_exit_bracket(
+                    position_id, resting.price, leg="TP", order_type=self._take_profit_order_type(),
+                    price_field="take_profit_price", pending_field="pending_take_profit_price", resize=True,
+                )
+            else:
+                await self._update_exit_bracket(
+                    position_id, resting.price, leg="SL", order_type=OrderType.STOP_MARKET,
+                    price_field="stop_loss_price", pending_field="pending_stop_loss_price", resize=True,
+                )
 
     async def _with_real_fill_price(self, event: ExecutionReportEvent) -> ExecutionReportEvent:
         """
@@ -1289,11 +1417,14 @@ class OrderManager:
             update["average_price"] = sum(float(t["qty"]) * float(t["price"]) for t in trades) / qty
         return event.model_copy(update=update) if update else event
 
-    async def _book_entry_fill(self, session, order, event: ExecutionReportEvent, entry_fee: float):
+    async def _book_entry_fill(self, session, order, event: ExecutionReportEvent, entry_fee: float,
+                               *, still_working: bool = False):
         """
         Opens the position for a filled entry inside the caller's transaction
-        (see _apply_execution_report). Returns the after-commit step: the
-        in-memory ledger and the protective orders.
+        (see _apply_execution_report) -- at its first fill for a limit entry
+        that keeps working (still_working; later fills grow it through
+        _grow_entry_position). Returns the after-commit step: the in-memory
+        ledger and the protective orders.
         """
         side = order.side if isinstance(order.side, OrderSide) else OrderSide(order.side)
         position_side = PositionSide.LONG if side == OrderSide.BUY else PositionSide.SHORT
@@ -1321,12 +1452,16 @@ class OrderManager:
             "status": PositionStatus.OPEN,
         }, commit=False)
         await repo.update_order(order.client_order_id, commit=False, position_id=position.id)
+        remainder = self._entry_remainder_notional(order, event) if still_working else 0.0
 
         async def after_commit():
             self.position_store.upsert(position)
             # The entry resolved -- clear its pending marker (is_flat() already
             # reports False via the cache entry, but this keeps _pending tidy).
+            # A still-working rest keeps reserving its share of the caps.
             self.position_store.clear_pending(order.bot_id, order.symbol, order.client_order_id)
+            if still_working:
+                self.position_store.set_entry_remainder(order.bot_id, order.symbol, remainder, _order_side_sign(order))
             logger.info(
                 f"[POSITION OPEN] bot={position.bot_id} {position.symbol} "
                 f"{position.side.value} size={position.size} @ {position.avg_entry_price}"
@@ -1800,9 +1935,13 @@ class OrderManager:
         order_type: OrderType,
         price_field: str,
         pending_field: str,
+        resize: bool = False,
     ) -> None:
         """
-        Shared implementation behind update_take_profit/update_stop_loss:
+        Shared implementation behind update_take_profit/update_stop_loss --
+        and, with resize=True, _resize_brackets: the same price, for the
+        position's new size (a growing limit entry). A resize that can't be
+        sent is only logged; the order at the old size stays.
         replaces a position's resting bracket order for `leg` ("TP" or
         "SL") with a new one at new_price. Walks forward through that
         leg's numbered id variants (base, _R2, _R3, ...) the exact same
@@ -1886,7 +2025,8 @@ class OrderManager:
                 return
 
             same_price = existing is not None and existing.price is not None and abs(existing.price - new_price) < 1e-9
-            if existing is not None and existing.status not in self._DEAD_ORDER_STATUSES and same_price:
+            same_size = existing is not None and abs((existing.quantity or 0.0) - abs(snap.size)) <= max(1e-12, abs(snap.size) * 1e-9)
+            if existing is not None and existing.status not in self._DEAD_ORDER_STATUSES and same_price and (same_size or not resize):
                 # Already resting at the requested price (typically an
                 # earlier attempt whose outcome was unknown, now confirmed) --
                 # finish the edit from it.
@@ -1894,6 +2034,9 @@ class OrderManager:
                 return
 
             problem = self._exit_price_problem(snap, leg, order_type, new_price)
+            if problem and resize:
+                logger.warning(f"[{leg} RESIZE SKIPPED] pos={position_id} {snap.symbol}: {problem}")
+                return
             if problem:
                 await self._record_exit_edit_failure(snap, leg, new_price, "", pending_field, message=problem)
                 return
@@ -1931,6 +2074,10 @@ class OrderManager:
             if not placed:
                 async with AsyncSessionLocal() as session:
                     attempt_row = await TradingRepository(session).get_order_by_client_id(new_client_order_id)
+                if attempt_row is not None and attempt_row.status == OrderStatus.REJECTED and resize:
+                    logger.warning(f"[{leg} RESIZE REFUSED] pos={position_id} {snap.symbol}: "
+                                   f"{attempt_row.rejection_reason or attempt_row.review_reason}")
+                    return
                 if attempt_row is not None and attempt_row.status == OrderStatus.REJECTED:
                     await self._record_exit_edit_failure(
                         snap, leg, new_price, attempt_row.rejection_reason or attempt_row.review_reason or "", pending_field,

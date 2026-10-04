@@ -2114,6 +2114,7 @@ async def get_order_history(
             "quantity": filled_qty if traded else qty,
             "filled_pct": filled_qty / qty * 100.0 if qty else None,
             "total": (filled_qty * fill_price) if traded else qty * expected,
+            "ordered_total": qty * expected,
             "fee": float(r["commission_paid"] or 0.0),
             "slippage_pct": slip,
             "cost": slip / 100.0 * filled_qty * expected if slip is not None else None,
