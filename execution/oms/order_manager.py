@@ -15,7 +15,7 @@ from core.exceptions import (
 from core.logging import setup_logger, notify
 from core.alerting import send_alert
 from risk.position_rules import compute_exit_levels, exit_price_problem, max_quantity_for_risk
-from risk.exposure_rules import btc_weighted_exposure, exposure_cap_allows
+from risk.exposure_rules import beta_weight, btc_weighted_exposure, exposure_cap_allows
 from risk.peak_drawdown import BREACHED_FLAG as PEAK_DRAWDOWN_FLAG, breaches as peak_breaches, drawdown_from_peak
 from core.time_utils import trading_day, utcnow, utcfromtimestamp, to_epoch_ms
 from core.models.enums import OrderSide, OrderType, OrderStatus, PositionSide, PositionStatus, ExitReason
@@ -425,10 +425,15 @@ class OrderManager:
         if cap is None or equity_baseline <= 0:
             return
         current = self.btc_exposure()
-        if not exposure_cap_allows(current, side, notional, self._beta(symbol), equity_baseline, cap):
+        beta = self._beta(symbol)
+        if not exposure_cap_allows(current, side, notional, beta, equity_baseline, cap):
+            # Says where THIS entry would take it: "24.2% is at the 25% cap"
+            # didn't say the entry itself was what wouldn't fit.
+            after = current + side * notional * beta_weight(beta)
             raise RiskViolationError(
-                f"BTC-weighted exposure {current / equity_baseline * 100:.1f}% of equity is at the "
-                f"{cap:g}% cap"
+                f"BTC-weighted exposure would go from {current / equity_baseline * 100:.1f}% to "
+                f"{abs(after) / equity_baseline * 100:.1f}% of equity with this ${notional:,.0f} entry, "
+                f"over the {cap:g}% cap"
             )
 
     def _take_profit_order_type(self) -> OrderType:

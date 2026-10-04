@@ -386,7 +386,8 @@ async def test_the_exposure_cap_blocks_an_entry_past_it(om, monkeypatch):
     om.beta_tracker = _Betas({"BTCUSDT": 1.0})
     om.btc_exposure_cap_pct = 0.5                           # $50: a $100 entry doesn't fit
     outcome = await om.submit_entry(_signal())
-    assert outcome.blocked_reason.startswith("risk: BTC-weighted exposure")
+    assert outcome.blocked_reason == ("risk: BTC-weighted exposure would go from 0.0% to 1.0% of equity "
+                                      "with this $100 entry, over the 0.5% cap")
     assert om.position_store.is_flat(999, "BTCUSDT")
 
     om.btc_exposure_cap_pct = 5.0                           # $500
