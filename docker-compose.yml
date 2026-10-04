@@ -13,6 +13,9 @@ x-app-env: &app-env
   TRADING_MODE: ${TRADING_MODE:-paper}
   DB_HOST: timescaledb
   DB_PORT: "5432"
+  # Where the engine and monitor push live signals, ticks and log lines for
+  # the dashboard. .env's localhost would point at their own container.
+  INTERNAL_API_BASE_URL: http://api:8000
   # Tells the API it runs under Docker: the dashboard's "Restart all" (which
   # kills processes by PID on Windows) is refused -- restart with
   # `docker compose restart` on the server instead.
