@@ -16,7 +16,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 # --- thresholds -----------------------------------------------------------
 NAKED_GRACE_SECONDS = 120            # brackets are placed right after the entry fill
 STALE_CANDLE_SECONDS = 300
-RETRY_STORM_WARN = 10                # exit orders for one position in the last hour
+RETRY_STORM_WARN = 10                # failed (rejected/expired) exit orders for one position in the last hour
 RETRY_STORM_CRITICAL = 50
 STUCK_PENDING_SECONDS = 300
 STUCK_MARKET_SECONDS = 120
@@ -278,8 +278,8 @@ def check_bracket_retry_storm(ctx: ScanContext) -> List[Finding]:
         out.append(Finding(
             "bracket_retry_storm", f"bracket_retry_storm:{pid}", "order",
             "critical" if count >= RETRY_STORM_CRITICAL else "warning", _pos_component(p),
-            "Exit orders re-placed repeatedly",
-            f"{count} exit orders were created for this position in the last hour.",
+            "Exit orders failing repeatedly",
+            f"{count} exit orders for this position were rejected or expired in the last hour.",
             "Repeated re-placement usually means the position is already closed on Binance (see any ledger "
             "mismatch for it) or the price has moved past the take-profit so every attempt is rejected. "
             "Check Order History for this position's orders and their rejection reasons.",

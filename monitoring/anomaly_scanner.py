@@ -110,10 +110,15 @@ async def collect_context(session, rest_client) -> ScanContext:
         ctx.open_orders.append({**dict(r), "status": _enum(r["status"]), "order_type": _enum(r["order_type"])})
 
     hour_ago, day_ago = now - timedelta(hours=1), now - timedelta(hours=24)
+    # Failed exit attempts only (rejected or expired): a growing limit entry
+    # resizes its take-profit by place-then-cancel, leaving a run of
+    # successfully replaced (cancelled) orders that isn't a retry storm --
+    # 4 Oct 2026, a position whose entry filled in ~40 pieces had 11.
     ctx.exit_orders_last_hour = dict((await session.execute(text("""
         SELECT o.position_id, COUNT(*) FROM order_executions o
         JOIN positions p ON p.id = o.position_id AND p.status = 'OPEN'
         WHERE o.client_order_id LIKE 'NXS\\_EXIT\\_%' AND o.created_at >= :since
+          AND CAST(o.status AS TEXT) IN ('REJECTED', 'EXPIRED')
         GROUP BY o.position_id
     """), {"since": hour_ago})).fetchall())
     ctx.failed_orders_last_hour = {str(_enum(k)): v for k, v in (await session.execute(text("""
