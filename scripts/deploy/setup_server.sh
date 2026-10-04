@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # One-time setup of a fresh Ubuntu 24.04 server for the trading bot.
-# Run as root:   bash setup_server.sh
+# Run as root:   bash setup_server.sh [tailscale-name]
+# The Tailscale name defaults to nexus-bot; pass another (e.g. nexus-tokyo)
+# when an older server still holds that name.
 # See DEPLOY_CLOUD.md for the whole procedure.
 #
 # What it does:
@@ -11,6 +13,7 @@
 #     reached over Tailscale, and Docker publishes the API on 127.0.0.1 only)
 #   - Tailscale, logged in with SSH enabled
 set -euo pipefail
+TS_NAME="${1:-nexus-bot}"
 
 if [[ $EUID -ne 0 ]]; then
   echo "Run this as root (sudo bash setup_server.sh)." >&2
@@ -64,7 +67,7 @@ if ! command -v tailscale >/dev/null; then
 fi
 echo
 echo "Now log this server into your Tailscale account -- open the link it prints:"
-tailscale up --ssh --hostname nexus-bot
+tailscale up --ssh --hostname "$TS_NAME"
 
 echo
-echo "Done. Tailscale name: nexus-bot. Next: copy the bot to /opt/nexus (DEPLOY_CLOUD.md, step 4)."
+echo "Done. Tailscale name: $TS_NAME. Next: copy the bot to /opt/nexus (DEPLOY_CLOUD.md, step 4)."
