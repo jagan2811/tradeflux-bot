@@ -1,4 +1,5 @@
-FROM python:3.11-slim
+# The Python the bot runs and is tested on locally (requirements.txt is pinned for it).
+FROM python:3.13-slim
 
 # Set environment variables
 ENV PYTHONDONTWRITEBYTECODE=1

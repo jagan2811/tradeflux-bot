@@ -10,7 +10,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect, Depends, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import bindparam, text
 from sqlalchemy.exc import IntegrityError
@@ -642,6 +642,17 @@ async def startup_event():
 # --- EXTERNAL API ROUTES (used by the React dashboard) ---
 def _ago(seconds: float) -> str:
     return f"{seconds:.0f}s" if seconds < 90 else f"{seconds / 60:.0f} min" if seconds < 5400 else f"{seconds / 3600:.1f} h"
+
+
+_DASHBOARD_PAGE = Path(__file__).resolve().parents[1] / "frontend" / "react-dashboard-light.html"
+
+
+@app.get("/", include_in_schema=False)
+async def dashboard_page():
+    """The dashboard itself, so a browser only needs this server's address
+    (in the cloud, reached over Tailscale) -- its API calls go to the same
+    origin it was loaded from."""
+    return FileResponse(_DASHBOARD_PAGE, media_type="text/html")
 
 
 @app.get("/api/health")
@@ -3762,6 +3773,12 @@ async def restart_all_processes(
     every process is back up yet.
     """
     logger.critical("Restart-all requested via API — restarting trading_engine, monitor_loop, and api_server.")
+    if os.environ.get("NXS_DOCKER"):
+        # PIDs and taskkill mean nothing across containers (and the
+        # relaunch helper would start processes inside the API's).
+        raise HTTPException(status_code=409, detail=(
+            "The bot runs in Docker here: restart it on the server with "
+            "`docker compose restart worker monitor api`."))
     rows = (await session.execute(text("SELECT process_name, pid, wrapper_pid FROM process_heartbeats"))).mappings().fetchall()
     pids = {r["process_name"]: (r["pid"], r["wrapper_pid"]) for r in rows}
 

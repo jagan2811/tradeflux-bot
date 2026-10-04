@@ -96,6 +96,14 @@
     <script type="text/babel">
         const { useState, useEffect, useRef, useMemo } = React;
 
+        // Where the API lives: the server this page was loaded from (the API
+        // serves it at "/" -- in the cloud, over Tailscale), or the local API
+        // on :8000 when the page is opened as a file or from a dev static
+        // server on another port.
+        const API_ORIGIN = (window.location.protocol === 'file:' || window.location.port === '3000')
+            ? 'http://localhost:8000' : window.location.origin;
+        const WS_ORIGIN = API_ORIGIN.replace(/^http/, 'ws');
+
         // Two fields side by side (Create Bot, bot settings). Labels stay at the
         // top and each input sits at the bottom of its cell, so a label that
         // wraps to two lines (e.g. "Target ROI % per Trade (on margin)") no
@@ -674,7 +682,7 @@
                 const loadSettings = async () => {
                     setIsLoading(true);
                     try {
-                        const res = await fetch(`http://localhost:8000/api/bots/${bot.id}/settings`);
+                        const res = await fetch(`${API_ORIGIN}/api/bots/${bot.id}/settings`);
                         if (res.ok) {
                             const cfg = await res.json();
                             if (!cancelled) {
@@ -721,7 +729,7 @@
             const handleSave = async () => {
                 setIsSaving(true);
                 try {
-                    const res = await fetch(`http://localhost:8000/api/bots/${bot.id}/settings`, {
+                    const res = await fetch(`${API_ORIGIN}/api/bots/${bot.id}/settings`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({
@@ -763,7 +771,7 @@
                 if (!confirmDelete) { setConfirmDelete(true); return; }
                 setIsDeleting(true);
                 try {
-                    const res = await fetch(`http://localhost:8000/api/bots/${bot.id}`, {
+                    const res = await fetch(`${API_ORIGIN}/api/bots/${bot.id}`, {
                         method: 'DELETE',
                         headers: authHeaders(),
                     });
@@ -1262,7 +1270,7 @@
                 setForm(_CREATE_BOT_DEFAULTS);
                 const fetchDynamicSizing = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/settings/dynamic-sizing');
+                        const res = await fetch(`${API_ORIGIN}/api/settings/dynamic-sizing`);
                         if (res.ok) setDynamicSizing(await res.json());
                     } catch (err) {
                         console.error('Dynamic sizing preview fetch error:', err);
@@ -1380,7 +1388,7 @@
                     // count possible in the first place.
                     for (const symbol of form.symbols) {
                         try {
-                            const res = await fetch('http://localhost:8000/api/bots', {
+                            const res = await fetch(`${API_ORIGIN}/api/bots`, {
                                 method: 'POST',
                                 headers: authHeaders({ 'Content-Type': 'application/json' }),
                                 body: JSON.stringify(buildPayload(symbol)),
@@ -1949,7 +1957,7 @@
                 const fetchTrades = async () => {
                     setIsLoading(true);
                     try {
-                        const res = await fetch(`http://localhost:8000/api/trades?bot_id=${bot.id}`);
+                        const res = await fetch(`${API_ORIGIN}/api/trades?bot_id=${bot.id}`);
                         if (res.ok && !cancelled) setTrades(await res.json());
                     } catch (err) {
                         console.error("Bot trades fetch error:", err);
@@ -2120,7 +2128,7 @@
 
             const fetchSignals = async () => {
                 try {
-                    const res = await fetch('http://localhost:8000/api/signals');
+                    const res = await fetch(`${API_ORIGIN}/api/signals`);
                     if (res.ok) setSignals(await res.json());
                 } catch (err) {
                     console.error("Signals API Error:", err);
@@ -2388,7 +2396,7 @@
             useEffect(() => {
                 const fetchBots = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/bots');
+                        const res = await fetch(`${API_ORIGIN}/api/bots`);
                         if (res.ok) setBots(await res.json());
                     } catch (err) {
                         console.error("API Connection Error:", err);
@@ -2410,7 +2418,7 @@
             const runBulkAction = async (action) => {
                 setBulkBusy(action);
                 try {
-                    const res = await fetch('http://localhost:8000/api/bots/bulk-action', {
+                    const res = await fetch(`${API_ORIGIN}/api/bots/bulk-action`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ action })
@@ -2442,11 +2450,11 @@
             const handleDeleteAll = async () => {
                 setDeletingAll(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/bots', { method: 'DELETE', headers: authHeaders() });
+                    const res = await fetch(`${API_ORIGIN}/api/bots`, { method: 'DELETE', headers: authHeaders() });
                     const data = await res.json().catch(() => ({}));
                     if (res.ok) {
                         showToast(data.message || 'All bots deleted');
-                        const fresh = await fetch('http://localhost:8000/api/bots');
+                        const fresh = await fetch(`${API_ORIGIN}/api/bots`);
                         if (fresh.ok) setBots(await fresh.json());
                     } else if (res.status === 401 || res.status === 403) {
                         showToast('Failed to delete: set the Internal API Key first (top-right key icon).');
@@ -2464,7 +2472,7 @@
             // Handle API calls for bot actions (Start/Pause/Stop)
             const handleBotAction = async (botId, action, botName) => {
                 try {
-                    const res = await fetch(`http://localhost:8000/api/bots/${botId}/action`, {
+                    const res = await fetch(`${API_ORIGIN}/api/bots/${botId}/action`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ action: action })
@@ -2496,7 +2504,7 @@
                 if (confirmDeleteId !== bot.id) { setConfirmDeleteId(bot.id); return; }
                 setDeletingId(bot.id);
                 try {
-                    const res = await fetch(`http://localhost:8000/api/bots/${bot.id}`, {
+                    const res = await fetch(`${API_ORIGIN}/api/bots/${bot.id}`, {
                         method: 'DELETE',
                         headers: authHeaders(),
                     });
@@ -2795,7 +2803,7 @@
                 let cancelled = false;
                 const load = async () => {
                     try {
-                        const res = await fetch(`http://localhost:8000/api/dashboard/period-stats?period=${period}`);
+                        const res = await fetch(`${API_ORIGIN}/api/dashboard/period-stats?period=${period}`);
                         if (res.ok && !cancelled) setStats(await res.json());
                     } catch (err) {
                         console.error('Period stats fetch error:', err);
@@ -2832,9 +2840,9 @@
                     }
                 };
                 const refresh = () => {
-                    load('http://localhost:8000/api/portfolio/summary', setSummary);
-                    load('http://localhost:8000/api/dashboard/overview', setOverview);
-                    load('http://localhost:8000/api/signals', setSignals);
+                    load(`${API_ORIGIN}/api/portfolio/summary`, setSummary);
+                    load(`${API_ORIGIN}/api/dashboard/overview`, setOverview);
+                    load(`${API_ORIGIN}/api/signals`, setSignals);
                 };
                 refresh();
                 const interval = setInterval(refresh, 15000);
@@ -2845,7 +2853,7 @@
                 let cancelled = false;
                 const loadCurve = async () => {
                     try {
-                        const res = await fetch(`http://localhost:8000/api/dashboard/equity-curve?range=${range}`);
+                        const res = await fetch(`${API_ORIGIN}/api/dashboard/equity-curve?range=${range}`);
                         if (res.ok && !cancelled) setCurve((await res.json()).points);
                     } catch (err) {
                         console.error('Equity curve fetch error:', err);
@@ -3454,7 +3462,7 @@
             useEffect(() => {
                 const fetchSummary = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/bots/summary');
+                        const res = await fetch(`${API_ORIGIN}/api/bots/summary`);
                         if (res.ok) setSummary(await res.json());
                     } catch (err) {
                         console.error("Bots Summary API Error:", err);
@@ -3916,7 +3924,7 @@
                 let stop = false;
                 const load = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/positions/sparklines');
+                        const res = await fetch(`${API_ORIGIN}/api/positions/sparklines`);
                         if (res.ok && !stop) setSparks(await res.json());
                     } catch (e) { /* API offline: keep the last graphs */ }
                 };
@@ -3938,7 +3946,7 @@
             useEffect(() => {
                 const fetchPositions = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/positions');
+                        const res = await fetch(`${API_ORIGIN}/api/positions`);
                         if (res.ok) setPositions(await res.json());
                     } catch (err) {
                         console.error("Positions API Error:", err);
@@ -3956,7 +3964,7 @@
                 let cancelled = false;
                 const load = async () => {
                     try {
-                        const res = await fetch(`http://localhost:8000/api/positions/trend?range=${trendRange}`);
+                        const res = await fetch(`${API_ORIGIN}/api/positions/trend?range=${trendRange}`);
                         if (res.ok && !cancelled) setTrend(await res.json());
                     } catch (err) {
                         console.error('Positions trend fetch error:', err);
@@ -3984,7 +3992,7 @@
 
             const requestClose = async (position, limitPrice) => {
                 try {
-                    const res = await fetch(`http://localhost:8000/api/positions/${position.id}/close`, {
+                    const res = await fetch(`${API_ORIGIN}/api/positions/${position.id}/close`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ limit_price: limitPrice ?? null }),
@@ -4039,7 +4047,7 @@
                     return;
                 }
                 try {
-                    const res = await fetch(`http://localhost:8000/api/positions/${position.id}/take-profit`, {
+                    const res = await fetch(`${API_ORIGIN}/api/positions/${position.id}/take-profit`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ take_profit_price: parsed }),
@@ -4071,7 +4079,7 @@
                     return;
                 }
                 try {
-                    const res = await fetch(`http://localhost:8000/api/positions/${position.id}/stop-loss`, {
+                    const res = await fetch(`${API_ORIGIN}/api/positions/${position.id}/stop-loss`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ stop_loss_price: parsed }),
@@ -4259,7 +4267,7 @@
                     return { ...p, exit_edit_errors: rest };
                 }));
                 try {
-                    const res = await fetch(`http://localhost:8000/api/positions/${pos.id}/exit-edit-error/${leg}/dismiss`, {
+                    const res = await fetch(`${API_ORIGIN}/api/positions/${pos.id}/exit-edit-error/${leg}/dismiss`, {
                         method: 'POST', headers: authHeaders(),
                     });
                     if (!res.ok) showToast(res.status === 401 || res.status === 403 ? 'Set the Internal API Key first (top-right key icon).' : "Couldn't dismiss the notice.");
@@ -4910,7 +4918,7 @@
 
             const load = async () => {
                 try {
-                    const res = await fetch('http://localhost:8000/api/settings/order-execution');
+                    const res = await fetch(`${API_ORIGIN}/api/settings/order-execution`);
                     if (res.ok) setData(await res.json());
                 } catch (err) {
                     console.error('Order execution API error:', err);
@@ -4925,7 +4933,7 @@
             const save = async (change, message) => {
                 setSaving(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/settings/order-execution', {
+                    const res = await fetch(`${API_ORIGIN}/api/settings/order-execution`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify(change),
@@ -4995,7 +5003,7 @@
 
             const load = async () => {
                 try {
-                    const res = await fetch('http://localhost:8000/api/settings/exposure-cap');
+                    const res = await fetch(`${API_ORIGIN}/api/settings/exposure-cap`);
                     if (res.ok) setData(await res.json());
                 } catch (err) {
                     console.error('Exposure cap API error:', err);
@@ -5010,7 +5018,7 @@
             const save = async (change, message) => {
                 setSaving(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/settings/exposure-cap', {
+                    const res = await fetch(`${API_ORIGIN}/api/settings/exposure-cap`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify(change),
@@ -5090,7 +5098,7 @@
 
             const load = async () => {
                 try {
-                    const res = await fetch('http://localhost:8000/api/risk/drawdown-from-peak');
+                    const res = await fetch(`${API_ORIGIN}/api/risk/drawdown-from-peak`);
                     if (res.ok) setState(await res.json());
                 } catch (err) {
                     console.error('Drawdown-from-peak API error:', err);
@@ -5105,7 +5113,7 @@
             const reset = async () => {
                 setBusy(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/risk/drawdown-from-peak/reset', {
+                    const res = await fetch(`${API_ORIGIN}/api/risk/drawdown-from-peak/reset`, {
                         method: 'POST', headers: authHeaders(),
                     });
                     if (res.ok) {
@@ -5127,7 +5135,7 @@
             const saveLimit = async (pct) => {
                 setSavingLimit(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/risk/drawdown-from-peak/limit', {
+                    const res = await fetch(`${API_ORIGIN}/api/risk/drawdown-from-peak/limit`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ limit_pct: pct / 100 }),
@@ -5269,7 +5277,7 @@
             useEffect(() => {
                 const fetchConfidence = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/settings/signal-confidence');
+                        const res = await fetch(`${API_ORIGIN}/api/settings/signal-confidence`);
                         if (res.ok) {
                             const data = await res.json();
                             const pct = Math.round(data.value * 100);
@@ -5286,7 +5294,7 @@
 
                 const fetchRiskLimits = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/settings/risk-limits');
+                        const res = await fetch(`${API_ORIGIN}/api/settings/risk-limits`);
                         if (res.ok) {
                             const data = await res.json();
                             // Clamped to each tank's own range -- a value
@@ -5313,7 +5321,7 @@
 
                 const fetchAllowShort = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/settings/allow-short-positions');
+                        const res = await fetch(`${API_ORIGIN}/api/settings/allow-short-positions`);
                         if (res.ok) {
                             const data = await res.json();
                             setAllowShort(data.enabled);
@@ -5329,7 +5337,7 @@
 
                 const fetchDynamicSizing = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/settings/dynamic-sizing');
+                        const res = await fetch(`${API_ORIGIN}/api/settings/dynamic-sizing`);
                         if (res.ok) {
                             const data = await res.json();
                             setDynamicSizingEnabled(data.enabled);
@@ -5354,7 +5362,7 @@
                 if (trades === savedMaxTrades && marginPct === savedMaxMarginPct && drawdownPct === savedKillSwitchPct) return;
                 setIsRiskLimitsSaving(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/settings/risk-limits', {
+                    const res = await fetch(`${API_ORIGIN}/api/settings/risk-limits`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({
@@ -5393,7 +5401,7 @@
                 setAllowShort(next);
                 setIsShortSaving(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/settings/allow-short-positions', {
+                    const res = await fetch(`${API_ORIGIN}/api/settings/allow-short-positions`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ enabled: next }),
@@ -5422,7 +5430,7 @@
                 setDynamicSizingEnabled(next);
                 setIsDynamicSizingSaving(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/settings/dynamic-sizing', {
+                    const res = await fetch(`${API_ORIGIN}/api/settings/dynamic-sizing`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ enabled: next }),
@@ -5451,7 +5459,7 @@
                 if (pct === savedConfidence) return;
                 setIsSaving(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/settings/signal-confidence', {
+                    const res = await fetch(`${API_ORIGIN}/api/settings/signal-confidence`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ value: pct / 100 }),
@@ -5694,7 +5702,7 @@
             useEffect(() => {
                 const fetchEngineStatus = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/system/engine-status');
+                        const res = await fetch(`${API_ORIGIN}/api/system/engine-status`);
                         if (res.ok) setEngines((await res.json()).engines);
                     } catch (err) {
                         console.error('Engine status fetch error:', err);
@@ -5747,7 +5755,7 @@
             const handleTriggerStop = async () => {
                 setResetBusy(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/emergency/close-all', {
+                    const res = await fetch(`${API_ORIGIN}/api/emergency/close-all`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ confirm: 'CLOSE', source: 'reset_account' }),
@@ -5767,7 +5775,7 @@
             const handleCheckExchange = async () => {
                 setResetBusy(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/system/reset-account/status', { headers: authHeaders() });
+                    const res = await fetch(`${API_ORIGIN}/api/system/reset-account/status`, { headers: authHeaders() });
                     if (!res.ok) {
                         showToast(res.status === 401 || res.status === 403
                             ? 'Failed: set the Internal API Key first (top-right key icon).'
@@ -5784,7 +5792,7 @@
                         setResetStep('not-clear');
                         return;
                     }
-                    const summaryRes = await fetch('http://localhost:8000/api/system/reset-account/local-state-summary', { headers: authHeaders() });
+                    const summaryRes = await fetch(`${API_ORIGIN}/api/system/reset-account/local-state-summary`, { headers: authHeaders() });
                     if (summaryRes.ok) setResetCounts(await summaryRes.json());
                     setResetStep('ready');
                 } catch (err) {
@@ -5797,7 +5805,7 @@
             const handleWipe = async () => {
                 setResetBusy(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/system/reset-account/wipe', {
+                    const res = await fetch(`${API_ORIGIN}/api/system/reset-account/wipe`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ confirm: resetConfirmText }),
@@ -5825,7 +5833,7 @@
             const handleRestartAll = async () => {
                 setIsRestarting(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/system/restart-all', {
+                    const res = await fetch(`${API_ORIGIN}/api/system/restart-all`, {
                         method: 'POST',
                         headers: authHeaders(),
                     });
@@ -6302,7 +6310,7 @@
 
             const fetchNotes = async () => {
                 try {
-                    const res = await fetch('http://localhost:8000/api/notes');
+                    const res = await fetch(`${API_ORIGIN}/api/notes`);
                     if (!res.ok) throw new Error(`HTTP ${res.status}`);
                     setNotes(await res.json());
                     setStatus('ready');
@@ -6347,7 +6355,7 @@
                 setSaving(true);
                 try {
                     const editing = form.mode === 'edit';
-                    const res = await fetch(`http://localhost:8000/api/notes${editing ? `/${form.id}` : ''}`, {
+                    const res = await fetch(`${API_ORIGIN}/api/notes${editing ? `/${form.id}` : ''}`, {
                         method: editing ? 'PUT' : 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ title: form.title.trim(), content: form.content }),
@@ -6375,7 +6383,7 @@
             const confirmDelete = async () => {
                 setDeleting(true);
                 try {
-                    const res = await fetch(`http://localhost:8000/api/notes/${toDelete.id}`, { method: 'DELETE', headers: authHeaders() });
+                    const res = await fetch(`${API_ORIGIN}/api/notes/${toDelete.id}`, { method: 'DELETE', headers: authHeaders() });
                     if (res.ok || res.status === 404) {
                         setNotes(prev => prev.filter(n => n.id !== toDelete.id));
                         setToDelete(null);
@@ -6543,7 +6551,7 @@
         // Configures, runs and reads historical backtests. Runs are queued
         // through /api/backtest and executed by the separate backtest worker
         // (backtest/worker.py) -- nothing on this screen places orders.
-        const BT_API = 'http://localhost:8000/api/backtest';
+        const BT_API = `${API_ORIGIN}/api/backtest`;
         const _BT_DRAFT_KEY = 'nxs_backtest_draft_v1';
         const _BT_SAVED_KEY = 'nxs_backtest_saved_v1';
         const _DAY_MS = 86400000;
@@ -8959,7 +8967,7 @@
                 let cancelled = false;
                 const load = async () => {
                     try {
-                        const res = await fetch(`http://localhost:8000/api/trade-history?range=${range}`);
+                        const res = await fetch(`${API_ORIGIN}/api/trade-history?range=${range}`);
                         if (res.ok && !cancelled) setData(await res.json());
                     } catch (err) {
                         console.error('Trade history fetch error:', err);
@@ -9376,7 +9384,7 @@
                 let cancelled = false;
                 const load = async () => {
                     try {
-                        const res = await fetch(`http://localhost:8000/api/order-history?range=${range}`);
+                        const res = await fetch(`${API_ORIGIN}/api/order-history?range=${range}`);
                         if (res.ok && !cancelled) setData(await res.json());
                     } catch (err) {
                         console.error('Order history fetch error:', err);
@@ -9781,7 +9789,7 @@
 
             const loadStatus = async () => {
                 try {
-                    const res = await fetch('http://localhost:8000/api/anomalies/status');
+                    const res = await fetch(`${API_ORIGIN}/api/anomalies/status`);
                     if (res.ok) {
                         const data = await res.json();
                         setStatus(data);
@@ -9792,8 +9800,8 @@
             const loadLists = async () => {
                 try {
                     const [a, s] = await Promise.all([
-                        fetch(`http://localhost:8000/api/anomalies?status=${view}`),
-                        fetch('http://localhost:8000/api/anomalies/scans?limit=500'),
+                        fetch(`${API_ORIGIN}/api/anomalies?status=${view}`),
+                        fetch(`${API_ORIGIN}/api/anomalies/scans?limit=500`),
                     ]);
                     if (a.ok) setAnomalies(await a.json());
                     if (s.ok) setScans(await s.json());
@@ -9817,7 +9825,7 @@
             const runScan = async () => {
                 setScanning(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/anomalies/scan', { method: 'POST', headers: authHeaders() });
+                    const res = await fetch(`${API_ORIGIN}/api/anomalies/scan`, { method: 'POST', headers: authHeaders() });
                     const data = await res.json().catch(() => ({}));
                     if (res.status === 409) showToast('A scan is already running.');
                     else if (res.status === 401) showToast(_ANOMALY_KEY_HINT);
@@ -9839,7 +9847,7 @@
                 const interval = enabled ? Number(value) : status.settings.interval_minutes;
                 setSavingInterval(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/anomalies/settings', {
+                    const res = await fetch(`${API_ORIGIN}/api/anomalies/settings`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({ interval_minutes: interval, enabled }),
@@ -9857,7 +9865,7 @@
 
             const setAnomalyState = async (id, action) => {
                 try {
-                    const res = await fetch(`http://localhost:8000/api/anomalies/${id}/${action}`, { method: 'POST', headers: authHeaders() });
+                    const res = await fetch(`${API_ORIGIN}/api/anomalies/${id}/${action}`, { method: 'POST', headers: authHeaders() });
                     if (res.ok) {
                         showToast(action === 'acknowledge' ? 'Anomaly acknowledged' : 'Anomaly reopened');
                         setExpanded(null);
@@ -10174,7 +10182,7 @@
             const load = async (offset = 0) => {
                 try {
                     const q = signalQuery(filters, { limit: PAGE, offset });
-                    const res = await fetch(`http://localhost:8000/api/signal-analytics/${symbol}?${q}`);
+                    const res = await fetch(`${API_ORIGIN}/api/signal-analytics/${symbol}?${q}`);
                     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
                     const data = await res.json();
                     setDetail(data);
@@ -10328,7 +10336,7 @@
                     const q = signalQuery(filters);
                     if (filters.symbol) q.set('symbol', filters.symbol);
                     if (filters.search) q.set('search', filters.search);
-                    const res = await fetch(`http://localhost:8000/api/signal-analytics?${q}`);
+                    const res = await fetch(`${API_ORIGIN}/api/signal-analytics?${q}`);
                     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
                     setData(await res.json());
                     setError(null);
@@ -10660,7 +10668,7 @@
                     if (filters.symbol) q.set('symbol', filters.symbol);
                     if (filters.strategy) q.set('strategy', filters.strategy);
                     if (filters.side !== 'All') q.set('side', filters.side.toUpperCase());
-                    const res = await fetch(`http://localhost:8000/api/confidence-analysis?${q}`);
+                    const res = await fetch(`${API_ORIGIN}/api/confidence-analysis?${q}`);
                     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
                     setData(await res.json());
                     setError(null);
@@ -10678,7 +10686,7 @@
             }, [JSON.stringify(filters)]);
             // Coin and strategy choices: Signal Analytics' own option list.
             useEffect(() => {
-                fetch('http://localhost:8000/api/signal-analytics?range=90D').then(r => r.ok ? r.json() : null)
+                fetch(`${API_ORIGIN}/api/signal-analytics?range=90D`).then(r => r.ok ? r.json() : null)
                     .then(d => d && setOptions(d.options)).catch(() => {});
             }, []);
 
@@ -11188,7 +11196,7 @@
 
             const load = async () => {
                 try {
-                    const res = await fetch('http://localhost:8000/api/live-test');
+                    const res = await fetch(`${API_ORIGIN}/api/live-test`);
                     if (res.ok) setData(await res.json());
                 } catch (err) {
                     console.error('Live test fetch error:', err);
@@ -11205,7 +11213,7 @@
                 if (restarting && !window.confirm('Restart the live test from now? Trades so far stop counting toward it.')) return;
                 setStarting(true);
                 try {
-                    const res = await fetch('http://localhost:8000/api/live-test/start', {
+                    const res = await fetch(`${API_ORIGIN}/api/live-test/start`, {
                         method: 'POST',
                         headers: authHeaders({ 'Content-Type': 'application/json' }),
                         body: JSON.stringify({}),
@@ -11350,7 +11358,7 @@
                 const load = async () => {
                     try {
                         const qs = period === 'all' ? '' : `?days=${period}`;
-                        const res = await fetch(`http://localhost:8000/api/strategy-scorecard${qs}`);
+                        const res = await fetch(`${API_ORIGIN}/api/strategy-scorecard${qs}`);
                         if (res.ok && !cancelled) setCard(await res.json());
                     } catch (err) {
                         console.error('Scorecard fetch error:', err);
@@ -11365,7 +11373,7 @@
                 let cancelled = false;
                 const load = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/strategy-scorecard/binance-check');
+                        const res = await fetch(`${API_ORIGIN}/api/strategy-scorecard/binance-check`);
                         if (res.ok && !cancelled) setCheck(await res.json());
                     } catch (err) {
                         console.error('Scorecard Binance check error:', err);
@@ -11539,7 +11547,7 @@
                 const fetchAnalytics = async () => {
                     try {
                         const qs = period === 'all' ? '' : `?days=${period}`;
-                        const res = await fetch(`http://localhost:8000/api/analytics${qs}`);
+                        const res = await fetch(`${API_ORIGIN}/api/analytics${qs}`);
                         if (res.ok && !cancelled) setData(await res.json());
                     } catch (err) {
                         console.error('Analytics fetch error:', err);
@@ -11878,7 +11886,7 @@
                 const fetchData = async () => {
                     try {
                         const qs = period === 'all' ? '' : `?days=${period}`;
-                        const res = await fetch(`http://localhost:8000/api/portfolio/analytics${qs}`);
+                        const res = await fetch(`${API_ORIGIN}/api/portfolio/analytics${qs}`);
                         if (res.ok && !cancelled) setData(await res.json());
                     } catch (err) {
                         console.error('Portfolio analytics fetch error:', err);
@@ -12416,11 +12424,11 @@
             const [pendingUncheckDay, setPendingUncheckDay] = useState(null);
 
             const fetchProgress = async () => {
-                fetch('http://localhost:8000/api/goal-board/trades')
+                fetch(`${API_ORIGIN}/api/goal-board/trades`)
                     .then(r => r.ok ? r.json() : null).then(d => d && setGoalTrades(d))
                     .catch(err => console.error('Goal trades fetch error:', err));
                 try {
-                    const res = await fetch('http://localhost:8000/api/goal-board');
+                    const res = await fetch(`${API_ORIGIN}/api/goal-board`);
                     if (res.ok) {
                         const data = await res.json();
                         setAchievedDays(new Set(data.achieved_days || []));
@@ -12453,7 +12461,7 @@
                     return next;
                 });
                 try {
-                    const res = await fetch(`http://localhost:8000/api/goal-board/${day}/achieve`, {
+                    const res = await fetch(`${API_ORIGIN}/api/goal-board/${day}/achieve`, {
                         method: wasAchieved ? 'DELETE' : 'POST',
                         headers: authHeaders(),
                     });
@@ -12676,7 +12684,7 @@
         // only records the request; the trading engine carries it out and
         // reports each step, which the banner shows (/api/emergency/status).
         // Resume is allowed only once the backend's health checks pass.
-        const EMERGENCY_API = 'http://localhost:8000';
+        const EMERGENCY_API = `${API_ORIGIN}`;
 
         const apiErrorDetail = async (res, fallback) => {
             try {
@@ -12919,7 +12927,7 @@
 
             const load = async () => {
                 try {
-                    const res = await fetch('http://localhost:8000/api/untracked-positions');
+                    const res = await fetch(`${API_ORIGIN}/api/untracked-positions`);
                     if (res.ok) setRows(await res.json());
                 } catch (e) { /* the header's health poll already shows the API as offline */ }
             };
@@ -12943,7 +12951,7 @@
             const requestClose = async (row) => {
                 setBusy(true);
                 try {
-                    const res = await fetch(`http://localhost:8000/api/untracked-positions/${row.symbol}/close`, { method: 'POST', headers: authHeaders() });
+                    const res = await fetch(`${API_ORIGIN}/api/untracked-positions/${row.symbol}/close`, { method: 'POST', headers: authHeaders() });
                     if (res.ok) {
                         showToast(`Closing ${row.symbol} at market`);
                         setRows(prev => prev.map(r => r.symbol === row.symbol ? { ...r, close_requested: true, close_error: null } : r));
@@ -13106,7 +13114,7 @@
             const refreshKillSwitchState = async () => {
                 const startedAt = performance.now();
                 try {
-                    const res = await fetch('http://localhost:8000/api/health');
+                    const res = await fetch(`${API_ORIGIN}/api/health`);
                     if (res.ok) {
                         const data = await res.json();
                         setLatencyMs(Math.round(performance.now() - startedAt));
@@ -13136,7 +13144,7 @@
             const [prices, setPrices] = useState({});
             const [priceChanges, setPriceChanges] = useState({});
             useEffect(() => {
-                const ws = new WebSocket("ws://localhost:8000/ws/market");
+                const ws = new WebSocket(`${WS_ORIGIN}/ws/market`);
                 ws.onmessage = (event) => {
                     const msg = JSON.parse(event.data);
                     if (msg.type === "TICK") {
@@ -13157,7 +13165,7 @@
             const [logs, setLogs] = useState([]);
             const [unreadAlerts, setUnreadAlerts] = useState(0);
             useEffect(() => {
-                const ws = new WebSocket("ws://localhost:8000/ws/logs");
+                const ws = new WebSocket(`${WS_ORIGIN}/ws/logs`);
                 ws.onmessage = (event) => {
                     const msg = JSON.parse(event.data);
                     setLogs(prev => [msg, ...prev].slice(0, 100));
@@ -13178,7 +13186,7 @@
             useEffect(() => {
                 const fetchSignalsCount = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/signals');
+                        const res = await fetch(`${API_ORIGIN}/api/signals`);
                         if (res.ok) {
                             const data = await res.json();
                             setLiveSignalsCount(Array.isArray(data) ? data.length : 0);
@@ -13198,7 +13206,7 @@
             useEffect(() => {
                 const fetchAnomalies = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/anomalies/status');
+                        const res = await fetch(`${API_ORIGIN}/api/anomalies/status`);
                         if (res.ok) {
                             const data = await res.json();
                             setAnomaliesCount((data.open.critical || 0) + (data.open.warning || 0));
@@ -13220,7 +13228,7 @@
             useEffect(() => {
                 const fetchPositionsCount = async () => {
                     try {
-                        const res = await fetch('http://localhost:8000/api/positions');
+                        const res = await fetch(`${API_ORIGIN}/api/positions`);
                         if (res.ok) {
                             const data = await res.json();
                             setPositionsCount(Array.isArray(data) ? data.length : 0);
@@ -13241,7 +13249,7 @@
             const [customWatchlistSymbols, setCustomWatchlistSymbols] = useState([]);
             const fetchCustomWatchlist = async () => {
                 try {
-                    const res = await fetch('http://localhost:8000/api/watchlist');
+                    const res = await fetch(`${API_ORIGIN}/api/watchlist`);
                     if (res.ok) {
                         const data = await res.json();
                         setCustomWatchlistSymbols(data.symbols || []);

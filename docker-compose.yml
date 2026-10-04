@@ -1,3 +1,23 @@
+# Every service logs to Docker (stdout), capped so logs can't fill the disk:
+# `docker compose logs -f worker` to follow one.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+# Settings every app container shares. DB_HOST/DB_PORT override .env's
+# (localhost when the bot runs directly on a PC) -- inside a container the
+# database is the timescaledb service.
+x-app-env: &app-env
+  TRADING_MODE: ${TRADING_MODE:-paper}
+  DB_HOST: timescaledb
+  DB_PORT: "5432"
+  # Tells the API it runs under Docker: the dashboard's "Restart all" (which
+  # kills processes by PID on Windows) is refused -- restart with
+  # `docker compose restart` on the server instead.
+  NXS_DOCKER: "1"
+
 services:
   timescaledb:
     image: timescale/timescaledb:latest-pg16
@@ -18,6 +38,7 @@ services:
       timeout: 5s
       retries: 10
     restart: unless-stopped
+    logging: *logging
 
   # One-shot: runs Alembic migrations + seeds default rows, then exits.
   # api/worker/monitor all wait on this completing successfully first --
@@ -32,29 +53,35 @@ services:
       context: .
       dockerfile: docker/Dockerfile.api
     env_file: .env
-    environment:
-      TRADING_MODE: ${TRADING_MODE:-paper}
+    environment: *app-env
     depends_on:
       timescaledb:
         condition: service_healthy
     command: ["python", "-m", "scripts.bootstrap_db"]
     restart: "no"
+    logging: *logging
 
   api:
     build:
       context: .
       dockerfile: docker/Dockerfile.api
     ports:
-      - "8000:8000"
+      # 127.0.0.1 only: the dashboard is reached through Tailscale
+      # (`tailscale serve`, see DEPLOY_CLOUD.md), never straight from the
+      # internet -- its read endpoints have no login. (Docker bypasses ufw
+      # for published ports, so this binding is what keeps it private.)
+      - "127.0.0.1:8000:8000"
     env_file: .env
-    environment:
-      TRADING_MODE: ${TRADING_MODE:-paper}
+    environment: *app-env
+    volumes:
+      - backtest_data:/app/data
     depends_on:
       timescaledb:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
     restart: unless-stopped
+    logging: *logging
 
   worker:
     build:
@@ -62,7 +89,7 @@ services:
       dockerfile: docker/Dockerfile.worker
     env_file: .env
     environment:
-      TRADING_MODE: ${TRADING_MODE:-paper}
+      <<: *app-env
       # "localhost" inside this container is this container, not the api
       # one — the worker's dashboard push notifications (ticks/logs/
       # signals) need the compose service name to actually reach the API.
@@ -75,6 +102,7 @@ services:
       api:
         condition: service_started
     restart: unless-stopped
+    logging: *logging
 
   monitor:
     build:
@@ -82,14 +110,36 @@ services:
       dockerfile: docker/Dockerfile.worker
     command: ["python", "apps/worker/monitor_loop.py"]
     env_file: .env
-    environment:
-      TRADING_MODE: ${TRADING_MODE:-paper}
+    environment: *app-env
     depends_on:
       timescaledb:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
     restart: unless-stopped
+    logging: *logging
+
+  # Runs queued backtests (dashboard -> Analytics -> Backtesting), one at a
+  # time, at a lower CPU share so it never slows the trading engine.
+  backtest_worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.worker
+    command: ["python", "-m", "backtest.worker"]
+    env_file: .env
+    environment: *app-env
+    volumes:
+      - backtest_data:/app/data
+    cpu_shares: 256
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    logging: *logging
 
 volumes:
   pgdata:
+  # Downloaded candle/funding archives for backtests (data/klines, data/funding).
+  backtest_data:
