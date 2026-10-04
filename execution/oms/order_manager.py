@@ -2231,8 +2231,9 @@ class OrderManager:
         price_diff = (fill_price - position.avg_entry_price) if is_long else (position.avg_entry_price - fill_price)
         realized_delta = price_diff * fill_qty - (event.commission_paid or 0.0)
 
-        remaining = position.size - fill_qty
-        if remaining > position.size * 0.001:
+        size_before = position.size
+        remaining = size_before - fill_qty
+        if remaining > size_before * 0.001:
             # The order filled for less than the position (e.g. a partial
             # liquidation): shrink the position instead of closing it.
             await repo.update_position(
@@ -2246,7 +2247,7 @@ class OrderManager:
                     snap.size = remaining
                 logger.warning(
                     f"[PARTIAL CLOSE] pos={position_id} {symbol} via {order.client_order_id}: {fill_qty} of "
-                    f"{position.size} closed @ {fill_price}, {remaining} still open. realized_pnl_delta={realized_delta:.4f}"
+                    f"{size_before} closed @ {fill_price}, {remaining} still open. realized_pnl_delta={realized_delta:.4f}"
                 )
             return after_partial_close
 
