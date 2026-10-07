@@ -15,6 +15,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 # --- thresholds -----------------------------------------------------------
 NAKED_GRACE_SECONDS = 120            # brackets are placed right after the entry fill
+# A limit entry fills in pieces, and Binance can be a fill or two ahead of
+# the ledger for a moment: a position this young isn't compared with Binance.
+SYNC_GRACE_SECONDS = 60
 STALE_CANDLE_SECONDS = 300
 RETRY_STORM_WARN = 10                # failed (rejected/expired) exit orders for one position in the last hour
 RETRY_STORM_CRITICAL = 50
@@ -117,14 +120,28 @@ def _pos_component(p: Dict) -> str:
 
 
 # --- sync -----------------------------------------------------------------
+def _entry_filling_symbols(ctx: ScanContext) -> set:
+    """Coins with an entry order still working. Each of its fills reaches
+    Binance before the ledger books it -- for up to the entry's timeout
+    (15 min by default), not just a position's first seconds -- so a size
+    gap there is the fill in transit, not a sync problem."""
+    return {o["symbol"] for o in ctx.open_orders if o.get("leg") == "ENTRY"}
+
+
 def check_ledger_broker_mismatch(ctx: ScanContext) -> List[Finding]:
     out = []
+    filling = _entry_filling_symbols(ctx)
     ours_by_symbol: Dict[str, float] = {}
     for p in ctx.positions:
         signed = p["size"] if p["side"] == "LONG" else -p["size"]
         ours_by_symbol[p["symbol"]] = ours_by_symbol.get(p["symbol"], 0.0) + signed
     after = (ctx.ledger_after or {}).get("position_qty")
     for p in ctx.positions:
+        if p["symbol"] in filling:
+            continue
+        age = _age(ctx, p.get("opened_at"))
+        if age is not None and age < SYNC_GRACE_SECONDS:
+            continue
         real = ctx.broker_positions.get(p["symbol"], 0.0)
         ours = ours_by_symbol[p["symbol"]]
         if abs(real - ours) <= max(1e-9, abs(ours) * 1e-6):
@@ -148,7 +165,10 @@ def check_ledger_broker_mismatch(ctx: ScanContext) -> List[Finding]:
 
 
 def check_untracked_broker_position(ctx: ScanContext) -> List[Finding]:
-    tracked = {p["symbol"] for p in ctx.positions} | set((ctx.ledger_after or {}).get("position_qty", {}))
+    # A working entry's first fill reaches Binance before the ledger opens
+    # the position for it.
+    tracked = ({p["symbol"] for p in ctx.positions} | set((ctx.ledger_after or {}).get("position_qty", {}))
+               | _entry_filling_symbols(ctx))
     return [
         Finding(
             "untracked_broker_position", f"untracked_broker_position:{symbol}", "sync", "critical", f"Binance · {symbol}",

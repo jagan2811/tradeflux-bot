@@ -251,6 +251,31 @@ def test_a_position_closed_mid_scan_is_not_flagged():
     assert ac.check_ledger_broker_mismatch(ctx) == []
 
 
+def test_a_brand_new_position_gets_a_grace_period():
+    """The live case: QUSDT 5 s old, ledger 1436 while Binance already had 1918."""
+    young = position(size=1436.0, age_min=5 / 60)
+    assert ac.check_ledger_broker_mismatch(healthy(positions=[young], broker_positions={"KASUSDT": 1918.0})) == []
+    old = position(size=1436.0, age_min=2)
+    assert keys(ac.check_ledger_broker_mismatch(healthy(positions=[old], broker_positions={"KASUSDT": 1918.0})))         == ["ledger_broker_mismatch"]
+
+
+def test_a_position_whose_entry_is_still_filling_is_not_compared():
+    pos = position(size=1436.0, age_min=10)
+    filling = order("NXS_ENT_1", status="PARTIALLY_FILLED", leg="ENTRY", order_type="LIMIT")
+    assert ac.check_ledger_broker_mismatch(
+        healthy(positions=[pos], broker_positions={"KASUSDT": 1918.0}, open_orders=[filling])) == []
+    # Only an entry order counts: a resting take-profit doesn't explain a size gap.
+    assert keys(ac.check_ledger_broker_mismatch(
+        healthy(positions=[pos], broker_positions={"KASUSDT": 1918.0}, open_orders=[order("NXS_EXIT_1_TP")])))         == ["ledger_broker_mismatch"]
+
+
+def test_a_first_entry_fill_before_the_ledger_opens_the_position_is_not_flagged():
+    filling = order("NXS_ENT_1", status="NEW", leg="ENTRY", order_type="LIMIT", pid=None)
+    ctx = healthy(broker_positions={"KASUSDT": 50.0}, open_orders=[filling],
+                  ledger_after={"position_qty": {}, "open_order_ids": {"NXS_ENT_1"}})
+    assert ac.check_untracked_broker_position(ctx) == []
+
+
 def test_a_real_mismatch_is_still_reported_when_both_reads_agree():
     still_missing = {"position_qty": {}, "open_order_ids": set()}
     assert keys(ac.check_untracked_broker_position(healthy(broker_positions={"SOLUSDT": -3.0}, ledger_after=still_missing))) \
