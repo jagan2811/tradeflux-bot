@@ -38,6 +38,12 @@ class StrategyRegistry:
     }
 
     @classmethod
+    def classes(cls) -> Dict[str, Type[BaseStrategy]]:
+        """strategy_id -> class for every registered strategy (the live mapping,
+        so a later register() is seen too)."""
+        return cls._strategies
+
+    @classmethod
     def register(cls, name: str, strategy_class: Type[BaseStrategy]):
         """Dynamically register a new strategy at runtime."""
         cls._strategies[name] = strategy_class

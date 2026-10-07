@@ -196,6 +196,20 @@ def test_roster_from_a_previous_engine_run_counts_as_unreported():
     assert keys(run_checks(ctx)[0]) == ["engine_roster_unreported"]
 
 
+def test_an_engine_with_no_bots_loaded_is_critical_while_bots_run():
+    """The live incident: every bot on a strategy the engine didn't know,
+    skipped every 30 s while Bot Center showed them Running."""
+    [f] = ac.check_engine_roster_unreported(roster_ctx([bot(1), bot(2, "ETHUSDT")], []))
+    assert f.severity == "critical"
+    assert f.title == "Trading engine has none of the bots loaded"
+    assert f.data == {"bots": 2, "running": 2}
+
+
+def test_no_bots_loaded_is_a_warning_when_none_should_run():
+    [f] = ac.check_engine_roster_unreported(roster_ctx([bot(1, status="Stopped")], []))
+    assert f.severity == "warning"
+
+
 def test_unreported_roster_waits_for_startup():
     assert ac.check_engine_roster_unreported(roster_ctx([bot(1)], [], uptime_s=30)) == []
 

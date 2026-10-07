@@ -34,19 +34,7 @@ from database.signal_store import SignalRecorder
 
 from features.feature_engine import FeatureEngine
 from strategies.base_strategy import BaseStrategy
-from strategies.trend_strategy import EMACrossStrategy
-from strategies.scalping_strategy import ScalpingStrategy
-from strategies.grid_strategy import GridStrategy
-from strategies.bollinger_strategy import BollingerBandsStrategy
-from strategies.macd_strategy import MACDCrossStrategy
-from strategies.vwap_strategy import VWAPReversionStrategy
-from strategies.vwap_scalp_strategy import VWAPScalpStrategy
-from strategies.vwap_bounce_strategy import VWAPBounceStrategy
-from strategies.adx_strategy import ADXTrendStrategy
-from strategies.volume_breakout_strategy import VolumeBreakoutStrategy
-from strategies.atr_breakout_strategy import ATRBreakoutStrategy
-from strategies.confluence_strategy import TrendConfluenceStrategy
-from strategies.goal_hunter_strategy import GoalHunterStrategy
+from strategies.registry import StrategyRegistry
 
 from risk.risk_manager import RiskManager
 from risk.limits import (
@@ -82,21 +70,11 @@ _DASHBOARD_PUSH_TIMEOUT_SECONDS = 2.0
 # by load_bots_from_db() below to turn a DB row into a live strategy
 # instance -- mirrors apps/api/api_server.py's _STRATEGY_PARAM_FIELDS,
 # which validates a Create Bot request against the same set of classes.
-STRATEGY_CLASSES = {
-    "EMA_CROSS_V1":        EMACrossStrategy,
-    "GRID_V1":             GridStrategy,
-    "SCALPER_PRO_V1":      ScalpingStrategy,
-    "BOLLINGER_V1":        BollingerBandsStrategy,
-    "MACD_CROSS_V1":       MACDCrossStrategy,
-    "VWAP_REVERSION_V1":   VWAPReversionStrategy,
-    "VWAP_SCALP_V1":       VWAPScalpStrategy,
-    "VWAP_BOUNCE_V1":      VWAPBounceStrategy,
-    "ADX_TREND_V1":        ADXTrendStrategy,
-    "VOLUME_BREAKOUT_V1":  VolumeBreakoutStrategy,
-    "ATR_BREAKOUT_V1":     ATRBreakoutStrategy,
-    "CONFLUENCE_V1":       TrendConfluenceStrategy,
-    "GOAL_HUNTER_V1":      GoalHunterStrategy,
-}
+# Every strategy the engine can run: the shared registry, so a strategy
+# added there (and offered by Create Bot) is runnable here too. This used
+# to be a separate copy, and GOAL_HUNTER_TRAILING_V1 was never added to it:
+# bots on that strategy were skipped as unknown while showing Running.
+STRATEGY_CLASSES = StrategyRegistry.classes()
 
 
 # Subscribed purely so the dashboard's ticker bar can show real prices for

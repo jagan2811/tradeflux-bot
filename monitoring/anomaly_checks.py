@@ -558,13 +558,22 @@ def check_engine_roster_unreported(ctx: ScanContext) -> List[Finding]:
     if roster is None:
         if ctx.engine_uptime_s is not None and ctx.engine_uptime_s < ROSTER_GRACE_SECONDS:
             return []  # still starting up / warming
+        # An engine that loaded no bots publishes an empty roster, which looks
+        # the same as one that publishes nothing -- and that's the dangerous
+        # case: every bot skipped (e.g. an unknown strategy) while Bot Center
+        # shows them Running. So this is critical when any bot is Running.
+        running = sum(1 for b in ctx.bots if str(b.get("status") or "").lower() == "running")
         return [Finding(
-            "engine_roster_unreported", "engine_roster_unreported", "system", "warning", "Trading engine · bot roster",
-            "Trading engine isn't reporting its loaded bots",
-            f"The engine is running but hasn't published which of the {len(ctx.bots)} bots it has loaded, "
-            "so the scanner can't confirm they're actually being evaluated.",
-            "Restart the trading engine -- a build from before live bot reloading only reads the bot list "
-            "at startup and doesn't report it.",
+            "engine_roster_unreported", "engine_roster_unreported", "system", "critical" if running else "warning",
+            "Trading engine · bot roster",
+            "Trading engine has none of the bots loaded",
+            f"The engine is running but reports none of the {len(ctx.bots)} bots as loaded"
+            + (f" ({running} show Running)" if running else "")
+            + ", so none of them is being evaluated. Either every bot failed to load, or the engine isn't "
+            "publishing its bot list.",
+            "Check the trading engine log for 'unknown strategy_id' or 'could not be built' lines (a bot "
+            "the engine can't build); if there are none, restart the trading engine.",
+            {"bots": len(ctx.bots), "running": running},
         )]
     age = min((ctx.now - r["reported_at"]).total_seconds() for r in roster.values())
     if age <= ROSTER_STALE_SECONDS:
