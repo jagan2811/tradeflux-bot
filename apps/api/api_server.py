@@ -544,9 +544,8 @@ async def get_goal_board_trades(session: AsyncSession = Depends(get_db_session))
     """
     How many closed trades made at least GOAL_TRADE_MIN_PROFIT net of fees
     (realized P&L minus commission), out of GOAL_TRADES_TARGET -- counted
-    from when the tracker started (recorded on its first read), and including
-    trades a Reset Account has since moved to ledger_archive, so a reset
-    never loses progress.
+    from when the tracker started (recorded on its first read) or the last
+    Reset Account, whichever is later: a reset starts the count over.
     """
     since_epoch = (await session.execute(text(
         "SELECT value FROM system_settings WHERE key = :k"), {"k": _GOAL_TRADES_SINCE_KEY})).scalar()
@@ -556,16 +555,16 @@ async def get_goal_board_trades(session: AsyncSession = Depends(get_db_session))
             INSERT INTO system_settings (key, value) VALUES (:k, :v) ON CONFLICT (key) DO NOTHING
         """), {"k": _GOAL_TRADES_SINCE_KEY, "v": since_epoch})
         await session.commit()
-    since = utcfromtimestamp(float(since_epoch))
+    reset_epoch = (await session.execute(text(
+        "SELECT value FROM system_settings WHERE key = :k"), {"k": TradingRepository.LEDGER_RESET_KEY})).scalar()
+    since = utcfromtimestamp(max(float(since_epoch), float(reset_epoch or 0)))
     now = utcnow()
+    # Only the live positions table: a reset moves every earlier trade to
+    # ledger_archive, and those all closed before the count restarted.
     row = (await session.execute(text("""
         WITH closed AS (
             SELECT closed_at, realized_pnl - COALESCE(commission_paid, 0) AS net
             FROM positions WHERE status = 'CLOSED'
-            UNION ALL
-            SELECT CAST(row->>'closed_at' AS TIMESTAMP),
-                   CAST(row->>'realized_pnl' AS DOUBLE PRECISION) - COALESCE(CAST(row->>'commission_paid' AS DOUBLE PRECISION), 0)
-            FROM ledger_archive WHERE source_table = 'positions' AND row->>'status' = 'CLOSED'
         )
         SELECT COUNT(*) FILTER (WHERE net >= :min) AS hit,
                COUNT(*) FILTER (WHERE net >= :min AND closed_at >= :today) AS hit_today,

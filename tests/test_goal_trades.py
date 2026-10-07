@@ -1,9 +1,8 @@
 """
 The Goal Board's successful-trades tracker (/api/goal-board/trades): closed
-trades netting at least $1 after fees, counted from the tracker's start, out
-of 10,000 -- including trades a Reset Account moved to ledger_archive.
+trades netting at least $1 after fees, counted from the tracker's start or
+the last Reset Account (whichever is later), out of 10,000.
 """
-import json
 import time
 from datetime import timedelta
 
@@ -13,11 +12,12 @@ from sqlalchemy import text
 
 from apps.api.api_server import GOAL_TRADES_TARGET, app
 from core.models.enums import PositionSide, PositionStatus
-from core.time_utils import utcnow
+from core.time_utils import utcfromtimestamp, utcnow
 from database.models.position import Position
 
 SYM = "ZZGOALTESTUSDT"
 KEY = "goal_trades_since"
+RESET_KEY = "ledger_reset_at"
 
 
 async def _get():
@@ -30,7 +30,10 @@ async def _get():
 
 @pytest.fixture
 async def ledger(db_session):
-    saved = (await db_session.execute(text("SELECT value FROM system_settings WHERE key = :k"), {"k": KEY})).scalar()
+    saved = {k: (await db_session.execute(text("SELECT value FROM system_settings WHERE key = :k"), {"k": k})).scalar()
+             for k in (KEY, RESET_KEY)}
+    # No reset unless a test makes one: a real one would move the count's start.
+    await db_session.execute(text("DELETE FROM system_settings WHERE key = :k"), {"k": RESET_KEY})
 
     async def wipe():
         await db_session.execute(text("DELETE FROM positions WHERE symbol = :s"), {"s": SYM})
@@ -40,18 +43,20 @@ async def ledger(db_session):
     await wipe()
     yield db_session
     await wipe()
-    await db_session.execute(text("DELETE FROM system_settings WHERE key = :k"), {"k": KEY})
-    if saved is not None:
-        await db_session.execute(text("INSERT INTO system_settings (key, value) VALUES (:k, :v)"), {"k": KEY, "v": saved})
+    for k, v in saved.items():
+        await db_session.execute(text("DELETE FROM system_settings WHERE key = :k"), {"k": k})
+        if v is not None:
+            await db_session.execute(text("INSERT INTO system_settings (key, value) VALUES (:k, :v)"), {"k": k, "v": v})
     await db_session.commit()
 
 
-async def _set_since(session, seconds_ago):
-    """Starts the tracker `seconds_ago` before now (epoch seconds are UTC)."""
+async def _set_since(session, seconds_ago, key=KEY):
+    """Starts the tracker (or records a Reset Account) `seconds_ago` before now
+    (epoch seconds are UTC)."""
     await session.execute(text("""
         INSERT INTO system_settings (key, value) VALUES (:k, :v)
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
-    """), {"k": KEY, "v": time.time() - seconds_ago})
+    """), {"k": key, "v": time.time() - seconds_ago})
     await session.commit()
 
 
@@ -80,16 +85,21 @@ async def test_counts_trades_netting_a_dollar_after_fees_since_the_start(ledger)
     assert after["target"] == GOAL_TRADES_TARGET == 10_000 and after["min_profit"] == 1.0
 
 
-async def test_archived_trades_still_count(ledger):
+async def test_a_reset_account_starts_the_count_over(ledger):
     await _set_since(ledger, 3600)
-    baseline = (await _get())["count"]
-    row = {"symbol": SYM, "status": "CLOSED", "realized_pnl": 4.0, "commission_paid": 0.2,
-           "closed_at": (utcnow() - timedelta(minutes=5)).isoformat()}
-    await ledger.execute(text("""
-        INSERT INTO ledger_archive (archived_at, source_table, row) VALUES (:t, 'positions', CAST(:row AS JSONB))
-    """), {"t": utcnow(), "row": json.dumps(row)})
+    ledger.add_all([_position(4.0, closed_ago_min=30), _position(2.0, closed_ago_min=5)])
     await ledger.commit()
-    assert (await _get())["count"] == baseline + 1
+    before = await _get()
+    await _set_since(ledger, 15 * 60, key=RESET_KEY)            # reset 15 min ago
+    after = await _get()
+    assert after["count"] == before["count"] - 1                # the trade from before the reset drops out
+    assert after["since"].startswith(utcfromtimestamp(time.time() - 15 * 60).isoformat()[:16])
+
+
+async def test_an_older_reset_doesnt_move_a_later_start(ledger):
+    await _set_since(ledger, 3600)
+    await _set_since(ledger, 7200, key=RESET_KEY)
+    assert (await _get())["since"].startswith(utcfromtimestamp(time.time() - 3600).isoformat()[:16])
 
 
 async def test_the_tracker_starts_counting_from_its_first_read(ledger):
