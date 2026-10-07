@@ -11,6 +11,7 @@ from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, WebSocke
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import bindparam, text
 from sqlalchemy.exc import IntegrityError
@@ -653,6 +654,12 @@ async def dashboard_page():
     (in the cloud, reached over Tailscale) -- its API calls go to the same
     origin it was loaded from."""
     return FileResponse(_DASHBOARD_PAGE, media_type="text/html")
+
+
+# The page's own files (coin list and categories for the symbol picker, coin
+# icons), referenced relative to the page. Without this they 404 whenever
+# the page is served from here rather than opened from disk.
+app.mount("/assets", StaticFiles(directory=_DASHBOARD_PAGE.parent / "assets"), name="dashboard-assets")
 
 
 @app.get("/api/health")
