@@ -12,3 +12,7 @@ backtest_results/
 # Database dumps (cloud move, backups)
 *.dump
 nexus.tar.gz
+
+# Built dashboard (docker/Dockerfile.api builds it)
+apps/frontend/dist/
+node_modules/

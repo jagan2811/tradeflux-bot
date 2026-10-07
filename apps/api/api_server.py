@@ -10,6 +10,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect, Depends, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
@@ -105,6 +106,9 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Requested-With", "X-API-Key"],
 )
+# Compressed responses: the dashboard page and its script are ~1 MB of text
+# (a few hundred KB compressed), which matters over a phone connection.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # apps/api/api_server.py -> apps/api -> apps -> project root.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -646,6 +650,10 @@ def _ago(seconds: float) -> str:
 
 
 _DASHBOARD_PAGE = Path(__file__).resolve().parents[1] / "frontend" / "react-dashboard-light.html"
+# The precompiled copy apps/frontend/build_dashboard.mjs writes (the Docker
+# image builds it); without it the source page is served, compiling in the
+# browser as when opened from disk.
+_DASHBOARD_DIST = _DASHBOARD_PAGE.parent / "dist"
 
 
 @app.get("/", include_in_schema=False)
@@ -653,13 +661,20 @@ async def dashboard_page():
     """The dashboard itself, so a browser only needs this server's address
     (in the cloud, reached over Tailscale) -- its API calls go to the same
     origin it was loaded from."""
-    return FileResponse(_DASHBOARD_PAGE, media_type="text/html")
+    built = _DASHBOARD_DIST / "index.html"
+    # no-cache: the page is small and names the current script file, so a
+    # browser always picks up a new build (it still revalidates, not refetches).
+    return FileResponse(built if built.is_file() else _DASHBOARD_PAGE, media_type="text/html",
+                        headers={"Cache-Control": "no-cache"})
 
 
 # The page's own files (coin list and categories for the symbol picker, coin
 # icons), referenced relative to the page. Without this they 404 whenever
 # the page is served from here rather than opened from disk.
 app.mount("/assets", StaticFiles(directory=_DASHBOARD_PAGE.parent / "assets"), name="dashboard-assets")
+# The compiled script (dist/dashboard.<hash>.js). check_dir=False: the folder
+# only exists where the build ran.
+app.mount("/dist", StaticFiles(directory=_DASHBOARD_DIST, check_dir=False), name="dashboard-dist")
 
 
 @app.get("/api/health")

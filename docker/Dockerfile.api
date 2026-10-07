@@ -1,3 +1,11 @@
+# Stage 1: compile the dashboard's JSX once here instead of in every browser
+# on every load (apps/frontend/build_dashboard.mjs). Only its output is kept.
+FROM node:22-alpine AS dashboard
+WORKDIR /build
+RUN npm install --no-save --no-audit --no-fund esbuild@0.28.2
+COPY apps/frontend/build_dashboard.mjs apps/frontend/react-dashboard-light.html ./
+RUN node build_dashboard.mjs react-dashboard-light.html dist
+
 # The Python the bot runs and is tested on locally (requirements.txt is pinned for it).
 FROM python:3.13-slim
 
@@ -21,6 +29,8 @@ RUN pip install --upgrade pip && \
 
 # Copy the entire project context
 COPY . .
+# The compiled dashboard the API serves (see dashboard_page in api_server.py).
+COPY --from=dashboard /build/dist apps/frontend/dist
 
 # Expose the API port
 EXPOSE 8000

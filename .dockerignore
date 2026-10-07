@@ -24,3 +24,7 @@ __pycache__/
 
 # Test suite -- not needed in the running image.
 tests/
+
+# Built dashboard: the image builds its own (docker/Dockerfile.api).
+apps/frontend/dist/
+node_modules/
