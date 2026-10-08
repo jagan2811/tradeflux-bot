@@ -5,7 +5,6 @@ Revises: c3d8f2a5e6b1
 Create Date: 2026-09-12 11:00:00.000000
 """
 from typing import Sequence, Union
-from datetime import datetime, timezone
 
 from alembic import op
 import sqlalchemy as sa
@@ -17,9 +16,12 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 # The 55 bots that previously lived only as a hardcoded BOT_METADATA list
-# in apps/api/api_server.py. Seeded here with explicit ids so every
-# existing bot_configs/bot_status/positions/order_executions row (all
-# keyed by these same bot_id values) keeps pointing at the right bot.
+# in apps/api/api_server.py. This migration used to insert them, so every
+# database that had bot_configs/positions rows for those ids kept them. It no
+# longer does (8 Oct 2026): it only ever runs on a brand-new database, where
+# they arrived as 51 "Running" bots with no settings, signalling but never
+# trading, and taking the coins a user's own bots need. A new database now
+# starts with no bots. Kept for the record of what the ids were.
 _EXISTING_BOTS = [
     (1,  "EMA Trend BTC",    "BTCUSDT",      "EMA_CROSS_V1",   "₿", "bg-orange-500"),
     (2,  "Grid Trader ETH",  "ETHUSDT",      "GRID_V1",        "Ξ", "bg-blue-500"),
@@ -92,29 +94,8 @@ def upgrade() -> None:
         sa.Column('created_at', sa.DateTime(), nullable=False),
     )
 
-    bots_table = sa.table(
-        'bots',
-        sa.column('id', sa.Integer),
-        sa.column('name', sa.String),
-        sa.column('symbol', sa.String),
-        sa.column('strategy_id', sa.String),
-        sa.column('icon_str', sa.String),
-        sa.column('badge_color', sa.String),
-        sa.column('created_at', sa.DateTime),
-    )
-    seeded_at = datetime.now(timezone.utc).replace(tzinfo=None)
-    op.bulk_insert(bots_table, [
-        {
-            "id": bot_id, "name": name, "symbol": symbol, "strategy_id": strategy_id,
-            "icon_str": icon_str, "badge_color": badge_color,
-            "created_at": seeded_at,
-        }
-        for bot_id, name, symbol, strategy_id, icon_str, badge_color in _EXISTING_BOTS
-    ])
-
-    # Advance the id sequence past the 55 explicitly-numbered rows above,
-    # so the next bot created from the dashboard gets id 56 instead of
-    # colliding with an existing one.
+    # Ids 1-55 stay reserved for the old roster (see _EXISTING_BOTS), so
+    # the first bot created from the dashboard gets id 56.
     op.execute("SELECT setval(pg_get_serial_sequence('bots', 'id'), 55, true)")
 
 

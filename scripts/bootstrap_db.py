@@ -50,14 +50,13 @@ async def seed_defaults() -> None:
             VALUES ('min_signal_confidence', 0.80)
             ON CONFLICT (key) DO NOTHING
         """))
-        # bots is seeded by the add_bots_table migration (and grows from
-        # there via the dashboard's Create Bot screen), so read the known
-        # bot ids from it directly rather than a hardcoded range here.
+        # A bot with no status row gets one -- Paused, as Create Bot starts
+        # new bots: starting one is always a choice made in Bot Center.
         bot_ids = (await session.execute(text("SELECT id FROM bots"))).scalars().all()
         for bot_id in bot_ids:
             await session.execute(text("""
                 INSERT INTO bot_status (bot_id, status, updated_at)
-                VALUES (:bot_id, 'Running', NOW())
+                VALUES (:bot_id, 'Paused', NOW())
                 ON CONFLICT (bot_id) DO NOTHING
             """), {"bot_id": bot_id})
         await session.commit()
