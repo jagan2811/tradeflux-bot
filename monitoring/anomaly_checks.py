@@ -123,7 +123,7 @@ def _pos_component(p: Dict) -> str:
 def _entry_filling_symbols(ctx: ScanContext) -> set:
     """Coins with an entry order still working. Each of its fills reaches
     Binance before the ledger books it -- for up to the entry's timeout
-    (15 min by default), not just a position's first seconds -- so a size
+    (up to an hour), not just a position's first seconds -- so a size
     gap there is the fill in transit, not a sync problem."""
     return {o["symbol"] for o in ctx.open_orders if o.get("leg") == "ENTRY"}
 

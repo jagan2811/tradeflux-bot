@@ -461,6 +461,9 @@ async def test_the_settings_endpoints_save_each_control(db_session, monkeypatch)
             assert body["limit_entries_enabled"] is True and body["limit_entry_timeout_minutes"] == 8
             assert set(body["last_24h"]) == {"placed", "filled", "cancelled"}
             assert (await client.post("/api/settings/order-execution", json={"limit_entry_timeout_minutes": 99})).status_code == 422
+            hour = (await client.post("/api/settings/order-execution", json={"limit_entry_timeout_minutes": 60})).json()
+            assert hour["limit_entry_timeout_minutes"] == 60
+            assert (await client.post("/api/settings/order-execution", json={"limit_entry_timeout_minutes": 61})).status_code == 422
             body = (await client.post("/api/settings/exposure-cap", json={"enabled": True, "cap_pct": 30})).json()
             assert body["enabled"] is True and body["cap_pct"] == 30
             denied = await client.post("/api/settings/exposure-cap", json={"enabled": False}, headers={"X-API-Key": "wrong"})

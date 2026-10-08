@@ -4896,17 +4896,25 @@
             </button>
         );
 
-        const RiskStepper = ({ id, value, min, max, step, suffix, disabled, onChange }) => (
+        // step: a number, or (value, direction) => number for a step that
+        // changes with the value (direction is -1 or +1).
+        const RiskStepper = ({ id, value, min, max, step, suffix, disabled, onChange }) => {
+            const stepFor = dir => (typeof step === 'function' ? step(value, dir) : step);
+            return (
             <div className="inline-flex items-stretch rounded-lg border border-slate-200 dark:border-zinc-700 text-xs overflow-hidden">
                 <button type="button" aria-label="Decrease" disabled={disabled || value <= min}
-                        onClick={() => onChange(Math.max(min, value - step))}
+                        onClick={() => onChange(Math.max(min, value - stepFor(-1)))}
                         className="px-2.5 text-slate-500 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40">−</button>
                 <span id={id} className="px-3 py-1 font-bold number text-slate-800 dark:text-zinc-100 border-x border-slate-200 dark:border-zinc-700 min-w-[3.25rem] text-center">{value}{suffix}</span>
                 <button type="button" aria-label="Increase" disabled={disabled || value >= max}
-                        onClick={() => onChange(Math.min(max, value + step))}
+                        onClick={() => onChange(Math.min(max, value + stepFor(1)))}
                         className="px-2.5 text-slate-500 hover:bg-slate-50 dark:hover:bg-zinc-800 disabled:opacity-40">+</button>
             </div>
-        );
+            );
+        };
+
+        // 1-minute steps up to 15, then 5-minute steps up to an hour.
+        const limitTimeoutStep = (value, dir) => (dir > 0 ? (value < 15 ? 1 : 5) : (value <= 15 ? 1 : 5));
 
         const riskSaveError = (res) => (res.status === 401 || res.status === 403)
             ? 'Couldn’t save: set the Internal API Key first (top-right key icon).'
@@ -4963,7 +4971,7 @@
                                 Buy at the signal price or better instead of at market. Cancelled if not filled within
                             </p>
                             <div className="flex items-center gap-2 mt-2">
-                                <RiskStepper id="risk-limit-timeout" value={data?.limit_entry_timeout_minutes ?? 5} min={1} max={15} step={1}
+                                <RiskStepper id="risk-limit-timeout" value={data?.limit_entry_timeout_minutes ?? 5} min={1} max={60} step={limitTimeoutStep}
                                              suffix="" disabled={loading || saving}
                                              onChange={v => save({ limit_entry_timeout_minutes: v }, `Limit entries now cancel after ${v} min`)} />
                                 <span className="text-[11px] text-slate-500 dark:text-zinc-500">minutes</span>

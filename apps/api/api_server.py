@@ -245,7 +245,7 @@ class AllowShortPositionsPayload(BaseModel):
 class OrderExecutionPayload(BaseModel):
     # Each field optional: the Risk tab saves one control at a time.
     limit_entries_enabled: Optional[bool] = None
-    limit_entry_timeout_minutes: Optional[float] = Field(default=None, ge=1, le=15)
+    limit_entry_timeout_minutes: Optional[float] = Field(default=None, ge=1, le=60)
     limit_take_profit_enabled: Optional[bool] = None
 
 class LiveTestStartPayload(BaseModel):
