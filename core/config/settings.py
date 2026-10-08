@@ -119,6 +119,13 @@ class Settings(BaseSettings):
     DB_USER: str = "postgres"
     DB_PASSWORD: str = "postgres"
     DB_NAME: str = "trading_db"
+    # Connections each process may hold: a pool of DB_POOL_SIZE plus up to
+    # DB_MAX_OVERFLOW more under load. Every process (engine, monitor, API,
+    # backtest worker) has its own, and their total must stay under the
+    # database's max_connections -- docker-compose.yml sets both for the
+    # cloud server, where a 2 GB box's default limit was too low for 4 x 30.
+    DB_POOL_SIZE: int = 20
+    DB_MAX_OVERFLOW: int = 10
 
     # --- API Server Configuration --------------------------------------------
     API_HOST: str = "0.0.0.0"

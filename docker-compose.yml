@@ -13,6 +13,10 @@ x-app-env: &app-env
   TRADING_MODE: ${TRADING_MODE:-paper}
   DB_HOST: timescaledb
   DB_PORT: "5432"
+  # Up to 5 + 10 connections per process; 5 processes (with migrate) stay
+  # well under the database's max_connections below.
+  DB_POOL_SIZE: "5"
+  DB_MAX_OVERFLOW: "10"
   # Where the engine and monitor push live signals, ticks and log lines for
   # the dashboard. .env's localhost would point at their own container.
   INTERNAL_API_BASE_URL: http://api:8000
@@ -25,6 +29,10 @@ services:
   timescaledb:
     image: timescale/timescaledb:latest-pg16
     container_name: trading_db
+    # Set explicitly: the image sizes max_connections from the server's RAM
+    # when the database is first created, and on a 2 GB server that left too
+    # few for the bot's processes ("sorry, too many clients already").
+    command: ["postgres", "-c", "max_connections=100"]
     environment:
       POSTGRES_USER: ${DB_USER:-postgres}
       # Required -- no default password for a database holding live trading data.

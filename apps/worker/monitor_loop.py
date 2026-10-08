@@ -440,6 +440,11 @@ class SystemMonitor:
     # interval itself is dashboard-configurable (system_settings), so it's
     # re-read every tick and a change applies without a restart.
     ANOMALY_SCAN_POLL_SECONDS = 20
+    # The first scan waits this long after the monitor starts: started
+    # together (a deploy, a reboot), the trading engine hasn't written its
+    # first heartbeat or live price yet, and a scan straight away reported it
+    # "not running" with "stale" prices -- critical, and gone a scan later.
+    ANOMALY_SCAN_STARTUP_DELAY_SECONDS = 90
 
     async def _anomaly_scan_loop(self):
         """
@@ -449,6 +454,7 @@ class SystemMonitor:
         scheduled one back. Separate task from the 5s check loop so a slow
         scan never delays the drawdown kill switch.
         """
+        await asyncio.sleep(self.ANOMALY_SCAN_STARTUP_DELAY_SECONDS)
         while self.is_running:
             try:
                 async with AsyncSessionLocal() as session:
