@@ -1,4 +1,4 @@
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, Integer, String
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, Float, Integer, String
 from sqlalchemy.dialects.postgresql import JSONB
 
 from database.models.orm_base import Base
@@ -46,4 +46,7 @@ class EngineHealth(Base):
     # The BTC-weighted exposure cap's state for the Risk tab: exposure_pct,
     # cap_pct (null when off), betas_updated_at, coins, median_beta.
     exposure = Column(JSONB, nullable=True)
+    # Bot-to-Binance round trip, median of the last few pings (ms); NULL in
+    # paper mode and before the first ping.
+    binance_latency_ms = Column(Float, nullable=True)
     updated_at = Column(DateTime, nullable=False, default=utcnow)

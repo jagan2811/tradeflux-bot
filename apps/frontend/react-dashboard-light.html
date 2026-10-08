@@ -484,7 +484,7 @@
         };
 
         // --- HEADER W/ THEME TOGGLE ---
-        const Header = ({ onKillModalOpen, onOpenMobileMenu, theme, toggleTheme, logs, unreadAlerts, onClearUnread, onViewAllLogs, killSwitchActive, tradingMode, marketDataAgeSeconds, latencyMs, healthProblems, apiReachable, healthCheckedAt }) => {
+        const Header = ({ onKillModalOpen, onOpenMobileMenu, theme, toggleTheme, logs, unreadAlerts, onClearUnread, onViewAllLogs, killSwitchActive, tradingMode, marketDataAgeSeconds, latencyMs, binanceLatencyMs, healthProblems, apiReachable, healthCheckedAt }) => {
             // Past this many seconds since the last tick, treat market
             // data as stale enough to call out -- comfortably above the
             // WS adapters' own 5s reconnect-retry cadence, so a single
@@ -570,7 +570,10 @@
                         </div>
                         <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
                             <div className="hidden xl:flex items-center gap-4 text-xs mr-2 whitespace-nowrap">
-                                <div><div className="text-slate-500 dark:text-zinc-500">Latency</div><div className="text-slate-800 dark:text-zinc-300 font-mono">{latencyMs != null ? `${latencyMs}ms` : '—'}</div></div>
+                                <div title={`Bot to Binance: one round trip from the trading engine to Binance (median of its last 5 pings, every 15 s) -- the delay that matters for orders.\nThis dashboard to the server: ${latencyMs != null ? `${latencyMs}ms` : '—'}`}>
+                                    <div className="text-slate-500 dark:text-zinc-500">Binance latency</div>
+                                    <div className="text-slate-800 dark:text-zinc-300 font-mono">{binanceLatencyMs != null ? `${Math.round(binanceLatencyMs)}ms` : '—'}</div>
+                                </div>
                                 <div><div className="text-slate-500 dark:text-zinc-500">Time (UTC)</div><div className="text-slate-800 dark:text-zinc-300 font-mono">{time}</div></div>
                             </div>
                             <button
@@ -13115,6 +13118,8 @@
             // reuses the SAME poll those already-live indicators come from
             // rather than adding a second one just to measure timing.
             const [latencyMs, setLatencyMs] = useState(null);
+            // The engine's own bot-to-Binance round trip (/api/health's binance_latency_ms).
+            const [binanceLatencyMs, setBinanceLatencyMs] = useState(null);
             // System health from the same poll (see /api/health's "problems").
             const [healthProblems, setHealthProblems] = useState([]);
             const [apiReachable, setApiReachable] = useState(true);
@@ -13126,6 +13131,7 @@
                     if (res.ok) {
                         const data = await res.json();
                         setLatencyMs(Math.round(performance.now() - startedAt));
+                        setBinanceLatencyMs(typeof data.binance_latency_ms === 'number' ? data.binance_latency_ms : null);
                         setKillSwitchActive(!!data.kill_switch_active);
                         if (data.trading_mode) setTradingMode(data.trading_mode);
                         setMarketDataAgeSeconds(
@@ -13320,6 +13326,7 @@
                             tradingMode={tradingMode}
                             marketDataAgeSeconds={marketDataAgeSeconds}
                             latencyMs={latencyMs}
+                            binanceLatencyMs={binanceLatencyMs}
                             healthProblems={healthProblems}
                             apiReachable={apiReachable}
                             healthCheckedAt={healthCheckedAt}

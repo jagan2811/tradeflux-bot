@@ -712,6 +712,7 @@ async def health_check(
     heartbeat_ages: dict = {}
     uptimes: dict = {}
     stream_connected = None
+    binance_latency_ms = None
     reconcile_age = None
     if db_ok:
         try:
@@ -723,7 +724,8 @@ async def health_check(
             heartbeat_ages = {r[0]: float(r[1]) for r in heartbeat_rows}
             uptimes = {r[0]: float(r[2]) for r in heartbeat_rows if r[2] is not None}
             health = (await session.execute(text(
-                "SELECT user_stream_connected, last_broker_reconcile_at, account_problems, updated_at FROM engine_health WHERE id = 1"
+                "SELECT user_stream_connected, last_broker_reconcile_at, account_problems, binance_latency_ms, updated_at "
+                "FROM engine_health WHERE id = 1"
             ))).mappings().fetchone()
         except Exception as e:
             logger.error(f"Health check failed to read process health: {e}")
@@ -754,6 +756,7 @@ async def health_check(
         engine_up = heartbeat_ages.get("trading_engine", 1e9) <= _ENGINE_STALE_SECONDS
         if engine_up and health is not None and (_age_seconds(health["updated_at"]) or 1e9) <= _ENGINE_STALE_SECONDS:
             stream_connected = health["user_stream_connected"]
+            binance_latency_ms = health["binance_latency_ms"]
             if stream_connected is False:
                 problems.append({"key": "user_stream", "text": "The Binance fill stream is disconnected. Fills are only picked up by reconciliation until it reconnects."})
             reconcile_age = _age_seconds(health["last_broker_reconcile_at"])
@@ -806,6 +809,8 @@ async def health_check(
         "monitor_heartbeat_age":    heartbeat_ages.get("monitor_loop"),
         "backtest_worker_heartbeat_age": heartbeat_ages.get("backtest_worker"),
         "user_stream_connected":    stream_connected,
+        # Bot-to-Binance round trip (ms) while the engine is up; None otherwise.
+        "binance_latency_ms":       binance_latency_ms,
         "reconcile_age_seconds":    reconcile_age,
         "problems":                 problems,
     }

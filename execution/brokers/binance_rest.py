@@ -244,6 +244,14 @@ class BinanceRestClient:
         finally:
             self._time_synced_at = time.monotonic()
 
+    async def ping_ms(self) -> float:
+        """One round trip to Binance in milliseconds (GET /fapi/v1/ping, the
+        lightest public endpoint) -- the dashboard's bot-to-Binance latency.
+        Raises on failure; not retried, so a slow or failed try isn't hidden."""
+        started = time.perf_counter()
+        await self._request("GET", "/fapi/v1/ping", {}, signed=False, retryable=False, quiet=True)
+        return (time.perf_counter() - started) * 1000
+
     def _build_signed_params(self, params: Dict[str, Any]) -> Dict[str, Any]:
         params["timestamp"] = int(time.time() * 1000) + self._time_offset_ms
         params["recvWindow"] = self.recv_window

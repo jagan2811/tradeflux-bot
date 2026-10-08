@@ -2,7 +2,9 @@ import asyncio
 import inspect
 import json
 import os
+import statistics
 import time
+from collections import deque
 from typing import Dict, List, Optional, Tuple
 
 import asyncpg
@@ -86,6 +88,11 @@ WATCHLIST_ONLY_SYMBOLS = ["BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "LINKUSDT
 # How often the running engine re-reads the `bots` table to pick up bots
 # created, deleted or edited from the dashboard.
 _BOT_ROSTER_POLL_SECONDS = 30
+
+# The dashboard's bot-to-Binance latency: a ping every 15 s, shown as the
+# median of the last 5 so one slow round trip doesn't make the figure jump.
+_BINANCE_LATENCY_INTERVAL_SECONDS = 15
+_BINANCE_LATENCY_SAMPLES = 5
 
 # Why entries are refused from the engine's start until _load_risk_limits
 # has read the Risk tab's limits.
@@ -347,6 +354,8 @@ class TradingEngine:
         self._untracked_streaks: Dict[str, int] = {}
         # Binance account settings the bot can't trade with -- see _check_account_modes.
         self._account_problems: List[dict] = []
+        # Bot-to-Binance round trips (ms), newest last -- see _measure_binance_latency.
+        self._binance_latency_samples: deque = deque(maxlen=_BINANCE_LATENCY_SAMPLES)
 
         # Dashboard-adjustable, polled from system_settings (see
         # _poll_min_signal_confidence) so moving the Risk tab's slider
@@ -601,6 +610,25 @@ class TradingEngine:
             await asyncio.sleep(self._ACCOUNT_CHECK_SECONDS)
             await self._check_account_modes()
 
+    async def _measure_binance_latency(self) -> None:
+        """Times a ping to Binance every _BINANCE_LATENCY_INTERVAL_SECONDS
+        for the dashboard header. Paper mode has no Binance connection."""
+        rest = getattr(self.broker, "rest", None)
+        if rest is None or not hasattr(rest, "ping_ms"):
+            return
+        while self.is_running:
+            try:
+                self._binance_latency_samples.append(await rest.ping_ms())
+            except Exception as e:
+                logger.debug(f"Binance latency ping failed: {e}")
+            await asyncio.sleep(_BINANCE_LATENCY_INTERVAL_SECONDS)
+
+    def binance_latency_ms(self) -> Optional[float]:
+        """Median of the recent bot-to-Binance round trips, or None before the first."""
+        if not self._binance_latency_samples:
+            return None
+        return round(statistics.median(self._binance_latency_samples), 1)
+
     async def _publish_engine_health(self) -> None:
         """Refreshes engine_health for the dashboard's Resume check."""
         while self.is_running:
@@ -609,15 +637,16 @@ class TradingEngine:
                 async with AsyncSessionLocal() as session:
                     await session.execute(text("""
                         INSERT INTO engine_health (id, instance_id, user_stream_connected, last_broker_reconcile_at,
-                                                   account_problems, exposure, updated_at)
+                                                   account_problems, exposure, binance_latency_ms, updated_at)
                         VALUES (1, :instance, :connected, :reconciled, CAST(:problems AS JSONB),
-                                CAST(:exposure AS JSONB), :now)
+                                CAST(:exposure AS JSONB), :latency, :now)
                         ON CONFLICT (id) DO UPDATE SET
                             instance_id = EXCLUDED.instance_id,
                             user_stream_connected = EXCLUDED.user_stream_connected,
                             last_broker_reconcile_at = EXCLUDED.last_broker_reconcile_at,
                             account_problems = EXCLUDED.account_problems,
                             exposure = EXCLUDED.exposure,
+                            binance_latency_ms = EXCLUDED.binance_latency_ms,
                             updated_at = EXCLUDED.updated_at
                     """), {
                         "instance": self._singleton_instance_id,
@@ -627,6 +656,7 @@ class TradingEngine:
                             self._account_problems + self._risk_settings_problems() + self._loop_problems()
                         ),
                         "exposure": json.dumps(await self._exposure_status()),
+                        "latency": self.binance_latency_ms(),
                         "now": utcnow(),
                     })
                     await session.commit()
@@ -1846,6 +1876,7 @@ class TradingEngine:
         self._loops.start("sync_strategy_configs", self._sync_strategy_configs)
         self._loops.start("emergency_loop", self._emergency_loop)            # ← emergency stop / close-all / resume requests
         self._loops.start("publish_engine_health", self._publish_engine_health)
+        self._loops.start("measure_binance_latency", self._measure_binance_latency)  # the dashboard's Binance latency
         self._loops.start("poll_account_modes", self._poll_account_modes)
         self._loops.start("watch_monitor", lambda: watch_heartbeat(
             "monitor_loop", lambda: self.is_running,
