@@ -2988,6 +2988,30 @@ async def get_position_sparklines(
 _POSITIONS_TREND_RANGES = {"24H": (timedelta(hours=24), 900), "7D": (timedelta(days=7), 7200)}
 
 
+async def _bucket_closes(session, symbols, buckets, since) -> dict:
+    """{symbol: {bucket_end: close}}: each coin's last candle close in each
+    bucket (since or the previous bucket end, bucket end] -- a candle's
+    timestamp is its close time. One index lookup per coin and bucket (the
+    candlesticks primary key starts with symbol, timestamp): reading every
+    1-minute candle of the window and sorting them took ~28 s for 7 days of
+    50 coins on the 1-vCPU server, re-run every minute while the Positions
+    tab was open."""
+    starts = [since] + list(buckets[:-1])
+    closes: dict = {}
+    for r in (await session.execute(text("""
+        SELECT s.symbol, w.e, c.close
+        FROM unnest(CAST(:symbols AS text[])) AS s(symbol)
+        CROSS JOIN unnest(CAST(:starts AS timestamp[]), CAST(:ends AS timestamp[])) AS w(s, e)
+        JOIN LATERAL (
+            SELECT close FROM candlesticks
+            WHERE symbol = s.symbol AND timestamp > w.s AND timestamp <= w.e
+            ORDER BY timestamp DESC LIMIT 1
+        ) c ON TRUE
+    """), {"symbols": list(symbols), "starts": starts, "ends": list(buckets)})).fetchall():
+        closes.setdefault(r[0], {})[r[1]] = float(r[2])
+    return closes
+
+
 @app.get("/api/positions/trend")
 async def get_positions_trend(
     session: AsyncSession = Depends(get_db_session),
@@ -3028,19 +3052,7 @@ async def get_positions_trend(
     closes: dict = {}
     initial: dict = {}
     if symbols:
-        # Last close in each bucket; a candle's timestamp is its close time,
-        # so it belongs to the bucket ending at or after it.
-        for r in (await session.execute(text("""
-            SELECT DISTINCT ON (symbol, b) symbol, b, close FROM (
-                SELECT symbol, close, timestamp,
-                       CEIL(EXTRACT(EPOCH FROM timestamp) / :step) AS b
-                FROM candlesticks
-                WHERE symbol = ANY(:symbols) AND timestamp > :since AND timestamp <= :now
-            ) x
-            ORDER BY symbol, b, timestamp DESC
-        """), {"symbols": symbols, "since": since, "now": now, "step": step})).mappings().fetchall():
-            end = datetime(1970, 1, 1) + timedelta(seconds=int(r["b"]) * step)
-            closes.setdefault(r["symbol"], {})[min(end, now)] = float(r["close"])
+        closes = await _bucket_closes(session, symbols, buckets, since)
         for r in (await session.execute(text("""
             SELECT s.symbol, c.close FROM unnest(CAST(:symbols AS text[])) AS s(symbol)
             JOIN LATERAL (
