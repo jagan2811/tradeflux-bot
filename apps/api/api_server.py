@@ -33,7 +33,7 @@ from analytics.portfolio_analytics import build_daily_series, compute_portfolio_
 from analytics.dashboard import summarize_holdings, summarize_monthly_pnl, summarize_pnl_composition
 from analytics.trade_history import fill_realized_pnl, summarize_fills
 from analytics.order_history import STATUS_GROUPS, slippage_pct, summarize_orders
-from analytics.positions_trend import bucket_ends, build_positions_trend, change_pct
+from analytics.positions_trend import TREND_RANGES, bucket_ends, build_positions_trend, change_pct, trend_window
 from analytics import confidence_analysis, signal_analytics
 from analytics.trade_size import ENTRY_QTY_JOIN, TRADE_SIZE
 from monitoring import anomaly_scanner
@@ -2985,7 +2985,6 @@ async def get_position_sparklines(
 
 
 # Positions tab trend window -> bucket size (seconds).
-_POSITIONS_TREND_RANGES = {"24H": (timedelta(hours=24), 900), "7D": (timedelta(days=7), 7200)}
 
 
 async def _bucket_closes(session, symbols, buckets, since) -> dict:
@@ -3018,16 +3017,20 @@ async def get_positions_trend(
     range_key: str = Query("24H", alias="range"),
 ):
     """
-    Open-position count, notional and combined unrealized P/L over the last
-    24 hours (15-minute buckets) or 7 days (2-hour buckets), rebuilt from
-    position open/close times and 1-minute candle closes -- for the
-    Positions tab's trend chart and KPI sparklines. Also reports how many
-    positions opened in the window. The math is in analytics/positions_trend.py.
+    Open-position count, notional and combined unrealized P/L over a range
+    -- 24H (15-minute buckets), 7D (2-hour), 1M, YTD, 1Y or ALL (sized to
+    at most ~120 points; ALL from the first position) -- rebuilt from
+    position open/close times and 1-minute candle closes, for the Positions
+    tab's trend chart and KPI sparklines. Also reports how many positions
+    opened in the window. The math is in analytics/positions_trend.py.
+    Positions a Reset Account archived are not included.
     """
-    range_key = range_key.upper() if range_key.upper() in _POSITIONS_TREND_RANGES else "24H"
-    span, step = _POSITIONS_TREND_RANGES[range_key]
+    range_key = range_key.upper() if range_key.upper() in TREND_RANGES else "24H"
     now = utcnow()
-    since = now - span
+    first_opened = None
+    if range_key == "ALL":
+        first_opened = (await session.execute(text("SELECT MIN(opened_at) FROM positions"))).scalar()
+    since, step = trend_window(range_key, now, first_opened)
 
     rows = (await session.execute(text("""
         SELECT p.symbol, p.side, p.avg_entry_price, p.opened_at, p.closed_at,
@@ -3065,8 +3068,9 @@ async def get_positions_trend(
     points = build_positions_trend(positions, closes, buckets, initial)
     return {
         "range": range_key,
+        "since": since.isoformat() + "Z",
         "points": points,
-        "opened_in_range": sum(1 for p in positions if p["opened_at"] > since),
+        "opened_in_range": sum(1 for p in positions if p["opened_at"] >= since),
         "notional_change_pct": change_pct(points, "notional"),
     }
 

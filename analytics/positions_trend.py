@@ -64,6 +64,38 @@ def bucket_ends(start: datetime, end: datetime, step_seconds: int) -> List[datet
     return out
 
 
+# Ranges the Positions trend chart offers. 24H and 7D keep their fixed
+# buckets (15 min, 2 h); the longer ones pick the smallest of these steps
+# that keeps the chart to TREND_MAX_POINTS points.
+TREND_RANGES = ("24H", "7D", "1M", "YTD", "1Y", "ALL")
+TREND_MAX_POINTS = 120
+_FIXED_STEPS = {"24H": 900, "7D": 7200}
+_NICE_STEPS = (900, 1800, 3600, 7200, 14400, 21600, 43200, 86400, 172800, 259200,
+               345600, 604800, 1209600, 2592000)
+
+
+def trend_window(range_key: str, now: datetime, first_opened_at: Optional[datetime] = None):
+    """(since, step_seconds) for a range. YTD starts at 1 January (UTC);
+    ALL at the first position ever opened, or the last 24 h when there is
+    none yet (or it's more recent than that)."""
+    from datetime import timedelta
+    key = range_key if range_key in TREND_RANGES else "24H"
+    spans = {"24H": timedelta(hours=24), "7D": timedelta(days=7),
+             "1M": timedelta(days=30), "1Y": timedelta(days=365)}
+    if key == "YTD":
+        since = datetime(now.year, 1, 1)
+    elif key == "ALL":
+        since = first_opened_at if first_opened_at is not None else now - timedelta(hours=24)
+        since = min(since, now - timedelta(hours=24))
+    else:
+        since = now - spans[key]
+    if key in _FIXED_STEPS:
+        return since, _FIXED_STEPS[key]
+    seconds = max((now - since).total_seconds(), 1.0)
+    step = next((s for s in _NICE_STEPS if seconds / s <= TREND_MAX_POINTS), _NICE_STEPS[-1])
+    return since, step
+
+
 def change_pct(points: Sequence[Dict], key: str) -> Optional[float]:
     """Percent change of `key` from the first to the last point (None when
     the first value is zero)."""
