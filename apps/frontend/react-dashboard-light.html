@@ -12250,7 +12250,13 @@
         // which days the user has marked achieved lives on the backend
         // (global, not per-browser, same as notes/watchlist_symbols).
         const _GOAL_BOARD_DAYS = 60;
-        const _GOAL_BOARD_START_CAPITAL = 1000;
+        // Starting Total Margin (day 1). User-set on the Goal Board and saved
+        // to this browser (GOAL_BOARD_START_CAPITAL_STORAGE_KEY), like the
+        // daily % below; this is only the first-visit default.
+        const _GOAL_BOARD_DEFAULT_START_CAPITAL = 1000;
+        const _GOAL_BOARD_START_CAPITAL_MIN = 10;
+        const _GOAL_BOARD_START_CAPITAL_MAX = 10000000;
+        const GOAL_BOARD_START_CAPITAL_STORAGE_KEY = 'nxs_goal_board_start_capital';
         // One rate drives both columns: at `pct` daily profit, trading
         // `pct` of the day's Total Margin as Margin Used is exactly what
         // grows Total Margin by `pct` the next day (e.g. day 1: $1,000
@@ -12262,13 +12268,13 @@
         // fallback for a first-ever visit.
         const _GOAL_BOARD_DEFAULT_MARGIN_USED_PCT = 0.10;
         const GOAL_BOARD_MARGIN_PCT_STORAGE_KEY = 'nxs_goal_board_margin_pct';
-        const _computeGoalBoardRows = (marginUsedPct) => Array.from({ length: _GOAL_BOARD_DAYS }, (_, i) => {
+        const _computeGoalBoardRows = (marginUsedPct, startCapital) => Array.from({ length: _GOAL_BOARD_DAYS }, (_, i) => {
             const day = i + 1;
             // Both columns round independently from the exact (unrounded)
             // compounding value, rather than chaining off the already-
             // rounded target -- otherwise margin used can drift by $1 on
             // days where the target's own rounding tips it over a .5 edge.
-            const exact = _GOAL_BOARD_START_CAPITAL * Math.pow(1 + marginUsedPct, day - 1);
+            const exact = startCapital * Math.pow(1 + marginUsedPct, day - 1);
             const target = Math.round(exact);
             const marginUsed = Math.round(exact * marginUsedPct);
             return { day, target, marginUsed };
@@ -12430,7 +12436,27 @@
                 try { localStorage.setItem(GOAL_BOARD_MARGIN_PCT_STORAGE_KEY, String(pct)); }
                 catch (e) { console.warn('localStorage unavailable — margin used % will not persist across reloads.', e); }
             };
-            const goalBoardRows = _computeGoalBoardRows(marginUsedPct);
+            const validStartCapital = (v) => Number.isFinite(v) && v >= _GOAL_BOARD_START_CAPITAL_MIN && v <= _GOAL_BOARD_START_CAPITAL_MAX;
+            const [startCapital, setStartCapitalState] = useState(() => {
+                try {
+                    const parsed = parseFloat(localStorage.getItem(GOAL_BOARD_START_CAPITAL_STORAGE_KEY));
+                    return validStartCapital(parsed) ? parsed : _GOAL_BOARD_DEFAULT_START_CAPITAL;
+                } catch (e) { return _GOAL_BOARD_DEFAULT_START_CAPITAL; }
+            });
+            // What's in the box while typing; applied once it's a valid amount.
+            const [startCapitalDraft, setStartCapitalDraft] = useState(() => String(startCapital));
+            const draftValue = parseFloat(startCapitalDraft);
+            const draftInvalid = startCapitalDraft.trim() !== '' && !validStartCapital(draftValue);
+            const applyStartCapital = () => {
+                if (!validStartCapital(draftValue)) { setStartCapitalDraft(String(startCapital)); return; }
+                const amount = Math.round(draftValue * 100) / 100;
+                setStartCapitalState(amount);
+                setStartCapitalDraft(String(amount));
+                try { localStorage.setItem(GOAL_BOARD_START_CAPITAL_STORAGE_KEY, String(amount)); }
+                catch (e) { console.warn('localStorage unavailable — starting margin will not persist across reloads.', e); }
+            };
+            const fmtStartCapital = startCapital.toLocaleString('en-US', { maximumFractionDigits: 2 });
+            const goalBoardRows = _computeGoalBoardRows(marginUsedPct, startCapital);
             const goalSort = useTableSort(goalBoardRows, {
                 day:    { get: r => r.day },
                 target: { get: r => r.target },
@@ -12544,10 +12570,30 @@
             return (
                 <div className="space-y-6 pb-5">
                     <p className="text-sm text-slate-500 dark:text-zinc-400 -mt-2">
-                        {_GOAL_BOARD_DAYS}-day compounding profit target, {Math.round(marginUsedPct * 100)}%/day from ${_GOAL_BOARD_START_CAPITAL} — mark a day once you've hit its target.
+                        {_GOAL_BOARD_DAYS}-day compounding profit target, {Math.round(marginUsedPct * 100)}%/day from ${fmtStartCapital} — mark a day once you've hit its target.
                     </p>
 
                     <div className="panel p-5 rounded-2xl">
+                        <div className="flex items-center justify-between gap-4 mb-1.5">
+                            <label htmlFor="goal-start-capital" className="text-[11px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider">Starting Margin ($)</label>
+                            <div className="flex items-center gap-1.5">
+                                <span className="text-sm font-black text-slate-400 dark:text-zinc-500">$</span>
+                                <input
+                                    id="goal-start-capital" type="number" inputMode="decimal"
+                                    min={_GOAL_BOARD_START_CAPITAL_MIN} max={_GOAL_BOARD_START_CAPITAL_MAX} step="any"
+                                    value={startCapitalDraft}
+                                    onChange={(e) => setStartCapitalDraft(e.target.value)}
+                                    onBlur={applyStartCapital}
+                                    onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+                                    className={`w-32 px-2.5 py-1 rounded-lg text-sm font-black text-right number bg-white dark:bg-zinc-900 text-slate-900 dark:text-white border ${draftInvalid ? 'border-red-500' : 'border-slate-200 dark:border-zinc-700'} focus:outline-none focus:border-emerald-500`}
+                                />
+                            </div>
+                        </div>
+                        <p className={`text-[11px] mb-4 ${draftInvalid ? 'text-red-500' : 'text-slate-500 dark:text-zinc-500'}`}>
+                            {draftInvalid
+                                ? `Enter an amount from $${_GOAL_BOARD_START_CAPITAL_MIN} to $${_GOAL_BOARD_START_CAPITAL_MAX.toLocaleString('en-US')}.`
+                                : 'Day 1\'s Total Margin. Press Enter or click away to apply.'}
+                        </p>
                         <div className="flex items-center justify-between mb-1.5">
                             <label className="text-[11px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider">Daily Profit % (Margin Used)</label>
                             <span className="text-sm font-black text-slate-900 dark:text-white number">{Math.round(marginUsedPct * 100)}%</span>
@@ -12559,11 +12605,11 @@
                             className="w-full h-1.5 rounded-full accent-emerald-500 cursor-pointer"
                         />
                         <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1.5">
-                            This is the compounding rate itself: Total Margin ($) grows by this % every day, and Margin Used ($) is that same % of it — recomputes all 60 rows. Saved to this browser only.
+                            This is the compounding rate itself: Total Margin ($) grows by this % every day, and Margin Used ($) is that same % of it — recomputes all 60 rows. Both settings are saved to this browser only.
                         </p>
                     </div>
 
-                    <LiquidationRiskCalculator totalMargin={_GOAL_BOARD_START_CAPITAL} marginUsedPct={marginUsedPct} />
+                    <LiquidationRiskCalculator totalMargin={startCapital} marginUsedPct={marginUsedPct} />
 
                     {(() => {
                         const g = goalTrades;
@@ -12593,7 +12639,7 @@
                                     {g ? <>Closed trades netting ${g.min_profit.toFixed(0)}+ after fees, counted since {new Date(g.since).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}
                                         {g.closed > 0 ? ` · ${g.count} of ${g.closed} closed trades qualified` : ''}
                                         {g.last_at ? ` · last ${new Date(g.last_at).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false })}` : ''}.
-                                        {' '}Kept through Reset Account.</> : 'Loading…'}
+                                        {' '}Starts over at each Reset Account.</> : 'Loading…'}
                                 </p>
                             </div>
                         );
