@@ -3,6 +3,7 @@ from typing import Mapping, Optional
 from core.config.settings import MAX_LEVERAGE
 from core.exceptions import ConfigurationError, RiskViolationError
 from core.logging import setup_logger
+from risk.reserved_margin import trade_cap
 
 logger = setup_logger("RiskLimits")
 
@@ -112,6 +113,17 @@ class RiskEngine:
         self.max_concurrent_positions = max_concurrent_positions
         self.max_aggregate_notional_pct = max_aggregate_notional_pct
         self.reference_leverage = reference_leverage
+        # Fraction of the two caps above in use (risk/reserved_margin.py):
+        # 1.0 unless a reserved margin is switched off. Applied only to the
+        # entry check below, so the Risk tab values -- and dynamic sizing's
+        # margin per trade -- stay as set.
+        self.reserve_share = 1.0
+
+    def active_trade_cap(self) -> int:
+        return trade_cap(self.max_concurrent_positions, self.reserve_share)
+
+    def active_margin_pct(self) -> float:
+        return self.max_aggregate_notional_pct * self.reserve_share
 
     def _capacity(self, equity_baseline: float) -> float:
         return equity_baseline * self.reference_leverage
@@ -163,18 +175,23 @@ class RiskEngine:
         across all of them, capped at max_aggregate_notional_pct of the
         capacity (see the class docstring).
         """
-        if open_position_count >= self.max_concurrent_positions:
+        reserved = self.reserve_share < 1.0 - 1e-9
+        cap = self.active_trade_cap()
+        if open_position_count >= cap:
+            note = (f"; {cap} of {self.max_concurrent_positions} with a reserved margin off -- "
+                    f"entries resume below {cap}") if reserved else ""
             raise RiskViolationError(
-                f"Max concurrent positions reached ({open_position_count}/"
-                f"{self.max_concurrent_positions} open or pending); new entry rejected."
+                f"Max concurrent positions reached ({open_position_count}/{cap} open or pending{note}); "
+                f"new entry rejected."
             )
 
-        max_aggregate = self._capacity(equity_baseline) * self.max_aggregate_notional_pct
+        max_aggregate = self._capacity(equity_baseline) * self.active_margin_pct()
         projected_total = current_aggregate_notional + new_order_notional
         if projected_total > max_aggregate:
+            note = " with a reserved margin off" if reserved else ""
             raise RiskViolationError(
                 f"Aggregate notional {projected_total:.2f} would exceed the ${max_aggregate:.2f} cap "
-                f"({max_aggregate / equity_baseline * 100:.0f}% of ${equity_baseline:,.2f} equity); new entry rejected."
+                f"({max_aggregate / equity_baseline * 100:.0f}% of ${equity_baseline:,.2f} equity{note}); new entry rejected."
             )
 
         return True

@@ -41,7 +41,7 @@ from scripts.reset_local_state_after_exchange_reset import (
     archive_and_clear_ledger, check_exchange_clear, exchange_balance_state, get_table_counts, kill_switch_is_active,
     ledger_start, rebase_after_balance_reset, wipe_refusal,
 )
-from risk import emergency_events, peak_drawdown
+from risk import emergency_events, peak_drawdown, reserved_margin
 from risk.limits import RISK_SETTING_BOUNDS
 from risk.margin import margin_level
 from risk.position_rules import exit_price_problem
@@ -287,6 +287,14 @@ class RiskLimitsPayload(BaseModel):
 
 class DynamicSizingPayload(BaseModel):
     enabled: bool
+
+class ReservedMarginPayload(BaseModel):
+    """Any subset: a reserve switched on/off, and/or the split (shares of
+    the total, 0-0.40 each; Default keeps the rest, at least 0.20)."""
+    reserve_1_enabled: Optional[bool] = None
+    reserve_2_enabled: Optional[bool] = None
+    reserve_1_share: Optional[float] = None
+    reserve_2_share: Optional[float] = None
 
 class LogMessage(BaseModel):
     level: str
@@ -1809,6 +1817,86 @@ async def set_dynamic_sizing(
     await session.commit()
     logger.info(f"Dynamic position sizing {'ENABLED' if payload.enabled else 'disabled'} via dashboard.")
     return {"status": "success", "enabled": payload.enabled}
+
+async def _reserved_margin_status(session: AsyncSession, cfg: Settings) -> dict:
+    """The Risk tab's Reserved Margin card: the portions, what's in use now,
+    and whether more trades are open than the current limit allows."""
+    reserves = await reserved_margin.read(session)
+    limits = dict((await session.execute(text(
+        "SELECT key, value FROM system_settings WHERE key IN ('max_concurrent_positions', 'max_aggregate_notional_pct')"
+    ))).fetchall())
+    max_concurrent = int(limits.get("max_concurrent_positions", cfg.MAX_CONCURRENT_POSITIONS))
+    max_margin_pct = float(limits.get("max_aggregate_notional_pct", cfg.MAX_AGGREGATE_NOTIONAL_PCT))
+    repo = TradingRepository(session)
+    equity_baseline = await repo.get_or_create_daily_baseline(await repo.get_current_equity(cfg.INITIAL_PAPER_BALANCE))
+    # What the engine counts against the limit: open positions plus entries
+    # still waiting for their first fill.
+    in_use = (await session.execute(text("""
+        SELECT (SELECT COUNT(*) FROM positions WHERE status = 'OPEN')
+             + (SELECT COUNT(*) FROM order_executions
+                WHERE leg = 'ENTRY' AND position_id IS NULL AND status IN ('PENDING_NEW', 'NEW', 'PARTIALLY_FILLED'))
+    """))).scalar() or 0
+    cap = reserved_margin.trade_cap(max_concurrent, reserves.active_share)
+    portions = reserves.portions(max_concurrent, max_margin_pct)
+    for p in portions:
+        p["margin_usd"] = round(p["margin_pct"] * equity_baseline, 2)
+    active_margin_pct = max_margin_pct * reserves.active_share
+    return {
+        "max_concurrent_positions": max_concurrent,
+        "max_aggregate_notional_pct": max_margin_pct,
+        "equity_baseline": round(equity_baseline, 2),
+        "portions": portions,
+        "active_share": reserves.active_share,
+        "trade_cap": cap,
+        "margin_pct": active_margin_pct,
+        "margin_usd": round(active_margin_pct * equity_baseline, 2),
+        "in_use": int(in_use),
+        # More trades open (or pending) than the limit: no new entries until
+        # positions close at their own targets and the count is below it.
+        "reducing": int(in_use) > cap,
+        "entries_paused": int(in_use) >= cap,
+        "limits": {"reserve_share_max": reserved_margin.RESERVE_SHARE_MAX,
+                   "default_share_min": reserved_margin.DEFAULT_PORTION_MIN},
+    }
+
+
+@app.get("/api/settings/reserved-margin")
+async def get_reserved_margin(
+    session: AsyncSession = Depends(get_db_session),
+    cfg:     Settings     = Depends(get_current_settings),
+):
+    return await _reserved_margin_status(session, cfg)
+
+
+@app.post("/api/settings/reserved-margin", dependencies=[Depends(verify_api_key)])
+async def set_reserved_margin(
+    payload: ReservedMarginPayload,
+    session: AsyncSession = Depends(get_db_session),
+    cfg:     Settings     = Depends(get_current_settings),
+):
+    """Saves the reserve switches and/or split; the engine picks it up with
+    the Risk tab limits (within ~5 s). Never closes anything: with fewer
+    slots than open trades, entries just stay paused until positions close."""
+    current = await reserved_margin.read(session)
+    share_1 = current.share_1 if payload.reserve_1_share is None else payload.reserve_1_share
+    share_2 = current.share_2 if payload.reserve_2_share is None else payload.reserve_2_share
+    problem = reserved_margin.shares_problem(share_1, share_2)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    await reserved_margin.save(
+        session,
+        share_1=payload.reserve_1_share, share_2=payload.reserve_2_share,
+        enabled_1=payload.reserve_1_enabled, enabled_2=payload.reserve_2_enabled,
+    )
+    await session.commit()
+    status = await _reserved_margin_status(session, cfg)
+    logger.info(
+        f"Reserved margin updated via dashboard: reserve 1 {'on' if status['portions'][1]['enabled'] else 'off'} "
+        f"({share_1:.0%}), reserve 2 {'on' if status['portions'][2]['enabled'] else 'off'} ({share_2:.0%}) -> "
+        f"up to {status['trade_cap']} trades, {status['in_use']} in use"
+    )
+    return status
+
 
 @app.get("/api/portfolio/performance")
 async def get_portfolio_performance(

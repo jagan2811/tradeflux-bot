@@ -4951,6 +4951,127 @@
             ? 'Couldn’t save: set the Internal API Key first (top-right key icon).'
             : 'Couldn’t save the setting. Try again.';
 
+        // Reserved Margin (risk/reserved_margin.py): Max Concurrent Trades and
+        // Max Margin Utilization split into Default + two reserves that can be
+        // switched off. Switching one off never closes anything.
+        const RiskReservedMarginPanel = ({ showToast }) => {
+            const [data, setData] = useState(null);
+            const [saving, setSaving] = useState(false);
+
+            const load = async () => {
+                try {
+                    const res = await fetch(`${API_ORIGIN}/api/settings/reserved-margin`);
+                    if (res.ok) setData(await res.json());
+                } catch (err) {
+                    console.error('Reserved margin API error:', err);
+                }
+            };
+            useEffect(() => {
+                load();
+                const t = setInterval(load, 15000);
+                return () => clearInterval(t);
+            }, []);
+
+            const save = async (change, describe) => {
+                setSaving(true);
+                try {
+                    const res = await fetch(`${API_ORIGIN}/api/settings/reserved-margin`, {
+                        method: 'POST',
+                        headers: authHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify(change),
+                    });
+                    if (res.ok) {
+                        const next = await res.json();
+                        setData(next);
+                        showToast(`${describe(next)} — live within 5s`);
+                    } else if (res.status === 400) {
+                        const body = await res.json().catch(() => ({}));
+                        showToast(body.detail || 'Couldn’t save the reserved margin.');
+                    } else {
+                        showToast(riskSaveError(res));
+                    }
+                } catch (err) {
+                    showToast('Error connecting to API');
+                } finally {
+                    setSaving(false);
+                }
+            };
+
+            const loading = data === null;
+            const pct = (v) => `${Number((v * 100).toFixed(2))}%`;
+            const usd = (v) => `$${Number(v).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+            const after = (next) => next.in_use >= next.trade_cap
+                ? `up to ${next.trade_cap} trades; ${next.in_use} open or pending, so new entries pause until fewer than ${next.trade_cap}`
+                : `up to ${next.trade_cap} trades`;
+            const portions = data?.portions || [];
+            const shareOf = (key) => Math.round(((portions.find(p => p.key === key) || {}).share || 0) * 100);
+            const reserveMax = Math.round((data?.limits?.reserve_share_max ?? 0.4) * 100);
+            const defaultMin = Math.round((data?.limits?.default_share_min ?? 0.2) * 100);
+
+            return (
+                <div className="panel rounded-xl p-5 space-y-4 lg:col-span-2">
+                    <div className="border-b border-slate-200 dark:border-zinc-800 pb-3">
+                        <h2 className="text-sm font-bold text-slate-900 dark:text-white">Reserved Margin</h2>
+                        <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">
+                            Splits Max Concurrent Trades and Max Margin Utilization into a default portion and two reserves. Turning a reserve off lowers the limits for new entries only — it never closes a trade. The margin per trade stays the same.
+                        </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        {portions.map(p => {
+                            const isDefault = p.key === 'default';
+                            const n = p.key === 'reserve_1' ? 1 : 2;
+                            const other = shareOf(n === 1 ? 'reserve_2' : 'reserve_1');
+                            const maxShare = Math.min(reserveMax, 100 - defaultMin - other);
+                            return (
+                                <div key={p.key} className={`rounded-lg border p-4 space-y-3 ${p.enabled ? 'border-slate-200 dark:border-zinc-700' : 'border-dashed border-slate-300 dark:border-zinc-700 opacity-70'}`}>
+                                    <div className="flex items-center justify-between gap-3">
+                                        <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300">{p.label}</h3>
+                                        {isDefault
+                                            ? <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">Always on</span>
+                                            : <RiskSwitch id={`risk-reserve-${n}`} label={p.label} checked={p.enabled} disabled={loading || saving}
+                                                          onChange={v => save({ [`reserve_${n}_enabled`]: v }, next => `${p.label} ${v ? 'on' : 'off'}: ${after(next)}`)} />}
+                                    </div>
+                                    <div>
+                                        <span className="text-2xl font-black text-slate-900 dark:text-white number">{p.trades}</span>
+                                        <span className="text-[11px] text-slate-500 dark:text-zinc-500 ml-1.5">trades</span>
+                                        <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1 number">{pct(p.margin_pct)} margin · {usd(p.margin_usd)}</p>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                        {isDefault
+                                            ? <span className="text-[11px] text-slate-500 dark:text-zinc-500 number">{Math.round(p.share * 100)}% of the total (the rest)</span>
+                                            : <>
+                                                <RiskStepper id={`risk-reserve-${n}-share`} value={Math.round(p.share * 100)} min={0} max={maxShare} step={5} suffix="%"
+                                                             disabled={loading || saving}
+                                                             onChange={v => save({ [`reserve_${n}_share`]: v / 100 }, next => `${p.label} now ${v}% of the total: ${after(next)}`)} />
+                                                <span className="text-[11px] text-slate-500 dark:text-zinc-500">of the total</span>
+                                            </>}
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+
+                    {data && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-zinc-400 bg-slate-50 dark:bg-zinc-800/60 rounded-lg px-3 py-2 number">
+                            <span>In use now: <b className="text-slate-900 dark:text-white">{data.in_use}</b> of <b className="text-slate-900 dark:text-white">{data.trade_cap}</b> trades (open or pending)</span>
+                            <span>Limit {pct(data.margin_pct)} margin · {usd(data.margin_usd)} of {usd(data.equity_baseline)} starting equity</span>
+                        </div>
+                    )}
+                    {data?.reducing && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/40 rounded-lg px-3 py-2">
+                            Reducing: {data.in_use} trades are open or pending but the limit is now {data.trade_cap}. No new entries until fewer than {data.trade_cap} are open — positions close at their own take-profits and stops; nothing is closed early.
+                        </p>
+                    )}
+                    {data && !data.reducing && data.entries_paused && (
+                        <p className="text-[11px] text-slate-600 dark:text-zinc-400 bg-slate-50 dark:bg-zinc-800/60 rounded-lg px-3 py-2">
+                            Limit reached: a new entry is allowed once a trade closes.
+                        </p>
+                    )}
+                </div>
+            );
+        };
+
         const RiskOrderExecutionPanel = ({ showToast }) => {
             const [data, setData] = useState(null);
             const [saving, setSaving] = useState(false);
@@ -5723,6 +5844,8 @@
                             )}
                         </div>
                     </div>
+
+                    <RiskReservedMarginPanel showToast={showToast} />
                 </div>
             );
         };

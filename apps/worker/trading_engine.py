@@ -42,7 +42,7 @@ from risk.risk_manager import RiskManager
 from risk.limits import (
     RISK_SETTING_BOUNDS, RiskEngine, check_env_limits, is_mainnet, require_mainnet_confirmation, risk_settings_problem,
 )
-from risk import emergency_events, peak_drawdown
+from risk import emergency_events, peak_drawdown, reserved_margin
 from risk.kill_switch import EmergencyKillSwitch
 
 from execution.brokers.factory import create_broker
@@ -828,6 +828,25 @@ class TradingEngine:
     # ------------------------------------------------------------------
     # RISK LIMITS POLLING  (bridges dashboard Risk-tab position/margin controls ↔ engine)
     # ------------------------------------------------------------------
+    async def _load_reserved_margin(self) -> None:
+        """Applies the Risk tab's reserved margin switches (risk/reserved_margin.py)
+        to the entry check. A failed read keeps the last share."""
+        try:
+            async with AsyncSessionLocal() as session:
+                reserves = await reserved_margin.read(session)
+        except Exception as e:
+            logger.error(f"Reserved margin read failed (keeping the last): {e}")
+            return
+        limits = self.risk_manager.limits
+        share = reserves.active_share
+        if abs(share - limits.reserve_share) > 1e-9:
+            old_cap = limits.active_trade_cap()
+            limits.reserve_share = share
+            logger.info(
+                f"[RISK LIMITS] Reserved margin: {share:.0%} of capacity in use -> up to {limits.active_trade_cap()} "
+                f"trades (was {old_cap}), {limits.active_margin_pct():.2%} margin"
+            )
+
     async def _poll_risk_limits(self):
         """Re-reads the Risk tab's limits every 5 s (see _load_risk_limits)."""
         while self.is_running:
@@ -889,6 +908,7 @@ class TradingEngine:
             if new_val != getattr(limits, attribute):
                 logger.info(f"[RISK LIMITS] {label}: {getattr(limits, attribute):g} -> {new_val:g}")
                 setattr(limits, attribute, new_val)
+        await self._load_reserved_margin()
         if om.risk_settings_block_reason:
             if om.risk_settings_block_reason != _RISK_SETTINGS_NOT_READ:
                 logger.warning("[RISK LIMITS] Risk settings are valid again -- entries allowed.")
