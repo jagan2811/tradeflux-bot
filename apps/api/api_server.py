@@ -11,6 +11,9 @@ from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, WebSocke
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+
+from apps.api.auth_api import router as auth_router
+from apps.api.auth_gate import AuthGate
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
@@ -109,6 +112,9 @@ app.add_middleware(
 # Compressed responses: the dashboard page and its script are ~1 MB of text
 # (a few hundred KB compressed), which matters over a phone connection.
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+# Outermost: nothing is served without a dashboard login (apps/api/auth_gate.py).
+app.add_middleware(AuthGate)
+app.include_router(auth_router)
 
 # apps/api/api_server.py -> apps/api -> apps -> project root.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent

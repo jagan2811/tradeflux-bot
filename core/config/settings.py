@@ -138,6 +138,14 @@ class Settings(BaseSettings):
     # warning, not an open door — see apps/api/dependencies.py.
     INTERNAL_API_KEY: str = ""
 
+    # Dashboard login (core/auth.py). One account: set both with
+    # `python3 scripts/set_dashboard_password.py`, which stores only a scrypt
+    # hash. With login on and no account set, the dashboard stays locked.
+    # Off only for the test suite and local experiments.
+    DASHBOARD_AUTH_ENABLED: bool = True
+    DASHBOARD_USERNAME: str = ""
+    DASHBOARD_PASSWORD_HASH: str = ""
+
     # Base URL the worker process uses to reach the API process for
     # dashboard push notifications (ticks/logs/signals). Must be overridden
     # to the docker-compose service name (http://api:8000) when the worker

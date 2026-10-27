@@ -110,11 +110,9 @@
         // longer pushes its input below the one next to it.
         const _FIELD_PAIR_GRID = 'grid grid-cols-2 gap-4 [&>div]:flex [&>div]:flex-col [&>div>input]:mt-auto';
 
-        // --- API KEY (required by the backend on every mutating endpoint:
-        // bot start/pause/stop, settings save, emergency stop/reset — see
-        // apps/api/dependencies.py:verify_api_key). Stored in localStorage
-        // so it survives a page reload; click the key icon in the header
-        // to set it to whatever INTERNAL_API_KEY is configured in .env. ---
+        // --- API KEY (optional since the dashboard login: a logged-in session
+        // authorises control actions -- see apps/api/dependencies.py:verify_api_key).
+        // A key stored here by an earlier version is still sent and still accepted. ---
         const API_KEY_STORAGE_KEY = 'nxs_api_key';
         // In-memory fallback for contexts where localStorage throws (some
         // browsers/extensions/policies disable DOM storage for local
@@ -131,7 +129,34 @@
             try { localStorage.setItem(API_KEY_STORAGE_KEY, key || ''); }
             catch (e) { console.warn('localStorage unavailable — API key will not persist across page reloads.', e); }
         };
-        const authHeaders = (extra = {}) => ({ ...extra, 'X-API-Key': getApiKey() });
+        // Control actions are authorised by the dashboard login (apps/api/auth_gate.py);
+        // X-Requested-With marks the request as the dashboard's own (the API refuses a
+        // logged-in request without it, so another site can't ride the session cookie).
+        // An API key set on this browser earlier is still sent and still works.
+        const authHeaders = (extra = {}) => ({ ...extra, 'X-Requested-With': 'nexus-dashboard', 'X-API-Key': getApiKey() });
+
+        // A session that has ended (logged out elsewhere, or past its 7 days) gets
+        // "Login required" from every API call: send the browser to the login page.
+        (() => {
+            const originalFetch = window.fetch.bind(window);
+            let redirecting = false;
+            window.fetch = async (...args) => {
+                const res = await originalFetch(...args);
+                if (res.status === 401 && !redirecting) {
+                    const body = await res.clone().json().catch(() => null);
+                    if (body && body.detail === 'Login required') {
+                        redirecting = true;
+                        const here = location.pathname + location.search;
+                        location.href = `/login?expired=1${here && here !== '/' ? `&next=${encodeURIComponent(here)}` : ''}`;
+                    }
+                }
+                return res;
+            };
+        })();
+        const logout = async () => {
+            try { await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch (e) { /* the login page still opens */ }
+            location.href = '/login';
+        };
 
         // Human-readable "how long has this been going" from an ISO
         // timestamp -- e.g. bot_status.updated_at, which only moves on an
@@ -577,11 +602,12 @@
                                 <div><div className="text-slate-500 dark:text-zinc-500">Time (UTC)</div><div className="text-slate-800 dark:text-zinc-300 font-mono">{time}</div></div>
                             </div>
                             <button
-                                onClick={() => { const key = prompt('Internal API Key (must match INTERNAL_API_KEY in .env):', getApiKey()); if (key !== null) setApiKey(key.trim()); }}
-                                title="Set the API key required for bot controls, settings, and emergency stop/reset"
-                                className="hidden sm:flex items-center justify-center w-9 h-9 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-400 border border-slate-200 dark:border-zinc-700 transition-colors"
+                                onClick={logout}
+                                title="Log out of the dashboard on this device"
+                                aria-label="Log out"
+                                className="flex items-center justify-center w-9 h-9 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-400 border border-slate-200 dark:border-zinc-700 transition-colors"
                             >
-                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z" /></svg>
+                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" /></svg>
                             </button>
                             <NotificationBell logs={logs} unreadAlerts={unreadAlerts} onClearUnread={onClearUnread} onViewAll={onViewAllLogs} />
                             <button onClick={toggleTheme} className="hidden sm:flex items-center justify-center w-9 h-9 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-400 border border-slate-200 dark:border-zinc-700 transition-colors">
@@ -787,7 +813,7 @@
                         showToast(data.detail || `${bot.name} has an open position — close it before deleting.`);
                         setConfirmDelete(false);
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Failed to delete: set the Internal API Key first (top-right key icon).');
+                        showToast('Failed to delete: sign in again (your login may have expired).');
                         setConfirmDelete(false);
                     } else {
                         showToast(`Failed to delete ${bot.name}`);
@@ -1399,7 +1425,7 @@
                             if (res.ok) {
                                 succeeded.push(symbol);
                             } else if (res.status === 401 || res.status === 403) {
-                                showToast('Failed to create bots: set the Internal API Key first (top-right key icon).');
+                                showToast('Failed to create bots: sign in again (your login may have expired).');
                                 return;
                             } else {
                                 const data = await res.json().catch(() => ({}));
@@ -2432,7 +2458,7 @@
                         setBots(prev => prev.map(b => changed.has(b.id) ? { ...b, status: body.new_state } : b));
                         showToast(`${body.changed} ${body.changed === 1 ? 'bot' : 'bots'} ${action === 'start' ? 'started' : 'paused'}`);
                     } else if (res.status === 401 || (res.status === 403 && !body.detail)) {
-                        showToast('Couldn’t change bots: set the Internal API Key first (top-right key icon).');
+                        showToast('Couldn’t change bots: sign in again (your login may have expired).');
                     } else {
                         showToast(typeof body.detail === 'string' ? body.detail : `Failed to ${action} all bots`);
                     }
@@ -2460,7 +2486,7 @@
                         const fresh = await fetch(`${API_ORIGIN}/api/bots`);
                         if (fresh.ok) setBots(await fresh.json());
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Failed to delete: set the Internal API Key first (top-right key icon).');
+                        showToast('Failed to delete: sign in again (your login may have expired).');
                     } else {
                         showToast(data.detail || 'Failed to delete all bots');
                     }
@@ -2518,7 +2544,7 @@
                         const data = await res.json().catch(() => ({}));
                         showToast(data.detail || `${bot.name} has an open position — close it before deleting.`);
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Failed to delete: set the Internal API Key first (top-right key icon).');
+                        showToast('Failed to delete: sign in again (your login may have expired).');
                     } else {
                         showToast(`Failed to delete ${bot.name}`);
                     }
@@ -4006,7 +4032,7 @@
                             : `Closing ${position.symbol} at market — should reflect within a few seconds.`);
                         setLimitCloseFor(null);
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Closing failed: set the Internal API Key first (top-right key icon).');
+                        showToast('Closing failed: sign in again (your login may have expired).');
                     } else {
                         showToast(`Failed to request close for ${position.symbol}.`);
                     }
@@ -4059,7 +4085,7 @@
                         showToast(`Take-profit for ${position.symbol} moving to $${parsed} — should reflect within a few seconds.`);
                         setEditingTpFor(null);
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Failed: set the Internal API Key first (top-right key icon).');
+                        showToast('Failed: sign in again (your login may have expired).');
                     } else {
                         const data = await res.json().catch(() => ({}));
                         showToast(data.detail || `Failed to update take-profit for ${position.symbol}.`);
@@ -4091,7 +4117,7 @@
                         showToast(`Stop-loss for ${position.symbol} moving to $${parsed} — should reflect within a few seconds.`);
                         setEditingSlFor(null);
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Failed: set the Internal API Key first (top-right key icon).');
+                        showToast('Failed: sign in again (your login may have expired).');
                     } else {
                         const data = await res.json().catch(() => ({}));
                         showToast(data.detail || `Failed to update stop-loss for ${position.symbol}.`);
@@ -4284,7 +4310,7 @@
                     const res = await fetch(`${API_ORIGIN}/api/positions/${pos.id}/exit-edit-error/${leg}/dismiss`, {
                         method: 'POST', headers: authHeaders(),
                     });
-                    if (!res.ok) showToast(res.status === 401 || res.status === 403 ? 'Set the Internal API Key first (top-right key icon).' : "Couldn't dismiss the notice.");
+                    if (!res.ok) showToast(res.status === 401 || res.status === 403 ? 'Sign in again — your login may have expired.' : "Couldn't dismiss the notice.");
                 } catch (err) {
                     showToast("Can't reach the API.");
                 }
@@ -4948,7 +4974,7 @@
         const limitTimeoutStep = (value, dir) => (dir > 0 ? (value < 15 ? 1 : 5) : (value <= 15 ? 1 : 5));
 
         const riskSaveError = (res) => (res.status === 401 || res.status === 403)
-            ? 'Couldn’t save: set the Internal API Key first (top-right key icon).'
+            ? 'Couldn’t save: sign in again (your login may have expired).'
             : 'Couldn’t save the setting. Try again.';
 
         // Reserved Margin (risk/reserved_margin.py): Max Concurrent Trades and
@@ -5537,7 +5563,7 @@
                         setSavedKillSwitchPct(drawdownPct);
                         showToast(`Risk limits updated: ${trades} max concurrent trades, ${marginPct}% max margin, ${drawdownPct}% kill switch — live within 5s`);
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Failed to save: set the Internal API Key first (top-right key icon).');
+                        showToast('Failed to save: sign in again (your login may have expired).');
                         setMaxTrades(savedMaxTrades);
                         setMaxMarginPct(savedMaxMarginPct);
                         setKillSwitchPct(savedKillSwitchPct);
@@ -5572,7 +5598,7 @@
                             ? 'Short positions enabled — bots may open shorts within 5s'
                             : 'Short positions disabled — long-only within 5s');
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Failed to save: set the Internal API Key first (top-right key icon).');
+                        showToast('Failed to save: sign in again (your login may have expired).');
                         setAllowShort(savedAllowShort);
                     } else {
                         showToast('Failed to save short-position setting');
@@ -5601,7 +5627,7 @@
                             ? "Dynamic sizing enabled — every bot's size now derives from your margin budget, live within 60s"
                             : 'Dynamic sizing disabled — bots revert to their manually set Investment Amount within 60s');
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Failed to save: set the Internal API Key first (top-right key icon).');
+                        showToast('Failed to save: sign in again (your login may have expired).');
                         setDynamicSizingEnabled(savedDynamicSizing);
                     } else {
                         showToast('Failed to save dynamic sizing setting');
@@ -5628,7 +5654,7 @@
                         setSavedConfidence(pct);
                         showToast(`Min signal confidence set to ${pct}% — live within 5s, no restart needed`);
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Failed to save: set the Internal API Key first (top-right key icon).');
+                        showToast('Failed to save: sign in again (your login may have expired).');
                         setConfidence(savedConfidence);
                     } else {
                         showToast('Failed to save signal confidence threshold');
@@ -5940,7 +5966,7 @@
                     const res = await fetch(`${API_ORIGIN}/api/system/reset-account/status`, { headers: authHeaders() });
                     if (!res.ok) {
                         showToast(res.status === 401 || res.status === 403
-                            ? 'Failed: set the Internal API Key first (top-right key icon).'
+                            ? 'Failed: sign in again (your login may have expired).'
                             : 'Failed to check exchange status.');
                         return;
                     }
@@ -6003,7 +6029,7 @@
                         showToast('Restarting all 3 processes in new console windows — give it ~10-15s.');
                     } else {
                         showToast(res.status === 401 || res.status === 403
-                            ? 'Failed: set the Internal API Key first (top-right key icon).'
+                            ? 'Failed: sign in again (your login may have expired).'
                             : 'Failed to trigger restart.');
                     }
                 } catch (err) {
@@ -6529,7 +6555,7 @@
                         setForm(null);
                         showToast(editing ? 'Note saved' : 'Note added');
                     } else if (res.status === 401 || res.status === 403) {
-                        setForm(f => ({ ...f, errors: { form: 'Couldn’t save: set the Internal API Key first (top-right key icon).' } }));
+                        setForm(f => ({ ...f, errors: { form: 'Couldn’t save: sign in again (your login may have expired).' } }));
                     } else if (res.status === 404) {
                         setForm(f => ({ ...f, errors: { form: 'This note was deleted elsewhere. Copy your text, then add it as a new note.' } }));
                     } else {
@@ -6551,7 +6577,7 @@
                         setToDelete(null);
                         showToast('Note deleted');
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Couldn’t delete: set the Internal API Key first (top-right key icon).');
+                        showToast('Couldn’t delete: sign in again (your login may have expired).');
                     } else {
                         showToast('Couldn’t delete the note. Try again.');
                     }
@@ -6766,7 +6792,7 @@
         // The server's reason, plus where to fix it when the key is missing.
         const btError = async (res, fallback) => {
             const { message } = await apiErrorDetail(res, fallback);
-            return res.status === 401 || res.status === 403 ? `${message} Set it with the key icon at the top right.` : message;
+            return res.status === 401 || res.status === 403 ? `${message} Sign in again — your login may have expired.` : message;
         };
 
         const BtStatus = ({ status }) => (
@@ -9911,7 +9937,7 @@
             { value: 'off', label: 'Auto-scan off' },
             ...[1, 5, 10, 15, 30, 60, 120, 240].map(m => ({ value: String(m), label: `Every ${m < 60 ? `${m} min` : `${m / 60} h`}` })),
         ];
-        const _ANOMALY_KEY_HINT = 'Enter the API key (key icon in the header) to change the scanner.';
+        const _ANOMALY_KEY_HINT = 'Sign in again to change the scanner — your login may have expired.';
         const fmtCountdown = (ms) => {
             if (ms <= 0) return 'due now';
             const s = Math.round(ms / 1000);
@@ -11384,7 +11410,7 @@
                         setData(await res.json());
                         showToast(restarting ? 'Live test restarted' : 'Live test started');
                     } else if (res.status === 401 || res.status === 403) {
-                        showToast('Couldn’t start: set the Internal API Key first (top-right key icon).');
+                        showToast('Couldn’t start: sign in again (your login may have expired).');
                     } else {
                         const body = await res.json().catch(() => ({}));
                         showToast(typeof body.detail === 'string' ? body.detail : 'Couldn’t start the live test.');
@@ -12656,7 +12682,7 @@
                     if (!res.ok) {
                         revert();
                         showToast(res.status === 401 || res.status === 403
-                            ? 'Failed: set the Internal API Key first (top-right key icon).'
+                            ? 'Failed: sign in again (your login may have expired).'
                             : `Failed to update day ${day}.`);
                     }
                 } catch (err) {
@@ -12900,7 +12926,7 @@
                 if (typeof body.detail === 'string') return { message: body.detail };
                 if (body.detail && body.detail.message) return body.detail;
             } catch (e) { /* not JSON */ }
-            if (res.status === 401 || res.status === 403) return { message: 'Set the Internal API Key first (top-right key icon).' };
+            if (res.status === 401 || res.status === 403) return { message: 'Sign in again — your login may have expired.' };
             return { message: fallback };
         };
 

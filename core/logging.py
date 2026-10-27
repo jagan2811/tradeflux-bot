@@ -95,7 +95,9 @@ class _DashboardNotifyHandler(logging.Handler):
     def _send(self, payload: dict) -> None:
         try:
             import httpx
-            httpx.post(f"{self._base_url}/api/internal/log", json=payload, timeout=2.0)
+            from core.config.settings import settings
+            httpx.post(f"{self._base_url}/api/internal/log", json=payload, timeout=2.0,
+                       headers={"X-Internal-Token": settings.INTERNAL_API_KEY})
         except Exception:
             pass
 

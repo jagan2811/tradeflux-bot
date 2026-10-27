@@ -25,6 +25,8 @@ os.environ["BINANCE_API_KEY"] = ""
 os.environ["BINANCE_API_SECRET"] = ""
 os.environ["ALERT_WEBHOOK_URL"] = ""
 os.environ["INTERNAL_API_BASE_URL"] = "http://127.0.0.1:9"  # nothing listens on port 9
+# The dashboard login gate is off for the suite; tests/test_dashboard_login.py turns it on.
+os.environ["DASHBOARD_AUTH_ENABLED"] = "false"
 
 
 def _live_db_name() -> str:

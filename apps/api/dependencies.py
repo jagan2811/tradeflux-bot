@@ -90,6 +90,14 @@ async def verify_api_key(request: Request):
     rather than silently allowing every request through — an empty
     secret must never be treated as "authentication disabled".
     """
+    # Logged in to the dashboard (apps/api/auth_gate.py put the user on the
+    # request): that authorises control actions in place of the API key.
+    # The X-Requested-With header proves the dashboard's own code sent it --
+    # a page on another site can't add custom headers to a request, so the
+    # session cookie alone can't be ridden (CSRF), on top of SameSite=Strict.
+    if getattr(request.state, "dashboard_user", None) and request.headers.get("X-Requested-With") == "nexus-dashboard":
+        return
+
     if not settings.INTERNAL_API_KEY:
         logger.error(
             "INTERNAL_API_KEY is not configured — refusing this mutating request. "

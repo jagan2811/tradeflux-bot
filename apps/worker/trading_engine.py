@@ -391,6 +391,8 @@ class TradingEngine:
         if self._http_client is None:
             self._http_client = httpx.AsyncClient(
                 base_url=settings.INTERNAL_API_BASE_URL, timeout=_DASHBOARD_PUSH_TIMEOUT_SECONDS,
+                # /api/internal/* needs this instead of a dashboard login (apps/api/auth_gate.py).
+                headers={"X-Internal-Token": settings.INTERNAL_API_KEY},
             )
         while self.is_running:
             path, json_body = await self._dashboard_queue.get()

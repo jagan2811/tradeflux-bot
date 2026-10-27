@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex, nofollow">
+    <title>Sign in | Nexus Console</title>
+    <!-- Served by the API at /login (apps/api/auth_api.py). Self-contained on
+         purpose: it loads before you're signed in, so it uses nothing the
+         login gate protects. -->
+    <style>
+        :root { color-scheme: dark; }
+        * { box-sizing: border-box; }
+        body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px;
+               font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #e4e4e7;
+               background: radial-gradient(ellipse at top right, rgba(39, 39, 42, 0.55), #050505 55%) #050505; }
+        .card { width: 100%; max-width: 380px; padding: 32px 28px; border-radius: 16px;
+                background: rgba(24, 24, 27, 0.75); border: 1px solid rgba(63, 63, 70, 0.45);
+                box-shadow: 0 24px 60px -24px rgba(0, 0, 0, 0.7); backdrop-filter: blur(12px); }
+        .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 28px; }
+        .logo { width: 40px; height: 40px; border-radius: 10px; background: #3b82f6; color: #fff; display: flex;
+                align-items: center; justify-content: center; font-size: 19px; box-shadow: 0 8px 20px rgba(59, 130, 246, 0.3); }
+        .brand b { display: block; font-size: 15px; color: #fff; letter-spacing: 0.02em; }
+        .brand span { font-size: 12px; color: #71717a; font-family: ui-monospace, Consolas, monospace; }
+        h1 { margin: 0 0 6px; font-size: 20px; color: #fff; }
+        p.sub { margin: 0 0 22px; font-size: 13px; color: #a1a1aa; }
+        label { display: block; font-size: 12px; font-weight: 600; color: #a1a1aa; margin: 14px 0 6px; }
+        input { width: 100%; height: 42px; padding: 0 12px; border-radius: 10px; font-size: 14px; color: #fff;
+                background: rgba(9, 9, 11, 0.7); border: 1px solid #3f3f46; outline: none; transition: border-color 0.15s; }
+        input:focus { border-color: #10b981; box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18); }
+        .pw { position: relative; }
+        .pw input { padding-right: 64px; }
+        .pw button { position: absolute; right: 6px; top: 6px; height: 30px; padding: 0 10px; border: 0; border-radius: 8px;
+                     background: transparent; color: #a1a1aa; font-size: 12px; cursor: pointer; }
+        .pw button:hover { color: #fff; background: rgba(63, 63, 70, 0.5); }
+        .submit { width: 100%; height: 44px; margin-top: 22px; border: 0; border-radius: 10px; cursor: pointer;
+                  font-size: 14px; font-weight: 700; color: #fff; background: #10b981; transition: background 0.15s; }
+        .submit:hover { background: #34d399; }
+        .submit:disabled { opacity: 0.6; cursor: wait; }
+        .msg { display: none; margin-top: 16px; padding: 10px 12px; border-radius: 10px; font-size: 13px; line-height: 1.45; }
+        .msg.error { display: block; color: #fca5a5; background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); }
+        .msg.info { display: block; color: #fde68a; background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.3); }
+        .msg code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: #fff; }
+        .foot { margin-top: 18px; font-size: 11px; color: #71717a; text-align: center; }
+        :focus-visible { outline: 2px solid #10b981; outline-offset: 2px; }
+    </style>
+</head>
+<body>
+    <main class="card">
+        <div class="brand">
+            <div class="logo" aria-hidden="true">⚡</div>
+            <div><b>Nexus Console</b><span>trading dashboard</span></div>
+        </div>
+        <h1>Sign in</h1>
+        <p class="sub">Log in to manage your trading bot.</p>
+        <form id="login" novalidate>
+            <label for="username">Username</label>
+            <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+            <label for="password">Password</label>
+            <div class="pw">
+                <input id="password" name="password" type="password" autocomplete="current-password" required>
+                <button type="button" id="toggle" aria-label="Show password">Show</button>
+            </div>
+            <button class="submit" id="submit" type="submit">Sign in</button>
+            <div class="msg" id="msg" role="alert" aria-live="polite"></div>
+        </form>
+        <p class="foot" id="foot">You stay signed in on this device for 7 days.</p>
+    </main>
+    <script>
+        const form = document.getElementById('login');
+        const msg = document.getElementById('msg');
+        const submit = document.getElementById('submit');
+        const show = (text, kind = 'error') => { msg.className = `msg ${kind}`; msg.innerHTML = text; };
+        const escapeHtml = (s) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+        // Only same-site paths: a ?next= pointing elsewhere is ignored.
+        const params = new URLSearchParams(location.search);
+        const next = (params.get('next') || '/').startsWith('/') && !(params.get('next') || '').startsWith('//') ? (params.get('next') || '/') : '/';
+        if (params.get('expired')) show('Your session ended. Sign in again to continue.', 'info');
+
+        fetch('/api/auth/status', { credentials: 'same-origin' }).then(r => r.json()).then(s => {
+            if (!s.auth_enabled || s.user) { location.replace(next); return; }
+            if (!s.configured) {
+                show('No login is set up yet. On the server run <code>python3 scripts/set_dashboard_password.py</code>, then <code>docker compose up -d</code>.', 'info');
+            }
+            if (s.session_days) document.getElementById('foot').textContent = `You stay signed in on this device for ${s.session_days} days.`;
+        }).catch(() => {});
+
+        document.getElementById('toggle').addEventListener('click', (e) => {
+            const pw = document.getElementById('password');
+            const visible = pw.type === 'text';
+            pw.type = visible ? 'password' : 'text';
+            e.currentTarget.textContent = visible ? 'Show' : 'Hide';
+            e.currentTarget.setAttribute('aria-label', visible ? 'Show password' : 'Hide password');
+        });
+
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const username = form.username.value.trim();
+            const password = form.password.value;
+            if (!username || !password) { show('Enter your username and password.'); return; }
+            submit.disabled = true; submit.textContent = 'Signing in…';
+            try {
+                const res = await fetch('/api/auth/login', {
+                    method: 'POST', credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username, password }),
+                });
+                const body = await res.json().catch(() => ({}));
+                if (res.ok) { location.replace(next); return; }
+                show(escapeHtml(body.detail || 'Sign-in failed. Try again.').replace(/`([^`]+)`/g, '<code>$1</code>'));
+                form.password.value = '';
+                form.password.focus();
+            } catch (err) {
+                show("Can't reach the bot's server. Check your connection and try again.");
+            } finally {
+                submit.disabled = false; submit.textContent = 'Sign in';
+            }
+        });
+        document.getElementById('username').focus();
+    </script>
+</body>
+</html>

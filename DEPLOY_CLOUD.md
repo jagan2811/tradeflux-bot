@@ -123,10 +123,21 @@ It prints an address like **`https://nexus-bot.<your-tailnet>.ts.net`** — that
 
 ## 7. Open the dashboard
 
+**First set the dashboard login** (once; the dashboard stays locked until you do). On the server
+(`ssh bot@<SERVER_IP>`), in `/opt/nexus/app`:
+
+```bash
+python3 scripts/set_dashboard_password.py
+docker compose up -d
+```
+
+It asks for a username and a password (10+ characters) and writes only a hash of the password into
+`.env`. Run it again any time to change them.
+
 On your PC or phone (Tailscale on and logged in), open **`https://nexus-bot.<your-tailnet>.ts.net`**.
 
-1. Click the **key icon** (top right) and enter your `INTERNAL_API_KEY` — each address remembers it
-   separately, so this is needed once per browser.
+1. Sign in with that username and password -- you stay signed in on that device for 7 days.
+   (**Log out** is the arrow button at the top right.)
 2. Check **System Health** is green and **Positions** shows your open trades.
 3. Press **Resume** to lift the emergency stop.
 4. In **Bot Center**, press **Run all**. The emergency stop in step 6a marked every bot Stopped, and
