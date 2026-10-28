@@ -2852,6 +2852,10 @@
             const [signals, setSignals] = useState([]);
             const [range, setRange] = useState('1D');
             const [curve, setCurve] = useState([]);
+            // The range the drawn curve was loaded for: switching keeps the old
+            // line, dimmed and labelled, until the new range arrives.
+            const [curveRange, setCurveRange] = useState(null);
+            const curveLoadingRef = useRef(false);
             const [pnlPeriod, setPnlPeriod] = useState('1D');
             const [tradesPeriod, setTradesPeriod] = useState('1D');
             const [feesPeriod, setFeesPeriod] = useState('1D');
@@ -2880,16 +2884,25 @@
 
             useEffect(() => {
                 let cancelled = false;
-                const loadCurve = async () => {
+                const loadCurve = async (force = false) => {
+                    // A slow load isn't stacked with the next 30 s refresh.
+                    if (curveLoadingRef.current && !force) return;
+                    curveLoadingRef.current = true;
                     try {
                         const res = await fetch(`${API_ORIGIN}/api/dashboard/equity-curve?range=${range}`);
-                        if (res.ok && !cancelled) setCurve((await res.json()).points);
+                        if (res.ok && !cancelled) {
+                            const body = await res.json();
+                            setCurve(body.points);
+                            setCurveRange(body.range);
+                        }
                     } catch (err) {
                         console.error('Equity curve fetch error:', err);
+                    } finally {
+                        curveLoadingRef.current = false;
                     }
                 };
-                loadCurve();
-                const interval = setInterval(loadCurve, 30000);
+                loadCurve(true);
+                const interval = setInterval(() => loadCurve(), 30000);
                 return () => { cancelled = true; clearInterval(interval); };
             }, [range]);
 
@@ -3099,7 +3112,14 @@
                                 </div>
                                 <SegmentedControl options={_EQUITY_RANGES} value={range} onChange={setRange} className="self-start" />
                             </div>
-                            <div className="h-[260px] w-full mt-4">
+                            <div className={`h-[260px] w-full mt-4 relative ${curveRange && curveRange !== range ? '[&_.recharts-responsive-container]:opacity-40' : ''}`}>
+                                {curveRange && curveRange !== range && (
+                                    <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
+                                        <span className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 dark:text-zinc-300 bg-white/90 dark:bg-zinc-900/90 border border-slate-200 dark:border-zinc-700">
+                                            Loading {range === 'ALL' ? 'all time' : range}...
+                                        </span>
+                                    </div>
+                                )}
                                 <ResponsiveContainer width="100%" height="100%">
                                     <AreaChart data={curve} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
                                         <defs>

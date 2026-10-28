@@ -2560,15 +2560,28 @@ async def _load_ledger_events(session: AsyncSession) -> Optional[dict]:
 
 async def _closes_by_symbol(session: AsyncSession, symbols, since, unit: str) -> dict:
     """Last 1m close per `unit` ('hour' or 'day') per symbol since `since` --
-    enough to mark positions to market at each point of an equity curve."""
+    enough to mark positions to market at each point of an equity curve.
+
+    One index lookup per coin and hour/day (the candlesticks primary key
+    starts with symbol, timestamp). Reading every 1-minute candle of the
+    window and sorting them took 11 s for 1D, 32 s for 1W and 85 s for 1M on
+    the 1-vCPU server -- the Dashboard's range buttons looked broken."""
     if not symbols:
         return {}
+    step = timedelta(hours=1) if unit == "hour" else timedelta(days=1)
     rows = (await session.execute(text("""
-        SELECT DISTINCT ON (symbol, date_trunc(:unit, timestamp)) symbol, timestamp, close
-        FROM candlesticks
-        WHERE symbol = ANY(:symbols) AND interval = '1m' AND timestamp >= :since
-        ORDER BY symbol, date_trunc(:unit, timestamp), timestamp DESC
-    """), {"unit": unit, "symbols": list(symbols), "since": since})).fetchall()
+        SELECT s.symbol, c.timestamp, c.close
+        FROM unnest(CAST(:symbols AS text[])) AS s(symbol)
+        CROSS JOIN generate_series(date_trunc(:unit, CAST(:since AS timestamp)),
+                                   date_trunc(:unit, CAST(:now AS timestamp)), CAST(:step AS interval)) AS b(start)
+        JOIN LATERAL (
+            SELECT timestamp, close FROM candlesticks
+            WHERE symbol = s.symbol AND interval = '1m'
+              AND timestamp >= GREATEST(b.start, CAST(:since AS timestamp)) AND timestamp < b.start + CAST(:step AS interval)
+            ORDER BY timestamp DESC LIMIT 1
+        ) c ON TRUE
+        ORDER BY s.symbol, c.timestamp
+    """), {"unit": unit, "symbols": list(symbols), "since": since, "now": utcnow(), "step": step})).fetchall()
     closes: dict = {}
     for symbol, ts, close in rows:
         closes.setdefault(symbol, []).append((ts, float(close)))
