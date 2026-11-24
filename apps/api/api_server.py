@@ -56,7 +56,7 @@ from apps.api.backtest_api import router as backtest_router
 
 logger = setup_logger("APIServer")
 
-app = FastAPI(title="Quant Nexus API", version="2.6.0")
+app = FastAPI(title="TradeFlux API", version="2.6.0")
 app.include_router(backtest_router)
 
 

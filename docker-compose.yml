@@ -150,6 +150,21 @@ services:
     restart: unless-stopped
     logging: *logging
 
+  # Cloudflare Tunnel: serves the dashboard at your own domain over HTTPS
+  # (DEPLOY_DOMAIN.md). It dials out to Cloudflare, so the server opens no
+  # port; in Cloudflare the hostname points at http://api:8000. Off unless
+  # .env has COMPOSE_PROFILES=tunnel and CLOUDFLARE_TUNNEL_TOKEN.
+  cloudflared:
+    image: cloudflare/cloudflared:2025.8.1
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - api
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    logging: *logging
+
 volumes:
   pgdata:
   # Downloaded candle/funding archives for backtests (data/klines, data/funding).
