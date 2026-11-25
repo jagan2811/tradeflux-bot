@@ -2,9 +2,11 @@
 # on every load (apps/frontend/build_dashboard.mjs). Only its output is kept.
 FROM node:22-alpine AS dashboard
 WORKDIR /build
-RUN npm install --no-save --no-audit --no-fund esbuild@0.28.2
+RUN npm install --no-save --no-audit --no-fund esbuild@0.28.2 tailwindcss@3.4.17
 COPY apps/frontend/build_dashboard.mjs apps/frontend/react-dashboard-light.html ./
-RUN node build_dashboard.mjs react-dashboard-light.html dist
+COPY apps/frontend/tailwind.config.cjs apps/frontend/tailwind.input.css ./
+RUN npx tailwindcss -c tailwind.config.cjs -i tailwind.input.css -o tailwind.css --minify
+RUN node build_dashboard.mjs react-dashboard-light.html dist tailwind.css
 
 # The Python the bot runs and is tested on locally (requirements.txt is pinned for it).
 FROM python:3.13-slim
