@@ -1,8 +1,9 @@
 """
 Reserved margin: the Risk tab's Max Margin Utilization and Max Concurrent
-Trades split into a Default portion and two reserves that can be switched
-off to hold capacity back -- e.g. 5% margin / 50 trades as Default 60%
-(3%, 30 trades), Reserve 1 20% (1%, 10) and Reserve 2 20% (1%, 10).
+Trades split into a Default portion and four reserves that can be switched
+off to hold capacity back -- e.g. 5% margin / 50 trades as five portions of
+20% (1% margin, 10 trades each): 10 trades with only Default, 20 with one
+reserve on, up to 50 with all four.
 
 Only the caps an entry is checked against change (RiskEngine.reserve_share):
 the Risk tab's own limits, and so dynamic sizing's margin per trade, stay as
@@ -11,17 +12,20 @@ than the smaller limit allows, new entries stop until positions close at
 their own take-profits and stops and the count is below the limit again.
 
 Shares live in system_settings, the on/off switches in system_flags, so both
-survive restarts. Missing rows mean both reserves on at 20% each: exactly the
-behaviour before this feature.
+survive restarts. A reserve with no saved rows is on, at 20% or whatever
+Default can spare: adding reserves (there used to be two) never changes the
+limit in use, it only divides Default further.
 """
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from sqlalchemy import text
 
-SHARE_KEYS = ("reserve_margin_1_share", "reserve_margin_2_share")      # system_settings
-ENABLED_KEYS = ("reserve_margin_1_enabled", "reserve_margin_2_enabled")  # system_flags
+RESERVE_COUNT = 4
+RESERVES = tuple(range(1, RESERVE_COUNT + 1))
+SHARE_KEYS = tuple(f"reserve_margin_{n}_share" for n in RESERVES)      # system_settings
+ENABLED_KEYS = tuple(f"reserve_margin_{n}_enabled" for n in RESERVES)  # system_flags
 DEFAULT_RESERVE_SHARE = 0.20
 RESERVE_SHARE_MAX = 0.40          # each reserve
 DEFAULT_PORTION_MIN = 0.20        # Default always keeps at least this much
@@ -34,81 +38,88 @@ def trade_cap(max_concurrent: int, share: float) -> int:
 
 @dataclass(frozen=True)
 class ReservedMargin:
-    share_1: float = DEFAULT_RESERVE_SHARE
-    share_2: float = DEFAULT_RESERVE_SHARE
-    enabled_1: bool = True
-    enabled_2: bool = True
+    """Shares and switches of reserves 1..RESERVE_COUNT, in order."""
+    shares: Tuple[float, ...] = (DEFAULT_RESERVE_SHARE,) * RESERVE_COUNT
+    enabled: Tuple[bool, ...] = (True,) * RESERVE_COUNT
 
     @property
     def default_share(self) -> float:
-        return 1.0 - self.share_1 - self.share_2
+        return round(1.0 - sum(self.shares), 9)
 
     @property
     def active_share(self) -> float:
         """The fraction of Max Concurrent Trades / Max Margin Utilization in use."""
-        return (self.default_share
-                + (self.share_1 if self.enabled_1 else 0.0)
-                + (self.share_2 if self.enabled_2 else 0.0))
+        # Rounded: 1 - 0.8 is 0.19999999999999996, which would put the margin cap
+        # just under its value and refuse the last trade that fits exactly.
+        return round(1.0 - sum(share for share, on in zip(self.shares, self.enabled) if not on), 9)
 
     def portions(self, max_concurrent: int, max_margin_pct: float) -> List[Dict]:
         """Each portion's share, margin % and trades, for the Risk tab."""
-        rows = (("default", "Default margin", self.default_share, True),
-                ("reserve_1", "Reserved margin 1", self.share_1, self.enabled_1),
-                ("reserve_2", "Reserved margin 2", self.share_2, self.enabled_2))
-        caps = [trade_cap(max_concurrent, self.default_share),
-                trade_cap(max_concurrent, self.default_share + self.share_1),
-                trade_cap(max_concurrent, 1.0)]
-        # Trades each portion adds = the step in the cumulative cap, so the
-        # three always sum to Max Concurrent Trades.
-        added = [caps[0], caps[1] - caps[0], caps[2] - caps[1]]
-        return [{"key": key, "label": label, "share": share, "enabled": enabled,
-                 "margin_pct": max_margin_pct * share, "trades": n}
-                for (key, label, share, enabled), n in zip(rows, added)]
+        rows = [("default", "Default margin", self.default_share, True)]
+        rows += [(f"reserve_{n}", f"Reserved margin {n}", share, on)
+                 for n, share, on in zip(RESERVES, self.shares, self.enabled)]
+        # Trades each portion adds = the step in the cumulative cap, so they
+        # always sum to Max Concurrent Trades.
+        out, cumulative, previous_cap = [], 0.0, 0
+        for key, label, share, on in rows:
+            cumulative += share
+            cap = trade_cap(max_concurrent, cumulative)
+            out.append({"key": key, "label": label, "share": share, "enabled": on,
+                        "margin_pct": max_margin_pct * share, "trades": cap - previous_cap})
+            previous_cap = cap
+        return out
 
 
-def shares_problem(share_1: float, share_2: float) -> Optional[str]:
+def shares_problem(shares: Sequence[float]) -> Optional[str]:
     """Why a reserve split can't be saved, or None."""
-    for n, share in ((1, share_1), (2, share_2)):
+    for n, share in enumerate(shares, start=1):
         if not 0.0 <= share <= RESERVE_SHARE_MAX:
             return f"Reserved margin {n} must be 0-{RESERVE_SHARE_MAX:.0%} of the total."
-    if 1.0 - share_1 - share_2 < DEFAULT_PORTION_MIN - 1e-9:
-        return f"The default margin must keep at least {DEFAULT_PORTION_MIN:.0%} of the total."
+    if 1.0 - sum(shares) < DEFAULT_PORTION_MIN - 1e-9:
+        return (f"The default margin must keep at least {DEFAULT_PORTION_MIN:.0%} of the total. "
+                f"Lower another reserve first.")
     return None
+
+
+def _complete_split(saved: Sequence[Optional[float]]) -> Tuple[float, ...]:
+    """The saved shares, with each missing one at 20% or what Default can spare."""
+    spare = 1.0 - DEFAULT_PORTION_MIN - sum(s for s in saved if s is not None)
+    out = []
+    for share in saved:
+        if share is None:
+            share = round(max(0.0, min(DEFAULT_RESERVE_SHARE, spare)), 6)
+            spare -= share
+        out.append(share)
+    return tuple(out)
 
 
 async def read(session) -> ReservedMargin:
     """The saved split and switches; defaults where a row is missing or a
     saved split is out of range."""
     settings = dict((await session.execute(text(
-        "SELECT key, value FROM system_settings WHERE key IN ('reserve_margin_1_share', 'reserve_margin_2_share')"
-    ))).fetchall())
+        "SELECT key, value FROM system_settings WHERE key = ANY(:keys)"), {"keys": list(SHARE_KEYS)})).fetchall())
     flags = dict((await session.execute(text(
-        "SELECT key, value FROM system_flags WHERE key IN ('reserve_margin_1_enabled', 'reserve_margin_2_enabled')"
-    ))).fetchall())
+        "SELECT key, value FROM system_flags WHERE key = ANY(:keys)"), {"keys": list(ENABLED_KEYS)})).fetchall())
     try:
-        share_1 = float(settings.get(SHARE_KEYS[0], DEFAULT_RESERVE_SHARE))
-        share_2 = float(settings.get(SHARE_KEYS[1], DEFAULT_RESERVE_SHARE))
+        shares = _complete_split([None if settings.get(k) is None else float(settings[k]) for k in SHARE_KEYS])
     except (TypeError, ValueError):
-        share_1 = share_2 = DEFAULT_RESERVE_SHARE
-    if shares_problem(share_1, share_2):
-        share_1 = share_2 = DEFAULT_RESERVE_SHARE
-    return ReservedMargin(share_1, share_2,
-                          enabled_1=bool(flags.get(ENABLED_KEYS[0], True)),
-                          enabled_2=bool(flags.get(ENABLED_KEYS[1], True)))
+        shares = ReservedMargin().shares
+    if shares_problem(shares):
+        shares = ReservedMargin().shares
+    return ReservedMargin(shares, tuple(bool(flags.get(k, True)) for k in ENABLED_KEYS))
 
 
-async def save(session, *, share_1: Optional[float] = None, share_2: Optional[float] = None,
-               enabled_1: Optional[bool] = None, enabled_2: Optional[bool] = None) -> None:
-    """Writes the given fields (the caller validates the shares and commits)."""
-    for key, value in ((SHARE_KEYS[0], share_1), (SHARE_KEYS[1], share_2)):
-        if value is not None:
-            await session.execute(text("""
-                INSERT INTO system_settings (key, value) VALUES (:k, :v)
-                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
-            """), {"k": key, "v": float(value)})
-    for key, value in ((ENABLED_KEYS[0], enabled_1), (ENABLED_KEYS[1], enabled_2)):
-        if value is not None:
-            await session.execute(text("""
-                INSERT INTO system_flags (key, value) VALUES (:k, :v)
-                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
-            """), {"k": key, "v": bool(value)})
+async def save(session, *, shares: Optional[Sequence[float]] = None,
+               enabled: Optional[Mapping[int, bool]] = None) -> None:
+    """Writes the whole split and/or the given switches ({reserve number: on});
+    the caller validates the shares and commits."""
+    for key, value in zip(SHARE_KEYS, shares or ()):
+        await session.execute(text("""
+            INSERT INTO system_settings (key, value) VALUES (:k, :v)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+        """), {"k": key, "v": float(value)})
+    for n, value in (enabled or {}).items():
+        await session.execute(text("""
+            INSERT INTO system_flags (key, value) VALUES (:k, :v)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+        """), {"k": ENABLED_KEYS[n - 1], "v": bool(value)})

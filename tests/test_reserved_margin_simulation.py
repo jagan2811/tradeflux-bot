@@ -4,16 +4,15 @@ the paper broker: entries fill and get their take-profit/stop brackets,
 positions close only when price reaches their own take-profit, and each
 reserve switch goes the live way (saved to the database, read by the engine).
 
-Scenario (Max Concurrent Trades 50 -> Default 30, +Reserve 1 = 40,
-+Reserve 2 = 50):
+Scenario (Max Concurrent Trades 50 -> five portions of 10):
 
-  1. Default only            -> 30 open, the rest blocked
-  2. Reserve 1 on            -> 40 open
-  3. Reserve 2 on            -> 50 open
-  4. Reserve 2 off (limit 40) -> nothing closed; blocked while 50..40 are
+  1. Default only             -> 10 open, the rest blocked
+  2. Reserves 1, 2, 3, 4 on, one at a time -> 20, 30, 40, 50 open
+  3. Reserve 4 off (limit 40) -> nothing closed; blocked while 50..40 are
      open; one entry at 39; blocked again at 40
-  5. Reserve 1 off (limit 30) -> the same from 40 down to 29 -> 30
-  6. Both back on            -> 50 again
+  4. Reserves 3, 1, 2 off, one at a time (any order) -> the same down to
+     30, 20 and 10
+  5. All back on              -> 50 again
 
 After every step the open-trade count must agree everywhere: the position
 store, the slots counted against the limit (open + pending), the database
@@ -48,9 +47,10 @@ class Simulation:
     def limit(self) -> int:
         return self.om.risk_manager.limits.active_trade_cap()
 
-    async def set_reserves(self, reserve_1: bool, reserve_2: bool) -> int:
-        """The live path: saved by the dashboard, picked up by the engine."""
-        await reserved_margin.save(self.session, enabled_1=reserve_1, enabled_2=reserve_2)
+    async def set_reserves(self, *on: int) -> int:
+        """Switches the given reserves on and the others off, the live way:
+        saved by the dashboard, picked up by the engine."""
+        await reserved_margin.save(self.session, enabled={n: n in on for n in reserved_margin.RESERVES})
         await self.session.commit()
         await TradingEngine._load_reserved_margin(self.engine)
         return self.limit
@@ -107,57 +107,54 @@ async def test_enabling_and_disabling_reserves_end_to_end(om, saved, capsys):
     sim = Simulation(om, saved)
     om.risk_manager.limits.max_concurrent_positions = 50
 
-    # 1. Default margin only: 30.
-    assert await sim.set_reserves(False, False) == 30
-    placed, blocked = await sim.signals(35)
-    assert placed == 30 and len(blocked) == 5
-    assert all("30/30 open or pending; 30 of 50 with a reserved margin off" in b for b in blocked)
-    await sim.expect("1. default only, 35 signals", 30)
-
-    # 2. Reserve 1 on: 40. Opening is allowed again; nothing else changes.
-    assert await sim.set_reserves(True, False) == 40
-    await sim.expect("2. reserve 1 on (before new signals)", 30)
-    placed, blocked = await sim.signals(15, burst=True)            # simultaneous
+    # 1. Default margin only: 10.
+    assert await sim.set_reserves() == 10
+    placed, blocked = await sim.signals(15)
     assert placed == 10 and len(blocked) == 5
-    await sim.expect("2. reserve 1 on, 15 simultaneous signals", 40)
+    assert all("10/10 open or pending; 10 of 50 with a reserved margin off" in b for b in blocked)
+    await sim.expect("1. default only, 15 signals", 10)
 
-    # 3. Reserve 2 on: 50.
-    assert await sim.set_reserves(True, True) == 50
-    placed, blocked = await sim.signals(15, burst=True)
-    assert placed == 10
-    assert all("50/50 open or pending)" in b and "reserved margin off" not in b for b in blocked)
-    await sim.expect("3. reserve 2 on, 15 simultaneous signals", 50)
+    # 2. The reserves on, one at a time: 20, 30, 40, 50.
+    for n in (1, 2, 3, 4):
+        limit = 10 + 10 * n
+        assert await sim.set_reserves(*range(1, n + 1)) == limit
+        await sim.expect(f"2. reserve {n} on (before new signals)", limit - 10)
+        placed, blocked = await sim.signals(15, burst=True)        # simultaneous
+        assert placed == 10 and len(blocked) == 5
+        assert all(("reserved margin off" in b) == (n < 4) for b in blocked)
+        await sim.expect(f"2. reserve {n} on, 15 simultaneous signals", limit)
 
-    # 4. Reserve 2 off: limit 40, 50 open. Nothing is closed for it.
-    assert await sim.set_reserves(True, False) == 40
-    await sim.expect("4. reserve 2 off -- nothing closed", 50)
+    # 3. Reserve 4 off: limit 40, 50 open. Nothing is closed for it.
+    assert await sim.set_reserves(1, 2, 3) == 40
+    await sim.expect("3. reserve 4 off -- nothing closed", 50)
     for target_count in (49, 45, 41, 40):
         await sim.reach_targets((await sim.counts())["store"] - target_count)
         placed, blocked = await sim.signals(2)
         assert placed == 0 and all(f"{target_count}/40 open or pending" in b for b in blocked)
-        await sim.expect(f"4. take-profits -> {target_count} open, entries blocked", target_count)
+        await sim.expect(f"3. take-profits -> {target_count} open, entries blocked", target_count)
     await sim.reach_targets(1)
-    await sim.expect("4. one more take-profit -> 39", 39)
+    await sim.expect("3. one more take-profit -> 39", 39)
     placed, _ = await sim.signals(3)
     assert placed == 1                                              # 39 -> 40 only
-    await sim.expect("4. at 39: one entry opens, then blocked", 40)
+    await sim.expect("3. at 39: one entry opens, then blocked", 40)
 
-    # 5. Reserve 1 off: limit 30, 40 open.
-    assert await sim.set_reserves(False, False) == 30
-    await sim.expect("5. reserve 1 off -- nothing closed", 40)
-    await sim.reach_targets(10)
-    assert (await sim.signals(2))[0] == 0
-    await sim.expect("5. take-profits -> 30 open, entries blocked", 30)
-    await sim.reach_targets(1)
-    placed, _ = await sim.signals(3, burst=True)
-    assert placed == 1
-    await sim.expect("5. at 29: one entry opens (of 3 simultaneous)", 30)
+    # 4. The others off, not in order: 30, 20, 10.
+    for off, still_on, limit in ((3, (1, 2), 30), (1, (2,), 20), (2, (), 10)):
+        assert await sim.set_reserves(*still_on) == limit
+        await sim.expect(f"4. reserve {off} off -- nothing closed", limit + 10)
+        await sim.reach_targets(10)
+        assert (await sim.signals(2))[0] == 0
+        await sim.expect(f"4. take-profits -> {limit} open, entries blocked", limit)
+        await sim.reach_targets(1)
+        placed, _ = await sim.signals(3, burst=True)
+        assert placed == 1
+        await sim.expect(f"4. at {limit - 1}: one entry opens (of 3 simultaneous)", limit)
 
-    # 6. Both back on: 50.
-    assert await sim.set_reserves(True, True) == 50
-    placed, _ = await sim.signals(25, burst=True)
-    assert placed == 20
-    await sim.expect("6. both reserves back on", 50)
+    # 5. All back on: 50.
+    assert await sim.set_reserves(1, 2, 3, 4) == 50
+    placed, _ = await sim.signals(45, burst=True)
+    assert placed == 40
+    await sim.expect("5. every reserve back on", 50)
 
     # Every position that closed did so at its own take-profit: none was
     # closed by the reserves (no market/limit close orders at all).
@@ -168,8 +165,8 @@ async def test_enabling_and_disabling_reserves_end_to_end(om, saved, capsys):
     other_exits = (await saved.execute(text(
         "SELECT COUNT(*) FROM order_executions WHERE bot_id = 999 AND status = 'FILLED' "
         "AND leg IS NOT NULL AND leg NOT IN ('ENTRY', 'TP')"))).scalar()
-    # Step 4: 50 -> 39 (11 take-profits); step 5: 40 -> 29 (11).
-    assert closed[0] == 22 and tp_fills == 22 and other_exits == 0
+    # Step 3: 50 -> 39 (11 take-profits); step 4: 11 for each of three reserves.
+    assert closed[0] == 44 and tp_fills == 44 and other_exits == 0
     assert closed[1] > 0                                            # each closed in profit
 
     with capsys.disabled():
@@ -192,27 +189,24 @@ async def test_the_margin_cap_binds_before_the_trade_count(om, saved, monkeypatc
     limits = om.risk_manager.limits
     limits.max_concurrent_positions = 50
     # 2% x $10,000 x 20x reference leverage = $4,000 of positions = 40 x $100;
-    # default 60% -> $2,400 (24), +reserve 1 -> $3,200 (32), +reserve 2 -> $4,000 (40).
+    # five portions of $800 (8 positions) each.
     limits.max_aggregate_notional_pct = 0.02
 
-    await sim.set_reserves(False, False)
-    placed, blocked = await sim.signals(30)
-    assert placed == 24 and all("Aggregate notional" in b and "reserved margin off" in b for b in blocked)
-    await sim.expect("margin: default only", 24)
+    await sim.set_reserves()
+    placed, blocked = await sim.signals(12)
+    assert placed == 8 and all("Aggregate notional" in b and "reserved margin off" in b for b in blocked)
+    await sim.expect("margin: default only", 8)
 
-    await sim.set_reserves(True, False)
-    assert (await sim.signals(10, burst=True))[0] == 8
-    await sim.expect("margin: reserve 1 on", 32)
+    for n in (1, 2, 3, 4):
+        await sim.set_reserves(*range(1, n + 1))
+        assert (await sim.signals(10, burst=True))[0] == 8
+        await sim.expect(f"margin: reserve {n} on", 8 + 8 * n)
 
-    await sim.set_reserves(True, True)
-    assert (await sim.signals(10, burst=True))[0] == 8
-    await sim.expect("margin: reserve 2 on", 40)
-
-    # Reserve 2 off: $3,200 cap with $4,000 open -> blocked until <= $3,100 is open.
-    await sim.set_reserves(True, False)
+    # Reserve 4 off: $3,200 cap with $4,000 open -> blocked until <= $3,100 is open.
+    await sim.set_reserves(1, 2, 3)
     await sim.reach_targets(8)
     assert (await sim.signals(2))[0] == 0
-    await sim.expect("margin: reserve 2 off, 32 open ($3,200), blocked", 32)
+    await sim.expect("margin: reserve 4 off, 32 open ($3,200), blocked", 32)
     await sim.reach_targets(1)
     assert (await sim.signals(2))[0] == 1
     await sim.expect("margin: at 31, one entry opens", 32)

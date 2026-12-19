@@ -299,8 +299,12 @@ class ReservedMarginPayload(BaseModel):
     the total, 0-0.40 each; Default keeps the rest, at least 0.20)."""
     reserve_1_enabled: Optional[bool] = None
     reserve_2_enabled: Optional[bool] = None
+    reserve_3_enabled: Optional[bool] = None
+    reserve_4_enabled: Optional[bool] = None
     reserve_1_share: Optional[float] = None
     reserve_2_share: Optional[float] = None
+    reserve_3_share: Optional[float] = None
+    reserve_4_share: Optional[float] = None
 
 class LogMessage(BaseModel):
     level: str
@@ -1884,23 +1888,22 @@ async def set_reserved_margin(
     the Risk tab limits (within ~5 s). Never closes anything: with fewer
     slots than open trades, entries just stay paused until positions close."""
     current = await reserved_margin.read(session)
-    share_1 = current.share_1 if payload.reserve_1_share is None else payload.reserve_1_share
-    share_2 = current.share_2 if payload.reserve_2_share is None else payload.reserve_2_share
-    problem = reserved_margin.shares_problem(share_1, share_2)
-    if problem:
-        raise HTTPException(status_code=400, detail=problem)
-    await reserved_margin.save(
-        session,
-        share_1=payload.reserve_1_share, share_2=payload.reserve_2_share,
-        enabled_1=payload.reserve_1_enabled, enabled_2=payload.reserve_2_enabled,
-    )
+    new_shares = {n: v for n in reserved_margin.RESERVES if (v := getattr(payload, f"reserve_{n}_share")) is not None}
+    switches = {n: v for n in reserved_margin.RESERVES if (v := getattr(payload, f"reserve_{n}_enabled")) is not None}
+    shares = [new_shares.get(n, share) for n, share in zip(reserved_margin.RESERVES, current.shares)]
+    if new_shares:
+        problem = reserved_margin.shares_problem(shares)
+        if problem:
+            raise HTTPException(status_code=400, detail=problem)
+    # A changed split is saved whole: a reserve without its own row would
+    # otherwise resize itself when another one changes.
+    await reserved_margin.save(session, shares=shares if new_shares else None, enabled=switches)
     await session.commit()
     status = await _reserved_margin_status(session, cfg)
-    logger.info(
-        f"Reserved margin updated via dashboard: reserve 1 {'on' if status['portions'][1]['enabled'] else 'off'} "
-        f"({share_1:.0%}), reserve 2 {'on' if status['portions'][2]['enabled'] else 'off'} ({share_2:.0%}) -> "
-        f"up to {status['trade_cap']} trades, {status['in_use']} in use"
-    )
+    reserves_now = ", ".join(f"reserve {n} {'on' if p['enabled'] else 'off'} ({p['share']:.0%})"
+                             for n, p in zip(reserved_margin.RESERVES, status["portions"][1:]))
+    logger.info(f"Reserved margin updated via dashboard: {reserves_now} -> "
+                f"up to {status['trade_cap']} trades, {status['in_use']} in use")
     return status
 
 

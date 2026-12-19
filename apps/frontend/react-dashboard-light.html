@@ -5108,7 +5108,7 @@
             : 'Couldn’t save the setting. Try again.';
 
         // Reserved Margin (risk/reserved_margin.py): Max Concurrent Trades and
-        // Max Margin Utilization split into Default + two reserves that can be
+        // Max Margin Utilization split into Default + four reserves that can be
         // switched off. Switching one off never closes anything.
         const RiskReservedMarginPanel = ({ showToast }) => {
             const [data, setData] = useState(null);
@@ -5160,7 +5160,7 @@
                 ? `up to ${next.trade_cap} trades; ${next.in_use} open or pending, so new entries pause until fewer than ${next.trade_cap}`
                 : `up to ${next.trade_cap} trades`;
             const portions = data?.portions || [];
-            const shareOf = (key) => Math.round(((portions.find(p => p.key === key) || {}).share || 0) * 100);
+            const defaultShare = Math.round((portions.find(p => p.key === 'default')?.share || 0) * 100);
             const reserveMax = Math.round((data?.limits?.reserve_share_max ?? 0.4) * 100);
             const defaultMin = Math.round((data?.limits?.default_share_min ?? 0.2) * 100);
 
@@ -5169,16 +5169,18 @@
                     <div className="border-b border-slate-200 dark:border-zinc-800 pb-3">
                         <h2 className="text-sm font-bold text-slate-900 dark:text-white">Reserved Margin</h2>
                         <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">
-                            Splits Max Concurrent Trades and Max Margin Utilization into a default portion and two reserves. Turning a reserve off lowers the limits for new entries only — it never closes a trade. The margin per trade stays the same.
+                            Splits Max Concurrent Trades and Max Margin Utilization into a default portion and four reserves. Turning a reserve off lowers the limits for new entries only — it never closes a trade. The margin per trade stays the same.
                         </p>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3">
                         {portions.map(p => {
                             const isDefault = p.key === 'default';
-                            const n = p.key === 'reserve_1' ? 1 : 2;
-                            const other = shareOf(n === 1 ? 'reserve_2' : 'reserve_1');
-                            const maxShare = Math.min(reserveMax, 100 - defaultMin - other);
+                            const n = Number(p.key.replace('reserve_', ''));   // NaN for the default portion
+                            // What this reserve can grow to: Default always keeps its minimum.
+                            const others = portions.filter(o => o.key !== 'default' && o.key !== p.key)
+                                .reduce((sum, o) => sum + Math.round(o.share * 100), 0);
+                            const maxShare = Math.max(0, Math.min(reserveMax, 100 - defaultMin - others));
                             return (
                                 <div key={p.key} className={`rounded-lg border p-4 space-y-3 ${p.enabled ? 'border-slate-200 dark:border-zinc-700' : 'border-dashed border-slate-300 dark:border-zinc-700 opacity-70'}`}>
                                     <div className="flex items-center justify-between gap-3">
@@ -5193,7 +5195,7 @@
                                         <span className="text-[11px] text-slate-500 dark:text-zinc-500 ml-1.5">trades</span>
                                         <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1 number">{pct(p.margin_pct)} margin · {usd(p.margin_usd)}</p>
                                     </div>
-                                    <div className="flex items-center gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
                                         {isDefault
                                             ? <span className="text-[11px] text-slate-500 dark:text-zinc-500 number">{Math.round(p.share * 100)}% of the total (the rest)</span>
                                             : <>
@@ -5208,6 +5210,11 @@
                         })}
                     </div>
 
+                    {data && defaultShare <= defaultMin && (
+                        <p className="text-[11px] text-slate-500 dark:text-zinc-500">
+                            The default portion is at its {defaultMin}% minimum: to raise one reserve, lower another first.
+                        </p>
+                    )}
                     {data && (
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-zinc-400 bg-slate-50 dark:bg-zinc-800/60 rounded-lg px-3 py-2 number">
                             <span>In use now: <b className="text-slate-900 dark:text-white">{data.in_use}</b> of <b className="text-slate-900 dark:text-white">{data.trade_cap}</b> trades (open or pending)</span>
