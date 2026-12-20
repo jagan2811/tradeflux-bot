@@ -192,7 +192,7 @@ class BinanceUserStreamClient:
                 # keep re-entering (is_flat() never learned a fill happened),
                 # repeatedly flipping a real position on the exchange.
                 self.listen_key = await self.rest_client.create_listen_key()
-                url = f"{settings.binance_ws_base}/{self.listen_key}"
+                url = settings.binance_user_ws_url(self.listen_key)
                 async with websockets.connect(
                     url, ping_interval=_PING_INTERVAL_SECONDS, ping_timeout=_PING_TIMEOUT_SECONDS
                 ) as ws:

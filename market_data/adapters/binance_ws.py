@@ -38,7 +38,7 @@ class BinanceWebSocketAdapter(WebSocketAdapter):
     def __init__(self, symbols: list[str], channels: list[str] = ["ticker", "kline_1m"]):
         self.symbols = [s.lower() for s in symbols]
         self.channels = channels
-        self.base_url = settings.binance_ws_base
+        self.base_url = settings.binance_market_ws_base
         self.is_running = False
         self._symbols_changed = False
         self._consecutive_failures = 0

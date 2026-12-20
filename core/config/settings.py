@@ -237,11 +237,26 @@ class Settings(BaseSettings):
         return "https://fapi.binance.com"
 
     @property
-    def binance_ws_base(self) -> str:
-        """Dynamically resolve the WebSocket API base URL based on the environment. See binance_rest_base for why this targets Binance's current "Demo Trading" hostname rather than the old testnet.binancefuture.com alias."""
+    def binance_market_ws_base(self) -> str:
+        """
+        WebSocket base URL for tickers and candles. See binance_rest_base for
+        why the demo uses this hostname.
+
+        Binance split the real futures streams into /public, /market and
+        /private and retired the old unprefixed URLs on 2026-04-23: those
+        still accept the connection but never send a ticker, candle or
+        account event (confirmed 2026-12-20). The demo still uses the old URLs.
+        """
         if self.BINANCE_TESTNET:
             return "wss://demo-fstream.binance.com/ws"
-        return "wss://fstream.binance.com/ws"
+        return "wss://fstream.binance.com/market/ws"
+
+    def binance_user_ws_url(self, listen_key: str) -> str:
+        """The user-data-stream's URL (order updates). See binance_market_ws_base."""
+        if self.BINANCE_TESTNET:
+            return f"wss://demo-fstream.binance.com/ws/{listen_key}"
+        return (f"wss://fstream.binance.com/private/ws?listenKey={listen_key}"
+                f"&events=ORDER_TRADE_UPDATE/listenKeyExpired")
 
     @property
     def database_url(self) -> str:
