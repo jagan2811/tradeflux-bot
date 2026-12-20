@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # One-time setup of a fresh Ubuntu 24.04 server for the trading bot.
-# Run as root:   bash setup_server.sh [tailscale-name]
+# Run as root:   bash setup_server.sh [tailscale-name | --no-tailscale]
+# --no-tailscale skips Tailscale: SSH by IP, dashboard through the Cloudflare
+# tunnel (DEPLOY_DOMAIN.md).
 # The Tailscale name defaults to nexus-bot; pass another (e.g. nexus-tokyo)
 # when an older server still holds that name.
 # See DEPLOY_CLOUD.md for the whole procedure.
@@ -60,6 +62,12 @@ ufw default deny incoming
 ufw default allow outgoing
 ufw allow OpenSSH
 ufw --force enable
+
+if [[ "$TS_NAME" == "--no-tailscale" ]]; then
+  echo
+  echo "Done (without Tailscale). Next: copy the bot to /opt/nexus (DEPLOY_DOMAIN.md, step 5)."
+  exit 0
+fi
 
 echo "== Tailscale"
 if ! command -v tailscale >/dev/null; then

@@ -155,7 +155,7 @@ services:
   # port; in Cloudflare the hostname points at http://api:8000. Off unless
   # .env has COMPOSE_PROFILES=tunnel and CLOUDFLARE_TUNNEL_TOKEN.
   cloudflared:
-    image: cloudflare/cloudflared:2025.8.1
+    image: cloudflare/cloudflared:2026.12.2
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
