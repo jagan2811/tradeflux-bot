@@ -104,6 +104,11 @@
   "name": "PancakeSwap",
   "source": "coingecko:pancakeswap-token"
  },
+ "CC": {
+  "file": "cc.png",
+  "name": "Canton",
+  "source": "coingecko:canton-network"
+ },
  "CFX": {
   "file": "cfx.png",
   "name": "Conflux",
@@ -203,6 +208,11 @@
   "file": "hype.jpg",
   "name": "Hyperliquid",
   "source": "coingecko:hyperliquid"
+ },
+ "ICP": {
+  "file": "icp.png",
+  "name": "Internet Computer",
+  "source": "coingecko:internet-computer"
  },
  "INJ": {
   "file": "inj.png",
@@ -318,6 +328,11 @@
   "file": "pol.png",
   "name": "POL (ex-MATIC)",
   "source": "coingecko:polygon-ecosystem-token"
+ },
+ "PUMP": {
+  "file": "pump.jpg",
+  "name": "Pump.fun",
+  "source": "coingecko:pump-fun"
  },
  "PYTH": {
   "file": "pyth.png",

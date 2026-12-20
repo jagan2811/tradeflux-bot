@@ -6,13 +6,14 @@
 // coins: the symbols bots can trade, in market-cap order. They're the top
 //   100 coins by market cap (CoinGecko, Sep 2026) with a TRADING perpetual on
 //   the connected Binance Futures, excluding stablecoins and wrapped/staked
-//   tokens. The first 50 are the original roster (ICP dropped: no live
-//   contract); the rest follow in market-cap order, using the USDC pair where
+//   tokens. The first 50 are the original roster (CC added
+//   later); the rest follow in market-cap order, using the USDC pair where
 //   one exists (lower taker fee) and USDT otherwise. Because many large-cap
 //   coins have no futures contract, the list reaches down to about #197 by
 //   market cap. Every symbol allows at least 20x leverage (Binance caps some
 //   listings at 5x, where a 20x bot's orders are rejected), so coins below
-//   that are left out. Within a category the picker lists coins in this order.
+//   that are left out. Dec 2026, checked on the real exchange: M, AKE (10x)
+//   and AI (not trading) replaced by CC, PUMP and ICP. Within a category the picker lists coins in this order.
 //   Each coin sits in exactly one category -- its main sector -- so picking a
 //   category never selects coins shown under another.
 // categories: display names and order. A coin whose category is "other" or
@@ -55,6 +56,7 @@ window.COIN_CATEGORIES = {
         ["1000SHIBUSDC", "meme"],
         ["SUIUSDC", "l1"],
         ["TAOUSDT", "ai"],
+        ["CCUSDT", "l1"],
         ["AAVEUSDC", "defi"],
         ["ASTERUSDT", "defi"],
         ["DOTUSDT", "l1"],
@@ -84,12 +86,12 @@ window.COIN_CATEGORIES = {
         ["PYTHUSDT", "infra"],
         ["FETUSDT", "ai"],
         // 51-100
-        ["MUSDT", "other"],
+        ["PUMPUSDT", "meme"],
+        ["ICPUSDT", "l1"],
         ["WLFIUSDC", "defi"],
         ["VVVUSDT", "ai"],
         ["JSTUSDT", "defi"],
         ["AEROUSDT", "defi"],
-        ["AKEUSDT", "other"],
         ["ETHFIUSDC", "defi"],
         ["PENGUUSDC", "meme"],
         ["TRUMPUSDC", "meme"],
@@ -128,8 +130,7 @@ window.COIN_CATEGORIES = {
         ["IOTAUSDT", "l1"],
         ["JASMYUSDT", "depin"],
         ["THETAUSDT", "depin"],
-        ["AIUSDT", "gaming"],
-        // Replacements for coins capped below 20x leverage (CC, STABLE, XPL, KITE, MON)
+        // Replacements for coins capped below 20x leverage (STABLE, XPL, KITE, MON)
         ["KAIAUSDT", "l1"],
         ["AKTUSDT", "depin"],
         ["AXSUSDT", "gaming"],
