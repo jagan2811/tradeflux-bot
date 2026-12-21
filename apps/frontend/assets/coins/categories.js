@@ -4,7 +4,7 @@
 // works when the dashboard is opened straight from disk).
 //
 // coins: the symbols bots can trade, in market-cap order. They're the top
-//   100 coins by market cap (CoinGecko, Sep 2026) with a TRADING perpetual on
+//   coins by market cap (CoinGecko, Sep 2026) with a TRADING perpetual on
 //   the connected Binance Futures, excluding stablecoins and wrapped/staked
 //   tokens. The first 50 are the original roster (CC added
 //   later); the rest follow in market-cap order, using the USDC pair where
@@ -13,7 +13,8 @@
 //   market cap. Every symbol allows at least 20x leverage (Binance caps some
 //   listings at 5x, where a 20x bot's orders are rejected), so coins below
 //   that are left out. Dec 2026, checked on the real exchange: M, AKE (10x)
-//   and AI (not trading) replaced by CC, PUMP and ICP. Within a category the picker lists coins in this order.
+//   and AI (not trading) replaced by CC, PUMP and ICP.
+//   Then ADA, HBAR, CRV, VVV, TRUMP, BR, SYRUP and Q removed (under 50x), leaving 92. Within a category the picker lists coins in this order.
 //   Each coin sits in exactly one category -- its main sector -- so picking a
 //   category never selects coins shown under another.
 // categories: display names and order. A coin whose category is "other" or
@@ -39,7 +40,6 @@ window.COIN_CATEGORIES = {
         ["SOLUSDT", "l1"],
         ["BNBUSDC", "exchange"],
         ["LINKUSDC", "infra"],
-        ["ADAUSDC", "l1"],
         ["LTCUSDC", "l1"],
         ["XRPUSDC", "l1"],
         ["XLMUSDT", "l1"],
@@ -51,7 +51,6 @@ window.COIN_CATEGORIES = {
         ["XMRUSDT", "l1"],
         ["UNIUSDC", "defi"],
         ["AVAXUSDC", "l1"],
-        ["HBARUSDC", "l1"],
         ["NEARUSDC", "l1"],
         ["1000SHIBUSDC", "meme"],
         ["SUIUSDC", "l1"],
@@ -81,7 +80,6 @@ window.COIN_CATEGORIES = {
         ["VETUSDT", "l1"],
         ["INJUSDT", "l1"],
         ["APTUSDT", "l1"],
-        ["CRVUSDC", "defi"],
         ["STXUSDT", "l2"],
         ["PYTHUSDT", "infra"],
         ["FETUSDT", "ai"],
@@ -89,12 +87,10 @@ window.COIN_CATEGORIES = {
         ["PUMPUSDT", "meme"],
         ["ICPUSDT", "l1"],
         ["WLFIUSDC", "defi"],
-        ["VVVUSDT", "ai"],
         ["JSTUSDT", "defi"],
         ["AEROUSDT", "defi"],
         ["ETHFIUSDC", "defi"],
         ["PENGUUSDC", "meme"],
-        ["TRUMPUSDC", "meme"],
         ["ZROUSDT", "infra"],
         ["VIRTUALUSDT", "ai"],
         ["SEIUSDT", "l1"],
@@ -119,9 +115,7 @@ window.COIN_CATEGORIES = {
         ["CFXUSDT", "l1"],
         ["USELESSUSDT", "meme"],
         ["1000FLOKIUSDT", "meme"],
-        ["BRUSDT", "other"],
         ["KMNOUSDT", "defi"],
-        ["SYRUPUSDT", "rwa"],
         ["RUNEUSDT", "defi"],
         ["EIGENUSDT", "infra"],
         ["TWTUSDT", "other"],
@@ -135,6 +129,5 @@ window.COIN_CATEGORIES = {
         ["AKTUSDT", "depin"],
         ["AXSUSDT", "gaming"],
         ["FARTCOINUSDT", "meme"],
-        ["QUSDT", "other"],
     ],
 };
