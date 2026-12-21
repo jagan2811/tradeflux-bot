@@ -39,7 +39,8 @@ def test_valid_settings_have_no_problem():
 
 @pytest.mark.parametrize("key, value, expected", [
     ("max_daily_drawdown_pct", None, "Daily loss limit isn't set"),
-    ("max_aggregate_notional_pct", 0.50, "Max margin utilization is 0.5, outside 0.01-0.3"),
+    ("max_aggregate_notional_pct", 0.50, "Max margin utilization is 0.5, outside 0.0025-0.3"),
+    ("max_aggregate_notional_pct", 0.002, "Max margin utilization is 0.002, outside 0.0025-0.3"),
     ("max_concurrent_positions", 0.0, "Max concurrent trades is 0, outside 1-100"),
     ("max_daily_drawdown_pct", math.nan, "Daily loss limit is nan, outside 0.01-0.3"),
     ("max_daily_drawdown_pct", "ten", "Daily loss limit isn't set"),
@@ -118,7 +119,7 @@ async def test_entries_stay_blocked_while_a_setting_is_missing(engine, saved_set
 async def test_an_out_of_range_setting_is_refused_not_applied(engine, saved_settings):
     await saved_settings({**_VALID, "max_aggregate_notional_pct": 0.50})
     await engine._load_risk_limits()
-    assert "outside 0.01-0.3" in engine.order_manager.risk_settings_block_reason
+    assert "outside 0.0025-0.3" in engine.order_manager.risk_settings_block_reason
     assert engine._risk_settings_problems()[0]["key"] == "risk_settings"
 
 
@@ -177,3 +178,29 @@ async def test_the_api_refuses_a_value_outside_the_shared_bounds(monkeypatch):
     async with httpx.AsyncClient(transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}) as c:
         response = await c.post("/api/settings/risk-limits", json={**_VALID, "max_aggregate_notional_pct": 0.31})
     assert response.status_code == 422
+
+
+async def test_the_api_accepts_margin_in_quarter_percent_steps(monkeypatch):
+    """The Risk tab's lowest Max Margin Utilization, 0.25%, saves (the engine
+    then reads it back from the database)."""
+    from apps.api.api_server import app, get_db_session
+
+    class _Session:
+        async def execute(self, *a, **k):
+            return None
+        async def commit(self):
+            pass
+
+    async def _session():
+        yield _Session()
+
+    monkeypatch.setattr(settings, "INTERNAL_API_KEY", "test-key")
+    app.dependency_overrides[get_db_session] = _session
+    try:
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test", headers={"X-API-Key": "test-key"}) as c:
+            for margin in (0.0025, 0.0075):
+                response = await c.post("/api/settings/risk-limits", json={**_VALID, "max_aggregate_notional_pct": margin})
+                assert response.status_code == 200, (margin, response.text)
+    finally:
+        app.dependency_overrides.pop(get_db_session, None)

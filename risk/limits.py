@@ -14,7 +14,8 @@ logger = setup_logger("RiskLimits")
 # equity in notional; #7 in SAFETY_AUDIT_2026-10-02_REVISED.md).
 RISK_SETTING_BOUNDS = {
     "max_concurrent_positions": ("Max concurrent trades", 1, 100),
-    "max_aggregate_notional_pct": ("Max margin utilization", 0.01, 0.30),
+    # 0.25% steps on the Risk tab, so its lowest is 0.25%.
+    "max_aggregate_notional_pct": ("Max margin utilization", 0.0025, 0.30),
     "max_daily_drawdown_pct": ("Daily loss limit", 0.01, 0.30),
 }
 

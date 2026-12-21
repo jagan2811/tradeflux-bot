@@ -4983,7 +4983,8 @@
             const valueFromClientY = (clientY) => {
                 const rect = trackRef.current.getBoundingClientRect();
                 const frac = Math.max(0, Math.min(1, 1 - (clientY - rect.top) / rect.height));
-                return Math.round((min + frac * (max - min)) / step) * step;
+                // Rounded to 6 places: a fractional step (0.25) otherwise leaves float noise (0.30000000000000004).
+                return +(Math.round((min + frac * (max - min)) / step) * step).toFixed(6);
             };
 
             // Mouse + touch with window-level move/up listeners while
@@ -5022,8 +5023,8 @@
             };
             const handleKeyDown = (e) => {
                 if (disabled) return;
-                if (e.key === 'ArrowUp' || e.key === 'ArrowRight') { e.preventDefault(); const v = Math.min(max, value + step); onChange(v); onCommit(v); }
-                else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') { e.preventDefault(); const v = Math.max(min, value - step); onChange(v); onCommit(v); }
+                if (e.key === 'ArrowUp' || e.key === 'ArrowRight') { e.preventDefault(); const v = +Math.min(max, value + step).toFixed(6); onChange(v); onCommit(v); }
+                else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') { e.preventDefault(); const v = +Math.max(min, value - step).toFixed(6); onChange(v); onCommit(v); }
             };
 
             return (
@@ -5627,7 +5628,8 @@
                             const trades = Math.max(1, Math.min(100, data.max_concurrent_positions));
                             setMaxTrades(trades);
                             setSavedMaxTrades(trades);
-                            const pct = Math.max(1, Math.min(30, Math.round(data.max_aggregate_notional_pct * 100)));
+                            // In 0.25% steps, like the tank.
+                            const pct = Math.max(0.25, Math.min(30, Math.round(data.max_aggregate_notional_pct * 400) / 4));
                             setMaxMarginPct(pct);
                             setSavedMaxMarginPct(pct);
                             const drawdownPct = Math.max(1, Math.min(30, Math.round(data.max_daily_drawdown_pct * 100)));
@@ -5924,23 +5926,23 @@
                             <div className="flex flex-col items-center gap-3">
                                 <div className="text-center">
                                     <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300">Max Margin Utilization</h3>
-                                    <span className="block text-2xl font-black number mt-1" style={{ color: isRiskLimitsLoading ? undefined : marginFillColor(((maxMarginPct - 1) / 29) * 100) }}>{isRiskLimitsLoading ? '...' : `${maxMarginPct}%`}</span>
+                                    <span className="block text-2xl font-black number mt-1" style={{ color: isRiskLimitsLoading ? undefined : marginFillColor(((maxMarginPct - 0.25) / 29.75) * 100) }}>{isRiskLimitsLoading ? '...' : `${maxMarginPct}%`}</span>
                                 </div>
                                 <div className="flex items-stretch gap-2">
                                     <div className="flex flex-col justify-between text-[10px] text-slate-400 dark:text-zinc-500 font-mono py-0.5">
-                                        <span>30%</span><span>15%</span><span>1%</span>
+                                        <span>30%</span><span>15%</span><span>0.25%</span>
                                     </div>
                                     <LiquidTank
-                                        value={maxMarginPct} min={1} max={30} step={1} height={150} width={48}
-                                        fillColor={marginFillColor(((maxMarginPct - 1) / 29) * 100)}
-                                        glowColor={marginFillColor(((maxMarginPct - 1) / 29) * 100)}
+                                        value={maxMarginPct} min={0.25} max={30} step={0.25} height={150} width={48}
+                                        fillColor={marginFillColor(((maxMarginPct - 0.25) / 29.75) * 100)}
+                                        glowColor={marginFillColor(((maxMarginPct - 0.25) / 29.75) * 100)}
                                         disabled={isRiskLimitsLoading || isRiskLimitsSaving}
                                         ariaLabel="Max margin utilization"
                                         onChange={setMaxMarginPct}
                                         onCommit={(v) => saveRiskLimits(maxTrades, v, killSwitchPct)}
                                     />
                                 </div>
-                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 text-center">Caps the total size of all open positions at this % of your equity × 20 (the maximum leverage), whatever each bot's own leverage. At 10% that's 2× your equity. Green = safe, red = maxed out.</p>
+                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 text-center">Caps the total size of all open positions at this % of your equity × 20 (the maximum leverage), whatever each bot's own leverage. At 10% that's 2× your equity. Drag, or click it and use the arrow keys for 0.25% steps. Green = safe, red = maxed out.</p>
                             </div>
 
                             <div className="flex flex-col items-center gap-3">
@@ -5998,7 +6000,7 @@
                             {dynamicSizingPreview && (
                                 <div className="flex items-center justify-between gap-3 p-3 bg-slate-50 dark:bg-zinc-900/30 border border-slate-200 dark:border-zinc-800 rounded-lg">
                                     <span className="text-[11px] text-slate-500 dark:text-zinc-500">
-                                        ${dynamicSizingPreview.equity_baseline.toLocaleString('en-US')} equity × {Math.round(dynamicSizingPreview.max_aggregate_notional_pct * 100)}% margin ÷ {dynamicSizingPreview.max_concurrent_positions} slots
+                                        ${dynamicSizingPreview.equity_baseline.toLocaleString('en-US')} equity × {Number((dynamicSizingPreview.max_aggregate_notional_pct * 100).toFixed(2))}% margin ÷ {dynamicSizingPreview.max_concurrent_positions} slots
                                     </span>
                                     <span className="text-sm font-black text-brand-purple number whitespace-nowrap">
                                         ${dynamicSizingPreview.margin_per_slot.toLocaleString('en-US')} margin/slot
@@ -12648,7 +12650,7 @@
                 <div className="panel p-5 rounded-2xl">
                     <div className="flex items-center justify-between mb-3">
                         <label className="text-[11px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider">Liquidation Risk Calculator</label>
-                        <span className="text-[11px] text-slate-500 dark:text-zinc-500 number">${marginUsed.toLocaleString('en-US')} of ${totalMargin.toLocaleString('en-US')} margin ({Math.round(marginUsedPct * 100)}%)</span>
+                        <span className="text-[11px] text-slate-500 dark:text-zinc-500 number">${marginUsed.toLocaleString('en-US')} of ${totalMargin.toLocaleString('en-US')} margin ({Number((marginUsedPct * 100).toFixed(2))}%)</span>
                     </div>
 
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
@@ -12708,8 +12710,8 @@
                         {!valid
                             ? 'Enter a valid price, leverage, and margin used %.'
                             : longUnliquidatable
-                                ? `At ${Math.round(marginUsedPct * 100)}% margin utilization and ${lev}x, this long's cross buffer exceeds its own notional -- price can't drop far enough to liquidate it on its own.`
-                                : `${side === 'LONG' ? 'Long' : 'Short'} at ${lev}x ${mode === 'CROSS' ? `using ${Math.round(marginUsedPct * 100)}% of total margin (cross)` : '(isolated)'} needs roughly a ${distancePct.toFixed(2)}% ${side === 'LONG' ? 'drop' : 'rise'} to liquidate.`}
+                                ? `At ${Number((marginUsedPct * 100).toFixed(2))}% margin utilization and ${lev}x, this long's cross buffer exceeds its own notional -- price can't drop far enough to liquidate it on its own.`
+                                : `${side === 'LONG' ? 'Long' : 'Short'} at ${lev}x ${mode === 'CROSS' ? `using ${Number((marginUsedPct * 100).toFixed(2))}% of total margin (cross)` : '(isolated)'} needs roughly a ${distancePct.toFixed(2)}% ${side === 'LONG' ? 'drop' : 'rise'} to liquidate.`}
                         {' '}Approximate — ignores maintenance margin rate and fees, so the real trigger comes slightly sooner.
                         {mode === 'CROSS' && ' Assumes no other cross positions are sharing the same balance.'}
                     </p>
@@ -12874,7 +12876,7 @@
             return (
                 <div className="space-y-6 pb-5">
                     <p className="text-sm text-slate-500 dark:text-zinc-400 -mt-2">
-                        {_GOAL_BOARD_DAYS}-day compounding profit target, {Math.round(marginUsedPct * 100)}%/day from ${fmtStartCapital} — mark a day once you've hit its target.
+                        {_GOAL_BOARD_DAYS}-day compounding profit target, {Number((marginUsedPct * 100).toFixed(2))}%/day from ${fmtStartCapital} — mark a day once you've hit its target.
                     </p>
 
                     <div className="panel p-5 rounded-2xl">
@@ -12900,12 +12902,12 @@
                         </p>
                         <div className="flex items-center justify-between mb-1.5">
                             <label className="text-[11px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider">Daily Profit % (Margin Used)</label>
-                            <span className="text-sm font-black text-slate-900 dark:text-white number">{Math.round(marginUsedPct * 100)}%</span>
+                            <span className="text-sm font-black text-slate-900 dark:text-white number">{Number((marginUsedPct * 100).toFixed(2))}%</span>
                         </div>
                         <input
-                            type="range" min="1" max="100" step="1"
-                            value={Math.round(marginUsedPct * 100)}
-                            onChange={(e) => setMarginUsedPct(parseInt(e.target.value, 10) / 100)}
+                            type="range" min="0.25" max="100" step="0.25"
+                            value={Number((marginUsedPct * 100).toFixed(2))}
+                            onChange={(e) => setMarginUsedPct(Math.round(parseFloat(e.target.value) * 4) / 400)}
                             className="w-full h-1.5 rounded-full accent-emerald-500 cursor-pointer"
                         />
                         <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1.5">

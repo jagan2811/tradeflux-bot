@@ -280,7 +280,7 @@ class RiskLimitsPayload(BaseModel):
     # x leverage) that may be committed across all open positions combined
     # -- "how much margin to use" as a portfolio-wide ceiling, independent
     # of the per-order cap (MAX_NOTIONAL_PER_ORDER_PCT, not dashboard-
-    # editable). Bounded 1-30% to match the Risk tab's dial.
+    # editable). Bounded 0.25-30% to match the Risk tab's dial.
     max_aggregate_notional_pct: float = Field(ge=_AGGREGATE_RANGE[0], le=_AGGREGATE_RANGE[1])
     # Fraction 0-1 (e.g. 0.05 = 5%) of the day's starting equity baseline
     # that may be lost before monitor_loop.py's _check_global_drawdown
@@ -1673,7 +1673,7 @@ async def set_risk_limits(
     await session.commit()
     logger.info(
         f"Risk limits updated: max_concurrent_positions={payload.max_concurrent_positions}, "
-        f"max_aggregate_notional_pct={payload.max_aggregate_notional_pct:.0%}, "
+        f"max_aggregate_notional_pct={payload.max_aggregate_notional_pct:.2%}, "
         f"max_daily_drawdown_pct={payload.max_daily_drawdown_pct:.0%}"
     )
     return {
