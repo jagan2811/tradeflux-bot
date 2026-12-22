@@ -1,7 +1,7 @@
 """
 The Goal Board's successful-trades tracker (/api/goal-board/trades): closed
-trades netting at least $1 after fees, counted from the tracker's start or
-the last Reset Account (whichever is later), out of 10,000.
+trades in profit after fees, counted from the tracker's start or
+the last Reset Account (whichever is later), out of 150,000.
 """
 import time
 from datetime import timedelta
@@ -68,13 +68,14 @@ def _position(net, fee=0.1, closed_ago_min=10, status=PositionStatus.CLOSED):
                     closed_at=now - timedelta(minutes=closed_ago_min) if status == PositionStatus.CLOSED else None)
 
 
-async def test_counts_trades_netting_a_dollar_after_fees_since_the_start(ledger):
+async def test_counts_profitable_trades_after_fees_since_the_start(ledger):
     await _set_since(ledger, 3600)
     baseline = await _get()
     ledger.add_all([
-        _position(1.00),                                       # exactly $1 net: counts
+        _position(0.01),                                       # any profit counts
         _position(2.50),                                       # counts
-        _position(0.99),                                       # just under: doesn't
+        _position(0.0),                                        # only covers its fee: doesn't
+        _position(-0.05, fee=0.1),                             # $0.05 gross, a loss after fees: doesn't
         _position(1.20, fee=0.5),                              # $1.70 gross - $0.50 fee = $1.20 net: counts
         _position(5.0, closed_ago_min=120),                    # before the start: doesn't
         _position(3.0, status=PositionStatus.OPEN),            # still open: doesn't
@@ -82,7 +83,7 @@ async def test_counts_trades_netting_a_dollar_after_fees_since_the_start(ledger)
     await ledger.commit()
     after = await _get()
     assert after["count"] - baseline["count"] == 3
-    assert after["target"] == GOAL_TRADES_TARGET == 10_000 and after["min_profit"] == 1.0
+    assert after["target"] == GOAL_TRADES_TARGET == 150_000
 
 
 async def test_a_reset_account_starts_the_count_over(ledger):

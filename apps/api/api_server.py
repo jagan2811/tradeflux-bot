@@ -550,18 +550,17 @@ async def get_goal_board_progress(session: AsyncSession = Depends(get_db_session
     achieved_days = await repo.list_achieved_goal_days()
     return {"achieved_days": achieved_days}
 
-# The Goal Board's trade tracker: closed trades netting at least this much
-# after fees, counted toward GOAL_TRADES_TARGET.
-GOAL_TRADE_MIN_PROFIT = 1.0
-GOAL_TRADES_TARGET = 10_000
+# The Goal Board's trade tracker: how many closed trades in profit after
+# fees to aim for.
+GOAL_TRADES_TARGET = 150_000
 _GOAL_TRADES_SINCE_KEY = "goal_trades_since"
 
 
 @app.get("/api/goal-board/trades")
 async def get_goal_board_trades(session: AsyncSession = Depends(get_db_session)):
     """
-    How many closed trades made at least GOAL_TRADE_MIN_PROFIT net of fees
-    (realized P&L minus commission), out of GOAL_TRADES_TARGET -- counted
+    How many closed trades made any profit net of fees (realized P&L minus
+    commission above zero), out of GOAL_TRADES_TARGET -- counted
     from when the tracker started (recorded on its first read) or the last
     Reset Account, whichever is later: a reset starts the count over.
     """
@@ -584,15 +583,15 @@ async def get_goal_board_trades(session: AsyncSession = Depends(get_db_session))
             SELECT closed_at, realized_pnl - COALESCE(commission_paid, 0) AS net
             FROM positions WHERE status = 'CLOSED'
         )
-        SELECT COUNT(*) FILTER (WHERE net >= :min) AS hit,
-               COUNT(*) FILTER (WHERE net >= :min AND closed_at >= :today) AS hit_today,
+        SELECT COUNT(*) FILTER (WHERE net > 0) AS hit,
+               COUNT(*) FILTER (WHERE net > 0 AND closed_at >= :today) AS hit_today,
                COUNT(*) AS closed,
-               MAX(closed_at) FILTER (WHERE net >= :min) AS last_hit
+               MAX(closed_at) FILTER (WHERE net > 0) AS last_hit
         FROM closed WHERE closed_at >= :since
-    """), {"min": GOAL_TRADE_MIN_PROFIT, "since": since,
+    """), {"since": since,
            "today": datetime(now.year, now.month, now.day)})).mappings().one()
     return {
-        "count": int(row["hit"] or 0), "target": GOAL_TRADES_TARGET, "min_profit": GOAL_TRADE_MIN_PROFIT,
+        "count": int(row["hit"] or 0), "target": GOAL_TRADES_TARGET,
         "today": int(row["hit_today"] or 0), "closed": int(row["closed"] or 0),
         "last_at": row["last_hit"].isoformat() + "Z" if row["last_hit"] else None,
         "since": since.isoformat() + "Z",
@@ -1645,6 +1644,7 @@ async def get_risk_limits(
         "max_concurrent_positions": int(rows["max_concurrent_positions"]) if "max_concurrent_positions" in rows else cfg.MAX_CONCURRENT_POSITIONS,
         "max_aggregate_notional_pct": float(rows["max_aggregate_notional_pct"]) if "max_aggregate_notional_pct" in rows else cfg.MAX_AGGREGATE_NOTIONAL_PCT,
         "max_daily_drawdown_pct": float(rows["max_daily_drawdown_pct"]) if "max_daily_drawdown_pct" in rows else cfg.MAX_DAILY_DRAWDOWN_PCT,
+        "reference_leverage": MAX_LEVERAGE,
     }
 
 @app.post("/api/settings/risk-limits", dependencies=[Depends(verify_api_key)])

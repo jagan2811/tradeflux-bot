@@ -118,6 +118,8 @@
         .theme-slate .text-slate-500, .theme-slate .text-slate-400 { color: var(--sl-muted); }
         .theme-slate .table-row { border-bottom-color: var(--sl-edge); }
         .theme-slate .table-row:hover { background: var(--sl-tint-strong); }
+        /* Solid, not a tint: rows scroll underneath it. */
+        .nx-sticky-head { background-color: var(--sl-card-strong); }
         /* Header sits on the canvas: no bar, pale pill buttons. */
         .theme-slate .nx-header { background: transparent !important; border-color: transparent !important; backdrop-filter: none; }
         .theme-slate .nx-header .status-badge { background: var(--sl-tint-strong) !important; border-color: transparent !important; border-radius: 999px; }
@@ -1031,7 +1033,7 @@
                                     <div>
                                         <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Leverage</label>
                                         <div className="relative">
-                                            <input type="number" min="1" max="20" step="1" value={form.leverage}
+                                            <input type="number" min="1" max="50" step="1" value={form.leverage}
                                                 onChange={e => setField('leverage', e.target.value)} className={inputCls + " pr-8"} />
                                             <span className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500">x</span>
                                         </div>
@@ -2053,7 +2055,7 @@
                             <div>
                                 <label className="block text-xs font-bold text-slate-700 dark:text-zinc-300 mb-1.5">Leverage</label>
                                 <div className="relative">
-                                    <input type="number" min="1" max="20" step="1" value={form.leverage}
+                                    <input type="number" min="1" max="50" step="1" value={form.leverage}
                                         onChange={e => setField('leverage', e.target.value)} className={inputCls + " pr-8"} />
                                     <span className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-500 dark:text-zinc-500">x</span>
                                 </div>
@@ -4868,7 +4870,7 @@
                             ) : (
                                 <div className="panel rounded-2xl overflow-x-auto">
                                     <table className="w-full min-w-[1000px]">
-                                        <thead className="sticky top-0 bg-slate-50/95 dark:bg-zinc-900/95 backdrop-blur z-10">
+                                        <thead className="nx-sticky-head sticky top-0 z-10">
                                             <tr className="border-b border-slate-200 dark:border-zinc-800">
                                                 <SortHeader as="th" label="Symbol" sortKey="symbol" className={th} {...tableSort} />
                                                 <SortHeader as="th" label="Notional" sortKey="size" align="right" className={th} {...tableSort} />
@@ -4976,7 +4978,9 @@
         // fillColor may be a solid color, a gradient string, or (for the
         // margin tank) a value recomputed every render from marginFillColor
         // so the fill's own hue carries how close it sits to the ceiling.
-        const LiquidTank = ({ value, min, max, step = 1, height = 160, width = 52, fillColor, glowColor, onChange, onCommit, disabled, ariaLabel }) => {
+        // The wave is an SVG path, which can't take a CSS gradient (it draws
+        // black), so a gradient fillColor needs its own solid waveColor.
+        const LiquidTank = ({ value, min, max, step = 1, height = 160, width = 52, fillColor, waveColor = fillColor, glowColor, onChange, onCommit, disabled, ariaLabel }) => {
             const trackRef = useRef(null);
             const pct = Math.max(0, Math.min(1, (value - min) / (max - min)));
 
@@ -5045,7 +5049,7 @@
                 >
                     <div className="tank-fill" style={{ height: `${pct * 100}%`, background: fillColor, boxShadow: `0 0 10px ${glowColor}` }}>
                         <svg className="tank-wave-svg" viewBox="0 0 100 16" preserveAspectRatio="none">
-                            <path d="M0 8 C 8 2, 17 2, 25 8 S 42 14, 50 8 S 67 2, 75 8 S 92 14, 100 8 L100 16 L0 16 Z" fill={fillColor}></path>
+                            <path d="M0 8 C 8 2, 17 2, 25 8 S 42 14, 50 8 S 67 2, 75 8 S 92 14, 100 8 L100 16 L0 16 Z" fill={waveColor}></path>
                         </svg>
                     </div>
                 </div>
@@ -5596,6 +5600,8 @@
             const [savedDynamicSizing, setSavedDynamicSizing] = useState(false);
             const [dynamicSizingPreview, setDynamicSizingPreview] = useState(null);
             const [isDynamicSizingLoading, setIsDynamicSizingLoading] = useState(true);
+            // MAX_LEVERAGE on the server; one from before it was sent uses 20.
+            const [referenceLeverage, setReferenceLeverage] = useState(20);
             const [isDynamicSizingSaving, setIsDynamicSizingSaving] = useState(false);
 
             useEffect(() => {
@@ -5635,6 +5641,7 @@
                             const drawdownPct = Math.max(1, Math.min(30, Math.round(data.max_daily_drawdown_pct * 100)));
                             setKillSwitchPct(drawdownPct);
                             setSavedKillSwitchPct(drawdownPct);
+                            if (data.reference_leverage) setReferenceLeverage(data.reference_leverage);
                         }
                     } catch (err) {
                         console.error("Risk limits API error:", err);
@@ -5900,19 +5907,20 @@
                     <div className="panel rounded-xl p-5 space-y-5">
                         <h2 className="text-sm font-bold text-slate-900 dark:text-white border-b border-slate-200 dark:border-zinc-800 pb-3">Position &amp; Margin Limits</h2>
 
-                        <div className="grid grid-cols-3 gap-4">
+                        <div className="grid grid-cols-3 gap-2 sm:gap-4">
                             <div className="flex flex-col items-center gap-3">
                                 <div className="text-center">
-                                    <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300">Max Concurrent Trades</h3>
+                                    <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300 flex items-center justify-center min-h-[3rem] sm:min-h-[2rem]">Max Concurrent Trades</h3>
                                     <span className="block text-2xl font-black text-blue-600 dark:text-blue-400 number mt-1">{isRiskLimitsLoading ? '...' : maxTrades}</span>
                                 </div>
-                                <div className="flex items-stretch gap-2">
-                                    <div className="flex flex-col justify-between text-[10px] text-slate-400 dark:text-zinc-500 font-mono py-0.5">
+                                <div className="flex items-stretch gap-1 sm:gap-2">
+                                    <div className="w-8 shrink-0 text-right flex flex-col justify-between text-[10px] text-slate-400 dark:text-zinc-500 font-mono py-0.5">
                                         <span>100</span><span>50</span><span>1</span>
                                     </div>
                                     <LiquidTank
                                         value={maxTrades} min={1} max={100} height={150} width={48}
                                         fillColor="linear-gradient(180deg, rgba(37,99,235,.55), rgba(37,99,235,.92))"
+                                        waveColor="rgba(37,99,235,.55)"
                                         glowColor="rgba(37,99,235,.4)"
                                         disabled={isRiskLimitsLoading || isRiskLimitsSaving}
                                         ariaLabel="Max concurrent trades"
@@ -5925,11 +5933,11 @@
 
                             <div className="flex flex-col items-center gap-3">
                                 <div className="text-center">
-                                    <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300">Max Margin Utilization</h3>
+                                    <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300 flex items-center justify-center min-h-[3rem] sm:min-h-[2rem]">Max Margin Utilization</h3>
                                     <span className="block text-2xl font-black number mt-1" style={{ color: isRiskLimitsLoading ? undefined : marginFillColor(((maxMarginPct - 0.25) / 29.75) * 100) }}>{isRiskLimitsLoading ? '...' : `${maxMarginPct}%`}</span>
                                 </div>
-                                <div className="flex items-stretch gap-2">
-                                    <div className="flex flex-col justify-between text-[10px] text-slate-400 dark:text-zinc-500 font-mono py-0.5">
+                                <div className="flex items-stretch gap-1 sm:gap-2">
+                                    <div className="w-8 shrink-0 text-right flex flex-col justify-between text-[10px] text-slate-400 dark:text-zinc-500 font-mono py-0.5">
                                         <span>30%</span><span>15%</span><span>0.25%</span>
                                     </div>
                                     <LiquidTank
@@ -5942,16 +5950,16 @@
                                         onCommit={(v) => saveRiskLimits(maxTrades, v, killSwitchPct)}
                                     />
                                 </div>
-                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 text-center">Caps the total size of all open positions at this % of your equity × 20 (the maximum leverage), whatever each bot's own leverage. At 10% that's 2× your equity. Drag, or click it and use the arrow keys for 0.25% steps. Green = safe, red = maxed out.</p>
+                                <p className="text-[11px] text-slate-500 dark:text-zinc-500 text-center">Caps the total size of all open positions at this % of your equity × {referenceLeverage} (the maximum leverage), whatever each bot's own leverage. At {maxMarginPct}% that's {+(maxMarginPct * referenceLeverage / 100).toFixed(2)}× your equity. Drag, or click it and use the arrow keys for 0.25% steps. Green = safe, red = maxed out.</p>
                             </div>
 
                             <div className="flex flex-col items-center gap-3">
                                 <div className="text-center">
-                                    <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300">Max Daily Drawdown</h3>
+                                    <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300 flex items-center justify-center min-h-[3rem] sm:min-h-[2rem]">Max Daily Drawdown</h3>
                                     <span className="block text-2xl font-black number mt-1" style={{ color: isRiskLimitsLoading ? undefined : marginFillColor(((killSwitchPct - 1) / 29) * 100) }}>{isRiskLimitsLoading ? '...' : `${killSwitchPct}%`}</span>
                                 </div>
-                                <div className="flex items-stretch gap-2">
-                                    <div className="flex flex-col justify-between text-[10px] text-slate-400 dark:text-zinc-500 font-mono py-0.5">
+                                <div className="flex items-stretch gap-1 sm:gap-2">
+                                    <div className="w-8 shrink-0 text-right flex flex-col justify-between text-[10px] text-slate-400 dark:text-zinc-500 font-mono py-0.5">
                                         <span>30%</span><span>15%</span><span>1%</span>
                                     </div>
                                     <LiquidTank
@@ -7029,8 +7037,8 @@
             if (c.stop_loss_mode === 'off') w.push(c.daily_drawdown_enabled
                 ? 'No stop-loss: losing positions stay open until the daily drawdown limit closes them.'
                 : 'No stop-loss and no drawdown protection: a losing position is only closed by its take-profit or liquidation.');
-            if (c.leverage > 20) w.push(`Leverage ${c.leverage}x is above the live bots' 20x cap: a ${(100 / c.leverage).toFixed(1)}% move against a position wipes its margin.`);
-            const exposure = c.max_aggregate_notional_pct * (c.reference_leverage || 20) * 100;
+            if (c.leverage > 50) w.push(`Leverage ${c.leverage}x is above the live bots' 50x cap: a ${(100 / c.leverage).toFixed(1)}% move against a position wipes its margin.`);
+            const exposure = c.max_aggregate_notional_pct * (c.reference_leverage || 50) * 100;
             if (exposure > 100) w.push(`Positions together can reach ${exposure.toFixed(0)}% of equity.`);
             if (c.sizing_mode === 'fixed_notional' && c.sizing_value * c.max_concurrent_positions > c.initial_equity * 2)
                 w.push(`Up to ${fmtUsdPlain(c.sizing_value * c.max_concurrent_positions)} in positions at once on ${fmtUsdPlain(c.initial_equity)}.`);
@@ -7493,7 +7501,7 @@
                                     </div>
                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
                                         <BtField label="Margin budget" htmlFor="bt-budget"
-                                                 hint={`Positions together up to ${(c.max_aggregate_notional_pct * (c.reference_leverage || 20) * 100).toFixed(0)}% of equity (budget × 20x, as live)`}>
+                                                 hint={`Positions together up to ${(c.max_aggregate_notional_pct * (c.reference_leverage || 50) * 100).toFixed(0)}% of equity (budget × ${c.reference_leverage || 50}x)`}>
                                             <BtNumber id="bt-budget" suffix="% of equity" value={+(c.max_aggregate_notional_pct * 100).toFixed(3)} step={0.5} min={0.1}
                                                       onChange={v => setC({ max_aggregate_notional_pct: v == null ? null : v / 100 })} />
                                         </BtField>
@@ -12550,12 +12558,12 @@
             );
         };
 
-        // --- GOAL BOARD (150-day compounding profit-target tracker) ---
+        // --- GOAL BOARD (100-day compounding profit-target tracker) ---
         // Target amounts are pure math (starting capital compounding at a
         // fixed daily rate), computed here rather than fetched -- only
         // which days the user has marked achieved lives on the backend
         // (global, not per-browser, same as notes/watchlist_symbols).
-        const _GOAL_BOARD_DAYS = 60;
+        const _GOAL_BOARD_DAYS = 100; // the API accepts up to _GOAL_BOARD_MAX_DAY (150)
         // Starting Total Margin (day 1). User-set on the Goal Board and saved
         // to this browser (GOAL_BOARD_START_CAPITAL_STORAGE_KEY), like the
         // daily % below; this is only the first-visit default.
@@ -12563,29 +12571,88 @@
         const _GOAL_BOARD_START_CAPITAL_MIN = 10;
         const _GOAL_BOARD_START_CAPITAL_MAX = 10000000;
         const GOAL_BOARD_START_CAPITAL_STORAGE_KEY = 'nxs_goal_board_start_capital';
-        // One rate drives both columns: at `pct` daily profit, trading
-        // `pct` of the day's Total Margin as Margin Used is exactly what
-        // grows Total Margin by `pct` the next day (e.g. day 1: $1,000
-        // margin, $100 (10%) used/profited -> day 2: $1,000+$100=$1,100)
-        // -- Margin Used isn't a separate display cut of an independently-
-        // fixed compounding schedule, it IS the schedule's daily gain.
-        // User-adjustable via the Goal Board's own slider (see
-        // GOAL_BOARD_MARGIN_PCT_STORAGE_KEY below); this is only the
-        // fallback for a first-ever visit.
+        // Sized like the bot's Dynamic Position Sizing: margin per trade =
+        // day's starting balance x Max Margin Utilization / trades open at once.
+        // Daily growth = that margin % x Target ROI % x successful trades,
+        // matching Goal Hunter: its target_roi_pct is profit on the trade's
+        // margin, after taker fees (funding isn't included). Leverage doesn't
+        // change that profit; it sets the trade size and how far the price
+        // must move to earn it (_goalBoardMoveNeeded). Every trade in a day is
+        // sized from that day's starting total, as the bot does.
         const _GOAL_BOARD_DEFAULT_MARGIN_USED_PCT = 0.10;
         const GOAL_BOARD_MARGIN_PCT_STORAGE_KEY = 'nxs_goal_board_margin_pct';
-        const _computeGoalBoardRows = (marginUsedPct, startCapital) => Array.from({ length: _GOAL_BOARD_DAYS }, (_, i) => {
-            const day = i + 1;
-            // Both columns round independently from the exact (unrounded)
-            // compounding value, rather than chaining off the already-
-            // rounded target -- otherwise margin used can drift by $1 on
-            // days where the target's own rounding tips it over a .5 edge.
-            const exact = startCapital * Math.pow(1 + marginUsedPct, day - 1);
-            const target = Math.round(exact);
-            const marginUsed = Math.round(exact * marginUsedPct);
-            return { day, target, marginUsed };
-        });
-        // Red (day 1) -> green (day 150) -- interpolated in HSL (not RGB)
+        const _GOAL_BOARD_DEFAULT_SLOTS = 50;
+        const _GOAL_BOARD_SLOTS_MAX = 100; // Max Concurrent Trades' own limit
+        const GOAL_BOARD_SLOTS_STORAGE_KEY = 'nxs_goal_board_open_trades';
+        const _GOAL_BOARD_DEFAULT_LEVERAGE = 10;
+        const _GOAL_BOARD_LEVERAGE_MAX = 125;
+        const GOAL_BOARD_LEVERAGE_STORAGE_KEY = 'nxs_goal_board_leverage';
+        const _GOAL_BOARD_DEFAULT_ROI_PCT = 10; // same as the bot's target_roi_pct default
+        const _GOAL_BOARD_ROI_PCT_MAX = 1000;
+        const GOAL_BOARD_ROI_PCT_STORAGE_KEY = 'nxs_goal_board_roi_pct';
+        const _GOAL_BOARD_DEFAULT_TRADES = 10;
+        const _GOAL_BOARD_TRADES_MAX = 10000;
+        const GOAL_BOARD_TRADES_STORAGE_KEY = 'nxs_goal_board_trades_per_day';
+        // ROUND_TRIP_TAKER_FEE_PCT in core/config/settings.py.
+        const _GOAL_BOARD_ROUND_TRIP_FEE_PCT = 0.08;
+        const _goalBoardMoveNeeded = (roiPct, leverage) => roiPct / leverage + _GOAL_BOARD_ROUND_TRIP_FEE_PCT;
+        // Growth is capped at doubling daily; past that the totals are
+        // meaningless and too long to display.
+        const _GOAL_BOARD_MAX_DAILY_GROWTH = 1;
+        const _goalBoardRawGrowth = (marginUsedPct, slots, roiPct, trades) => Number((marginUsedPct / slots * roiPct * trades / 100).toFixed(12));
+        const _computeGoalBoardRows = (marginUsedPct, slots, startCapital, leverage, roiPct, trades) => {
+            const growth = Math.min(_GOAL_BOARD_MAX_DAILY_GROWTH, _goalBoardRawGrowth(marginUsedPct, slots, roiPct, trades));
+            return Array.from({ length: _GOAL_BOARD_DAYS }, (_, i) => {
+                const start = startCapital * Math.pow(1 + growth, i);
+                const margin = start * marginUsedPct / slots;
+                // `target` is the balance at the end of the day.
+                return { day: i + 1, start, margin, tradeSize: margin * leverage, profit: start * growth, target: start * (1 + growth) };
+            });
+        };
+        // Cents below $10,000 (tenths of a cent below $1), whole dollars above.
+        const _fmtGoalUsd = (v) => {
+            const digits = v < 1 ? 3 : v < 10000 ? 2 : 0;
+            return '$' + v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+        };
+        // A number box saved to this browser. `draft` is the text being typed;
+        // `value` stays at the last valid number until the text is valid.
+        const useStoredNumber = (storageKey, fallback, min, max, wholeNumber = false) => {
+            const valid = (v) => Number.isFinite(v) && v >= min && v <= max && (!wholeNumber || Number.isInteger(v));
+            const [value, setValue] = useState(() => {
+                try {
+                    const parsed = parseFloat(localStorage.getItem(storageKey));
+                    return valid(parsed) ? parsed : fallback;
+                } catch (e) { return fallback; }
+            });
+            const [draft, setDraftText] = useState(() => String(value));
+            const invalid = !valid(parseFloat(draft));
+            const setDraft = (text) => {
+                setDraftText(text);
+                const parsed = parseFloat(text);
+                if (!valid(parsed)) return;
+                setValue(parsed);
+                try { localStorage.setItem(storageKey, String(parsed)); }
+                catch (e) { console.warn('localStorage unavailable — this setting will not persist across reloads.', e); }
+            };
+            const restore = () => { if (invalid) setDraftText(String(value)); };
+            return { value, draft, setDraft, invalid, restore, min, max, wholeNumber };
+        };
+        const GoalNumberField = ({ id, label, field }) => (
+            <div className="mt-4">
+                <div className="flex items-center justify-between gap-4">
+                    <label htmlFor={id} className="text-[11px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider">{label}</label>
+                    <input
+                        id={id} type="number" inputMode="decimal" min={field.min} max={field.max} step={field.wholeNumber ? 1 : 'any'}
+                        value={field.draft}
+                        onChange={(e) => field.setDraft(e.target.value)}
+                        onBlur={field.restore}
+                        className={`w-32 px-2.5 py-1 rounded-lg text-sm font-black text-right number bg-white dark:bg-zinc-900 text-slate-900 dark:text-white border ${field.invalid ? 'border-red-500' : 'border-slate-200 dark:border-zinc-700'} focus:outline-none focus:border-emerald-500`}
+                    />
+                </div>
+                {field.invalid && <p className="text-[11px] text-red-500 mt-1.5 text-right">Enter {field.wholeNumber ? 'a whole number from ' : ''}{field.min} to {field.max}.</p>}
+            </div>
+        );
+        // Red (day 1) -> green (last day) -- interpolated in HSL (not RGB)
         // so the sweep passes through orange/yellow rather than a muddy
         // brown, and lands exactly on Tailwind's red-500/emerald-500 at
         // the two ends. `alpha` lets callers get either the solid color
@@ -12615,9 +12682,8 @@
         // Cross also assumes this is the ONLY open cross position -- with
         // others open, they share the same balance and the real distance
         // is smaller than this shows.
-        const LiquidationRiskCalculator = ({ totalMargin, marginUsedPct }) => {
+        const LiquidationRiskCalculator = ({ totalMargin, marginUsedPct, leverage, setLeverage }) => {
             const [entryPrice, setEntryPrice] = useState('0.2000');
-            const [leverage, setLeverage] = useState('10');
             const [side, setSide] = useState('LONG');
             const [mode, setMode] = useState('CROSS');
 
@@ -12722,7 +12788,7 @@
         const TabGoalBoard = ({ showToast }) => {
             const [achievedDays, setAchievedDays] = useState(new Set());
             const [isLoading, setIsLoading] = useState(true);
-            // Closed trades netting at least $1 after fees, toward 10,000
+            // Closed trades in profit after fees, toward 150,000
             // (/api/goal-board/trades -- survives Reset Account).
             const [goalTrades, setGoalTrades] = useState(null);
             const [pendingDay, setPendingDay] = useState(null);
@@ -12762,11 +12828,24 @@
                 catch (e) { console.warn('localStorage unavailable — starting margin will not persist across reloads.', e); }
             };
             const fmtStartCapital = startCapital.toLocaleString('en-US', { maximumFractionDigits: 2 });
-            const goalBoardRows = _computeGoalBoardRows(marginUsedPct, startCapital);
+            // Leverage is shared with the Liquidation Risk Calculator.
+            const leverageField = useStoredNumber(GOAL_BOARD_LEVERAGE_STORAGE_KEY, _GOAL_BOARD_DEFAULT_LEVERAGE, 1, _GOAL_BOARD_LEVERAGE_MAX);
+            const roiField = useStoredNumber(GOAL_BOARD_ROI_PCT_STORAGE_KEY, _GOAL_BOARD_DEFAULT_ROI_PCT, 0.1, _GOAL_BOARD_ROI_PCT_MAX);
+            const tradesField = useStoredNumber(GOAL_BOARD_TRADES_STORAGE_KEY, _GOAL_BOARD_DEFAULT_TRADES, 1, _GOAL_BOARD_TRADES_MAX, true);
+            const slotsField = useStoredNumber(GOAL_BOARD_SLOTS_STORAGE_KEY, _GOAL_BOARD_DEFAULT_SLOTS, 1, _GOAL_BOARD_SLOTS_MAX, true);
+            const goalBoardRows = _computeGoalBoardRows(marginUsedPct, slotsField.value, startCapital, leverageField.value, roiField.value, tradesField.value);
+            const rawGrowth = _goalBoardRawGrowth(marginUsedPct, slotsField.value, roiField.value, tradesField.value);
+            const growthCapped = rawGrowth > _GOAL_BOARD_MAX_DAILY_GROWTH;
+            const fmtGrowth = Number((Math.min(_GOAL_BOARD_MAX_DAILY_GROWTH, rawGrowth) * 100).toFixed(3));
+            const marginPerTrade = startCapital * marginUsedPct / slotsField.value;
+            const profitPerTrade = marginPerTrade * roiField.value / 100;
             const goalSort = useTableSort(goalBoardRows, {
                 day:    { get: r => r.day },
                 target: { get: r => r.target },
-                margin: { get: r => r.marginUsed },
+                start:  { get: r => r.start },
+                margin: { get: r => r.margin },
+                size:   { get: r => r.tradeSize },
+                profit: { get: r => r.profit },
                 done:   { get: r => achievedDays.has(r.day) ? 1 : 0 },
             });
             // Day currently showing the "unmark as achieved?" confirm strip
@@ -12851,14 +12930,14 @@
             const progressPct = Math.round((achievedCount / _GOAL_BOARD_DAYS) * 100);
             const finalRow = goalBoardRows[goalBoardRows.length - 1];
             // Dollar progress toward the final target, not day count --
-            // compounding means the two diverge sharply (e.g. day 26/60 is
-            // 43% of the days but only ~4% of the dollar target), so this
+            // compounding means the two diverge sharply (e.g. day 43/100 is
+            // 43% of the days but only ~0.4% of the dollar target at 10% a day), so this
             // bar carries information the Progress card's day count doesn't.
             const latestAchievedTarget = achievedCount > 0
                 ? Math.max(...goalBoardRows.filter(r => achievedDays.has(r.day)).map(r => r.target))
                 : 0;
-            // Kept as a float, not rounded -- with 60 days of 10% daily
-            // compounding, day 3's target is genuinely only ~0.4% of the
+            // Kept as a float, not rounded -- with 100 days of 10% daily
+            // compounding, day 3's target is genuinely only ~0.01% of the
             // final one, and Math.round would flatten weeks of real
             // progress to a static "0%". The bar width gets a small
             // minimum floor once any day is achieved, since a sub-1%-wide
@@ -12876,7 +12955,7 @@
             return (
                 <div className="space-y-6 pb-5">
                     <p className="text-sm text-slate-500 dark:text-zinc-400 -mt-2">
-                        {_GOAL_BOARD_DAYS}-day compounding profit target, {Number((marginUsedPct * 100).toFixed(2))}%/day from ${fmtStartCapital} — mark a day once you've hit its target.
+                        {_GOAL_BOARD_DAYS}-day compounding profit target, {fmtGrowth}%/day from ${fmtStartCapital} — mark a day once you've hit its target.
                     </p>
 
                     <div className="panel p-5 rounded-2xl">
@@ -12901,7 +12980,7 @@
                                 : 'Day 1\'s Total Margin. Press Enter or click away to apply.'}
                         </p>
                         <div className="flex items-center justify-between mb-1.5">
-                            <label className="text-[11px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider">Daily Profit % (Margin Used)</label>
+                            <label className="text-[11px] font-bold text-slate-500 dark:text-zinc-500 uppercase tracking-wider">Max Margin Utilization (All Open Trades)</label>
                             <span className="text-sm font-black text-slate-900 dark:text-white number">{Number((marginUsedPct * 100).toFixed(2))}%</span>
                         </div>
                         <input
@@ -12910,12 +12989,22 @@
                             onChange={(e) => setMarginUsedPct(Math.round(parseFloat(e.target.value) * 4) / 400)}
                             className="w-full h-1.5 rounded-full accent-emerald-500 cursor-pointer"
                         />
+                        <GoalNumberField id="goal-slots" label="Trades Open At Once" field={slotsField} />
+                        <GoalNumberField id="goal-leverage" label="Leverage (x)" field={leverageField} />
+                        <GoalNumberField id="goal-roi" label="Target ROI % Per Trade (On Margin)" field={roiField} />
+                        <GoalNumberField id="goal-trades" label="Successful Trades Per Day" field={tradesField} />
+                        <p className="text-sm font-bold text-slate-900 dark:text-white number mt-4">
+                            {_fmtGoalUsd(marginPerTrade)} margin × {roiField.value}% ROI = {_fmtGoalUsd(profitPerTrade)} per win × {tradesField.value} {tradesField.value === 1 ? 'trade' : 'trades'} = {_fmtGoalUsd(goalBoardRows[0].profit)} on day 1 ({fmtGrowth}% a day{growthCapped ? ', capped' : ''})
+                        </p>
                         <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1.5">
-                            This is the compounding rate itself: Total Margin ($) grows by this % every day, and Margin Used ($) is that same % of it — recomputes all 60 rows. Both settings are saved to this browser only.
+                            Margin per trade is {Number((marginUsedPct * 100).toFixed(2))}% of your balance shared by {slotsField.value} open {slotsField.value === 1 ? 'trade' : 'trades'}, as the bot does it. At {leverageField.value}x each trade is {_fmtGoalUsd(marginPerTrade * leverageField.value)}. At {leverageField.value}x the price must move about {Number(_goalBoardMoveNeeded(roiField.value, leverageField.value).toFixed(2))}% your way per trade, including {_GOAL_BOARD_ROUND_TRIP_FEE_PCT}% for fees.
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1.5">
+                            Counts winning trades only: losing trades and funding aren't subtracted. Settings are saved to this browser only.
                         </p>
                     </div>
 
-                    <LiquidationRiskCalculator totalMargin={startCapital} marginUsedPct={marginUsedPct} />
+                    <LiquidationRiskCalculator totalMargin={startCapital} marginUsedPct={marginUsedPct} leverage={leverageField.draft} setLeverage={leverageField.setDraft} />
 
                     {(() => {
                         const g = goalTrades;
@@ -12926,11 +13015,11 @@
                                 <div className="flex items-start justify-between gap-4">
                                     <div className="min-w-0">
                                         <p className="text-[11px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider font-bold mb-1">
-                                            Successful trades · at least ${g ? g.min_profit.toFixed(0) : '1'} profit each
+                                            Successful trades · profitable after fees
                                         </p>
                                         <p className="text-3xl font-black text-slate-900 dark:text-white number">
                                             {g ? g.count.toLocaleString('en-US') : '—'}
-                                            <span className="text-lg font-bold text-slate-400 dark:text-zinc-500"> / {g ? g.target.toLocaleString('en-US') : '10,000'}</span>
+                                            <span className="text-lg font-bold text-slate-400 dark:text-zinc-500"> / {g ? g.target.toLocaleString('en-US') : '150,000'}</span>
                                         </p>
                                     </div>
                                     <div className="text-right shrink-0">
@@ -12942,8 +13031,8 @@
                                     <div className="h-full bg-emerald-500 rounded-full transition-all duration-300" style={{ width: `${g && g.count > 0 ? Math.max(pct, 0.75) : 0}%` }}></div>
                                 </div>
                                 <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-2">
-                                    {g ? <>Closed trades netting ${g.min_profit.toFixed(0)}+ after fees, counted since {new Date(g.since).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}
-                                        {g.closed > 0 ? ` · ${g.count} of ${g.closed} closed trades qualified` : ''}
+                                    {g ? <>Closed trades that made a profit after fees, counted since {new Date(g.since).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}
+                                        {g.closed > 0 ? ` · ${g.count} of ${g.closed} closed trades were profitable` : ''}
                                         {g.last_at ? ` · last ${new Date(g.last_at).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false })}` : ''}.
                                         {' '}Starts over at each Reset Account.</> : 'Loading…'}
                                 </p>
@@ -12961,12 +13050,12 @@
                         </div>
                         <div className="panel p-5 rounded-2xl">
                             <p className="text-[11px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider font-bold mb-1">Next Target</p>
-                            <p className="text-2xl font-black text-slate-900 dark:text-white">{nextDay ? `$${nextDay.target.toLocaleString('en-US')}` : '🎉 Done'}</p>
+                            <p className="text-2xl font-black text-slate-900 dark:text-white">{nextDay ? _fmtGoalUsd(nextDay.target) : '🎉 Done'}</p>
                             <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">{nextDay ? `Day ${nextDay.day}` : `All ${_GOAL_BOARD_DAYS} days achieved`}</p>
                         </div>
                         <div className="panel p-5 rounded-2xl">
                             <p className="text-[11px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider font-bold mb-1">Final Target</p>
-                            <p className="text-2xl font-black text-emerald-600 dark:text-emerald-400">${finalRow.target.toLocaleString('en-US')}</p>
+                            <p className="text-2xl font-black text-emerald-600 dark:text-emerald-400">{_fmtGoalUsd(finalRow.target)}</p>
                             <p className="text-[11px] text-slate-500 dark:text-zinc-500 mt-1">Day {_GOAL_BOARD_DAYS}</p>
                             <div className="w-full h-1.5 bg-slate-100 dark:bg-zinc-800 rounded-full mt-3 overflow-hidden">
                                 <div className="h-full bg-emerald-500 rounded-full transition-all duration-300" style={{ width: `${dollarProgressBarPct}%` }}></div>
@@ -12981,24 +13070,27 @@
                         ) : (
                             <div className="max-h-[70vh] overflow-y-auto no-scrollbar">
                                 <table className="w-full text-sm border-collapse">
-                                    <thead className="sticky top-0 bg-slate-50 dark:bg-zinc-900 z-10">
+                                    <thead className="nx-sticky-head sticky top-0 z-10">
                                         <tr>
-                                            <SortHeader as="th" label="Day" sortKey="day" align="center" className="w-16 py-3 px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
-                                            <SortHeader as="th" label="Total Margin ($)" sortKey="target" align="right" className="py-3 px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
-                                            <SortHeader as="th" label="Margin Used ($)" sortKey="margin" align="right" className="py-3 px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
-                                            <SortHeader as="th" label="Done" sortKey="done" align="center" className="w-16 py-3 px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
+                                            <SortHeader as="th" label="Day" sortKey="day" align="center" className="w-16 py-3 px-2 sm:px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
+                                            <SortHeader as="th" label="Balance At Start" sortKey="start" align="right" className="hidden sm:table-cell py-3 px-2 sm:px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
+                                            <SortHeader as="th" label="Margin Per Trade" sortKey="margin" align="right" className="hidden sm:table-cell py-3 px-2 sm:px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
+                                            <SortHeader as="th" label="Trade Size" sortKey="size" align="right" className="hidden sm:table-cell py-3 px-2 sm:px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
+                                            <SortHeader as="th" label="Day's Profit" sortKey="profit" align="right" className="py-3 px-2 sm:px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
+                                            <SortHeader as="th" label="Target Balance" sortKey="target" align="right" className="py-3 px-2 sm:px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
+                                            <SortHeader as="th" label="Done" sortKey="done" align="center" className="w-16 py-3 px-2 sm:px-4 text-[11px] font-bold text-slate-500 dark:text-zinc-400 uppercase tracking-wider border-b border-slate-200 dark:border-zinc-800" {...goalSort} />
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {goalSort.sorted.map(({ day, target, marginUsed }) => {
+                                        {goalSort.sorted.map(({ day, start, target, margin, tradeSize, profit }) => {
                                             const achieved = achievedDays.has(day);
                                             const color = _goalDayColor(day);
 
                                             if (achieved && pendingUncheckDay === day) {
                                                 return (
                                                     <tr key={day} className="border-b border-slate-100 dark:border-zinc-800/60 bg-amber-50 dark:bg-amber-500/10">
-                                                        <td className="py-2 px-4 text-center font-bold text-slate-700 dark:text-zinc-300 number">{day}</td>
-                                                        <td colSpan={3} className="py-2 px-4">
+                                                        <td className="py-2 px-2 sm:px-4 text-center font-bold text-slate-700 dark:text-zinc-300 number">{day}</td>
+                                                        <td colSpan={6} className="py-2 px-2 sm:px-4">
                                                             <div className="flex items-center justify-end gap-2">
                                                                 <span className="text-[11px] font-bold text-amber-700 dark:text-amber-400 mr-auto">Unmark day {day} as achieved?</span>
                                                                 <button onClick={cancelUncheck}
@@ -13021,16 +13113,25 @@
                                                     className={`cursor-pointer transition-colors border-b border-slate-100 dark:border-zinc-800/60 ${!achieved ? 'hover:bg-slate-50 dark:hover:bg-zinc-900/50' : ''} ${pendingDay === day ? 'opacity-50' : ''}`}
                                                     style={achieved ? { backgroundColor: _goalDayColor(day, 0.16) } : undefined}
                                                 >
-                                                    <td className="py-2 px-4 text-center font-bold text-slate-700 dark:text-zinc-300 number">{day}</td>
-                                                    <td className={`py-2 px-4 text-right font-bold number ${achieved ? 'line-through decoration-2' : 'text-slate-900 dark:text-white'}`}
+                                                    <td className="py-2 px-2 sm:px-4 text-center font-bold text-slate-700 dark:text-zinc-300 number">{day}</td>
+                                                    <td className={`hidden sm:table-cell py-2 px-2 sm:px-4 text-right font-bold number ${achieved ? 'line-through decoration-2 text-slate-400 dark:text-zinc-500' : 'text-slate-500 dark:text-zinc-400'}`}>
+                                                        {_fmtGoalUsd(start)}
+                                                    </td>
+                                                    <td className={`hidden sm:table-cell py-2 px-2 sm:px-4 text-right font-bold number ${achieved ? 'line-through decoration-2 text-slate-400 dark:text-zinc-500' : 'text-slate-500 dark:text-zinc-400'}`}>
+                                                        {_fmtGoalUsd(margin)}
+                                                    </td>
+                                                    <td className={`hidden sm:table-cell py-2 px-2 sm:px-4 text-right font-bold number ${achieved ? 'line-through decoration-2 text-slate-400 dark:text-zinc-500' : 'text-slate-500 dark:text-zinc-400'}`}>
+                                                        {_fmtGoalUsd(tradeSize)}
+                                                    </td>
+                                                    <td className={`py-2 px-2 sm:px-4 text-right font-bold number ${achieved ? 'line-through decoration-2 text-slate-400 dark:text-zinc-500' : 'text-slate-500 dark:text-zinc-400'}`}>
+                                                        {_fmtGoalUsd(profit)}
+                                                    </td>
+                                                    <td className={`py-2 px-2 sm:px-4 text-right font-bold number ${achieved ? 'line-through decoration-2' : 'text-slate-900 dark:text-white'}`}
                                                         style={achieved ? { color } : undefined}
                                                     >
-                                                        ${target.toLocaleString('en-US')}
+                                                        {_fmtGoalUsd(target)}
                                                     </td>
-                                                    <td className={`py-2 px-4 text-right font-bold number ${achieved ? 'line-through decoration-2 text-slate-400 dark:text-zinc-500' : 'text-slate-500 dark:text-zinc-400'}`}>
-                                                        ${marginUsed.toLocaleString('en-US')}
-                                                    </td>
-                                                    <td className="py-2 px-4 text-center">
+                                                    <td className="py-2 px-2 sm:px-4 text-center">
                                                         <span className={`inline-flex w-5 h-5 rounded-md border items-center justify-center transition-colors ${!achieved ? 'border-slate-300 dark:border-zinc-600' : ''}`}
                                                             style={achieved ? { backgroundColor: color, borderColor: color } : undefined}
                                                         >
