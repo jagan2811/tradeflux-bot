@@ -57,7 +57,7 @@ import pandas as pd
 from backtest.data import MINUTE_MS, TIMEFRAMES, BarView, MinuteGrid, resample
 from backtest.goal_hunter_signals import GoalHunterParams, Signals
 from backtest.strategies import Candidate, make_source
-from core.config.settings import MAX_LEVERAGE
+from core.config.settings import MAX_LEVERAGE, PER_ORDER_REFERENCE_LEVERAGE
 from risk.position_rules import (
     STRATEGY_CAPITAL_ENVELOPE_PCT,
     compute_dynamic_investment_amount,
@@ -571,6 +571,8 @@ def simulate(
         cands = source.candidates(r, bar_at_row.get(r), flat)
         if cands and monitor_up and not entries_stopped_today:
             capacity = day_start * config.reference_leverage
+            per_order_cap = (day_start * min(config.reference_leverage, PER_ORDER_REFERENCE_LEVERAGE)
+                             * config.max_notional_per_order_pct)
             # Resting limit entries hold their slot, notional and margin.
             used_margin = sum(p.margin for p in open_pos.values()) + sum(o.margin for o in pending.values())
             pending_notional = sum(o.notional for o in pending.values())
@@ -603,7 +605,7 @@ def simulate(
                 notional = _position_notional(config, day_start, equity, used_margin, fill, sl)
                 if notional is None or notional <= 0:
                     continue
-                if notional > capacity * config.max_notional_per_order_pct:
+                if notional > per_order_cap:
                     continue
                 if notional_now(r) + pending_notional + notional > capacity * config.max_aggregate_notional_pct:
                     continue

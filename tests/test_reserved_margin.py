@@ -86,7 +86,7 @@ def test_at_least_one_trade_and_split_bounds():
 
 def _limits(share=1.0):
     limits = RiskEngine(max_notional_per_order_pct=1e6, max_concurrent_positions=50,
-                        max_aggregate_notional_pct=0.05, max_daily_drawdown_pct=1e6)
+                        max_aggregate_notional_pct=0.02, max_daily_drawdown_pct=1e6)
     limits.reserve_share = share
     return limits
 
@@ -100,7 +100,7 @@ def test_entries_stop_at_the_reduced_limit_and_resume_below_it():
 
 
 def test_the_margin_cap_shrinks_with_the_reserves():
-    # 5% of $10,000 at the 20x reference leverage = $10,000 notional; 3% = $6,000.
+    # 2% of $10,000 at the 50x reference leverage = $10,000 notional; 1.2% = $6,000.
     limits = _limits(TWO_OFF.active_share)
     limits.validate_portfolio_exposure(0, 5_900.0, 100.0, 10_000.0)
     with pytest.raises(RiskViolationError, match="reserved margin off"):
@@ -110,7 +110,7 @@ def test_the_margin_cap_shrinks_with_the_reserves():
 def test_with_all_reserves_on_nothing_changes():
     assert ALL_ON.active_share == 1.0
     limits = _limits(ALL_ON.active_share)
-    assert limits.active_trade_cap() == 50 and limits.active_margin_pct() == 0.05
+    assert limits.active_trade_cap() == 50 and limits.active_margin_pct() == 0.02
     with pytest.raises(RiskViolationError, match=r"50/50 open or pending\); new entry"):
         limits.validate_portfolio_exposure(50, 0.0, 10.0, 10_000.0)
 

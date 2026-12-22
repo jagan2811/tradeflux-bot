@@ -1,6 +1,6 @@
 from typing import Mapping, Optional
 
-from core.config.settings import MAX_LEVERAGE
+from core.config.settings import MAX_LEVERAGE, PER_ORDER_REFERENCE_LEVERAGE
 from core.exceptions import ConfigurationError, RiskViolationError
 from core.logging import setup_logger
 from risk.reserved_margin import trade_cap
@@ -22,7 +22,7 @@ RISK_SETTING_BOUNDS = {
 # Limits set in .env only (setting -> (lowest, highest, what it is)): the
 # engine and the monitor refuse to start on a value outside them.
 ENV_LIMIT_BOUNDS = {
-    "MAX_NOTIONAL_PER_ORDER_PCT": (0.001, 0.10, f"x{MAX_LEVERAGE} reference leverage = up to {0.10 * MAX_LEVERAGE:g}x equity per order"),
+    "MAX_NOTIONAL_PER_ORDER_PCT": (0.001, 0.10, f"x{PER_ORDER_REFERENCE_LEVERAGE} reference leverage = up to {0.10 * PER_ORDER_REFERENCE_LEVERAGE:g}x equity per order"),
     "MAX_RISK_PER_TRADE_PCT": (0.0005, 0.02, "the share of equity one trade may lose at its stop-loss"),
     "MAX_DRAWDOWN_FROM_PEAK_PCT": (0.05, 0.50, "how far equity may fall below its peak before entries are blocked"),
 }
@@ -81,8 +81,9 @@ class RiskEngine:
 
     Per-order and aggregate notional caps are percentages of
     equity_baseline * reference_leverage -- the day's frozen starting
-    equity scaled by one FIXED leverage (settings.MAX_LEVERAGE, 20x), not
-    the leverage of whichever bot sent the signal:
+    equity scaled by a FIXED leverage (settings.MAX_LEVERAGE, 50x, for the
+    aggregate cap; PER_ORDER_REFERENCE_LEVERAGE, 20x, for the per-order one),
+    not the leverage of whichever bot sent the signal:
       - A fixed dollar cap goes stale as the account grows or shrinks.
       - Equity alone (no leverage at all) is too tight for a small
         leveraged account to trade at all -- confirmed live: $30 equity x
@@ -90,9 +91,9 @@ class RiskEngine:
       - Each bot's own leverage (how this used to work) made the caps grow
         whenever a bot's leverage was raised, and gave a 5x and a 20x bot
         different caps for the same account.
-    With every bot at 20x the numbers are unchanged: 5% x 20 = one order up
-    to 100% of equity, and the Risk tab's 10% "Max Margin Utilization" x 20
-    = all positions together up to 200% of equity.
+    So 5% x 20 = one order up to 100% of equity, and the Risk tab's 2%
+    "Max Margin Utilization" x 50 = all positions together up to 100% of
+    equity (10% = up to 500%).
 
     Callers pass the day's frozen starting equity (not live equity) as
     equity_baseline, so these limits stay stable through a trading day
@@ -114,6 +115,7 @@ class RiskEngine:
         self.max_concurrent_positions = max_concurrent_positions
         self.max_aggregate_notional_pct = max_aggregate_notional_pct
         self.reference_leverage = reference_leverage
+        self.per_order_reference_leverage = min(reference_leverage, PER_ORDER_REFERENCE_LEVERAGE)
         # Fraction of the two caps above in use (risk/reserved_margin.py):
         # 1.0 unless a reserved margin is switched off. Applied only to the
         # entry check below, so the Risk tab values -- and dynamic sizing's
@@ -138,15 +140,15 @@ class RiskEngine:
         min_notional: float,
     ):
         """
-        Validates one order against max_notional_pct of the capacity (see the
-        class docstring) and the exchange's real per-symbol minimum notional.
+        Validates one order against max_notional_pct of equity x the per-order
+        reference leverage (see the class docstring) and the exchange's real per-symbol minimum notional.
         Raises RiskViolationError if the order breaches either bound.
         """
         if price <= 0 or quantity <= 0:
             raise RiskViolationError(f"Invalid order parameters: Price={price}, Qty={quantity}")
 
         notional = price * quantity
-        max_notional = self._capacity(equity_baseline) * self.max_notional_pct
+        max_notional = equity_baseline * self.per_order_reference_leverage * self.max_notional_pct
         if notional > max_notional:
             logger.warning(f"Order rejected: Notional {notional:.2f} > per-order cap {max_notional:.2f}")
             raise RiskViolationError(

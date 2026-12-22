@@ -18,9 +18,12 @@ TAKER_FEE_PCT = 0.04  # percent, i.e. 0.04% notional per side
 ROUND_TRIP_TAKER_FEE_PCT = TAKER_FEE_PCT * 2  # 0.08%, entry + exit
 
 # Highest leverage a bot may be set to (bot settings are validated against
-# it), and the fixed reference RiskEngine scales its notional caps by -- so
-# the caps never grow when a bot's leverage is raised. See RiskEngine.
-MAX_LEVERAGE = 20
+# it), and the fixed reference RiskEngine scales its aggregate notional cap
+# by -- so the cap never grows when a bot's leverage is raised. See RiskEngine.
+MAX_LEVERAGE = 50
+# The per-order cap's own reference: it stayed at 20x when MAX_LEVERAGE went
+# from 20 to 50, so one order is still at most 5% x 20 = 100% of equity.
+PER_ORDER_REFERENCE_LEVERAGE = 20
 
 
 class Settings(BaseSettings):

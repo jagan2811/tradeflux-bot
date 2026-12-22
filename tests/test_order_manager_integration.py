@@ -2617,8 +2617,8 @@ async def test_aggregate_notional_limit_counts_unfilled_entries(om, monkeypatch)
 
     monkeypatch.setattr(om, "_get_daily_equity_baseline", fixed_baseline)
     om.risk_manager.limits.max_concurrent_positions = 100
-    # Cap = 0.00125 x $10,000 equity x 20x reference leverage = $250: two $100 entries fit.
-    om.risk_manager.limits.max_aggregate_notional_pct = 0.00125
+    # Cap = 0.0005 x $10,000 equity x 50x reference leverage = $250: two $100 entries fit.
+    om.risk_manager.limits.max_aggregate_notional_pct = 0.0005
 
     outcomes = [await om.submit_entry(_entry(sym)) for sym in EXPOSURE_SYMBOLS]
 

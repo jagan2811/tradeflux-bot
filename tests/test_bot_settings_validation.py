@@ -1,6 +1,6 @@
 """
 Batch 11 (H8 in the 2026-09-29 audit): bot settings are validated on create
-and edit -- leverage 1-20x, sensible SL/TP %, a positive investment amount,
+and edit -- leverage 1-50x, sensible SL/TP %, a positive investment amount,
 a real grid range -- and a refusal comes back as one readable sentence.
 """
 import httpx
@@ -25,7 +25,7 @@ async def api(db_available, monkeypatch):
 
 
 @pytest.mark.parametrize("changes, message", [
-    ({"leverage": 25}, "Leverage must be at most 20."),
+    ({"leverage": 51}, "Leverage must be at most 50."),
     ({"leverage": 0}, "Leverage must be at least 1."),
     ({"investment_amount": 0}, "Investment amount must be more than 0."),
     ({"stop_loss_pct": 80}, "Stop loss % must be at most 50."),
@@ -39,6 +39,6 @@ async def test_out_of_range_bot_settings_are_refused_with_a_clear_reason(api, ch
 
 
 async def test_creating_a_bot_above_the_leverage_ceiling_is_refused(api):
-    res = await api.post("/api/bots", json={"symbol": "BTCUSDT", "strategy": "GOAL_HUNTER_V1", "leverage": 50})
+    res = await api.post("/api/bots", json={"symbol": "BTCUSDT", "strategy": "GOAL_HUNTER_V1", "leverage": 51})
     assert res.status_code == 422
-    assert res.json()["detail"] == "Leverage must be at most 20."
+    assert res.json()["detail"] == "Leverage must be at most 50."

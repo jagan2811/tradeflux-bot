@@ -177,7 +177,7 @@ async def test_enabling_and_disabling_reserves_end_to_end(om, saved, capsys):
 
 
 async def test_the_margin_cap_binds_before_the_trade_count(om, saved, monkeypatch):
-    """5% margin is enforced on its own: with $100 positions and a margin cap
+    """The margin cap is enforced on its own: with $100 positions and a margin cap
     that fits fewer trades than the trade limit, the margin decides."""
     sim = Simulation(om, saved)
 
@@ -188,9 +188,9 @@ async def test_the_margin_cap_binds_before_the_trade_count(om, saved, monkeypatc
     monkeypatch.setattr(om, "_get_current_equity", equity)
     limits = om.risk_manager.limits
     limits.max_concurrent_positions = 50
-    # 2% x $10,000 x 20x reference leverage = $4,000 of positions = 40 x $100;
+    # 0.8% x $10,000 x 50x reference leverage = $4,000 of positions = 40 x $100;
     # five portions of $800 (8 positions) each.
-    limits.max_aggregate_notional_pct = 0.02
+    limits.max_aggregate_notional_pct = 0.008
 
     await sim.set_reserves()
     placed, blocked = await sim.signals(12)

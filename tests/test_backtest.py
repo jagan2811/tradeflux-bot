@@ -122,10 +122,10 @@ def test_entries_respect_the_concurrent_and_aggregate_caps():
     sig = {f"C{j}USDT": _signal_at(n, [1]) for j in range(coins)}
     capped = simulate(grid, BacktestConfig(**FLAT, max_concurrent_positions=4), signals=sig)
     assert len(capped.trades) == 4
-    # Aggregate cap: 5% x 20 = 100% of equity; each entry is 1/3 of it here.
+    # Aggregate cap: 2% x 50 = 100% of equity; each entry is 1/3 of it here.
     tight = simulate(grid, BacktestConfig(**FLAT, max_concurrent_positions=3), signals=sig)
     assert len(tight.trades) == 3
-    fat = BacktestConfig(**FLAT, sizing_mode="fixed_notional", sizing_value=4_000.0)
+    fat = BacktestConfig(**FLAT, sizing_mode="fixed_notional", sizing_value=4_000.0, max_aggregate_notional_pct=0.02)
     assert len(simulate(grid, fat, signals=sig).trades) == 2
 
 
