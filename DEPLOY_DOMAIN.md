@@ -102,6 +102,8 @@ docker compose build
 
 Your dashboard login (username + password hash) is already in the copied `.env`, so it carries over.
 To change it later: `python3 scripts/set_dashboard_password.py` then `docker compose up -d`.
+Forgot it: use **Forgot password?** on the login page -- a one-time code goes to your alert channel
+(`ALERT_WEBHOOK_URL`), so keep that channel private.
 
 ## 6. Binance
 

@@ -29,7 +29,8 @@ from database.connection import AsyncSessionLocal
 
 logger = setup_logger("AuthGate")
 
-PUBLIC_PATHS = {"/login", "/api/auth/login", "/api/auth/logout", "/api/auth/status", "/favicon.ico"}
+PUBLIC_PATHS = {"/login", "/api/auth/login", "/api/auth/logout", "/api/auth/status", "/api/auth/forgot",
+                "/api/auth/reset", "/favicon.ico"}
 INTERNAL_PREFIX = "/api/internal/"
 INTERNAL_TOKEN_HEADER = b"x-internal-token"
 LOGIN_REQUIRED = "Login required"

@@ -14,6 +14,7 @@ from typing import Optional
 # ~16 MB and ~50-100 ms per hash: slow for a guesser, quick for one login.
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2 ** 14, 8, 1
 PREFIX = "scrypt"
+MIN_PASSWORD_LENGTH = 10
 
 
 def _b64(raw: bytes) -> str:

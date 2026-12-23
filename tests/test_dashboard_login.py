@@ -4,6 +4,7 @@ nothing is served without a session -- pages redirect to /login, API calls get
 401, WebSockets are refused -- except /login and /api/auth/*, requests with
 the API key, and the engine's /api/internal/* pushes with their token.
 """
+import asyncio
 import time
 from datetime import timedelta
 
@@ -106,7 +107,8 @@ async def test_nothing_is_served_without_a_login(login_on):
         assert deep.status_code == 302 and deep.headers["location"].startswith("/login?next=")
         assert (await c.get("/login")).status_code == 200
         status = (await c.get("/api/auth/status")).json()
-        assert status == {"auth_enabled": True, "configured": True, "user": None, "session_days": 7}
+        assert status == {"auth_enabled": True, "configured": True, "user": None, "session_days": 7,
+                          "can_reset": False}
 
 
 async def test_logging_in_sets_a_7_day_httponly_strict_cookie_and_opens_everything(login_on):
@@ -211,3 +213,142 @@ async def test_live_channels_refuse_a_visitor_without_a_session(login_on):
     scope = {"type": "websocket", "path": "/ws/logs", "headers": [(b"cookie", f"{auth.COOKIE_NAME}={token}".encode())]}
     await gate(scope, receive, send)
     assert reached == ["/ws/logs"] and scope["state"]["dashboard_user"] == USER
+
+
+# --- Forgot password ----------------------------------------------------------------
+
+NEW_PASSWORD = "a brand new password"
+
+
+@pytest.fixture
+async def reset_on(login_on, monkeypatch):
+    """Login on, with an alert channel; yields (db session, alerts sent)."""
+    sent = []
+
+    async def fake_alert(title, message, level="critical"):
+        sent.append((title, message))
+
+    monkeypatch.setattr(settings, "ALERT_WEBHOOK_URL", "https://hooks.example.test/x")
+    monkeypatch.setattr(auth_api, "send_alert", fake_alert)
+    monkeypatch.setattr(auth_api, "reset_throttle", auth.LoginThrottle())
+    monkeypatch.setattr(auth_api, "reset_codes", auth.ResetCodes())
+    await login_on.execute(text("DELETE FROM dashboard_password"))
+    await login_on.commit()
+    yield login_on, sent
+    await login_on.execute(text("DELETE FROM dashboard_password"))
+    await login_on.commit()
+
+
+async def _request_code(c, sent, username=USER):
+    r = await c.post("/api/auth/forgot", json={"username": username})
+    assert r.status_code == 200, r.text
+    await asyncio.sleep(0)                                              # lets the background alert run
+    return sent[-1][1].split("Reset code: ")[1].split("\n")[0] if sent else None
+
+
+async def _reset(c, code, password=NEW_PASSWORD, username=USER):
+    return await c.post("/api/auth/reset", json={"username": username, "code": code, "new_password": password})
+
+
+async def test_a_reset_code_changes_the_password_and_signs_out_every_device(reset_on):
+    db, sent = reset_on
+    async with _client() as other, _client() as c:
+        await _login(other)
+        assert (await other.get("/api/health")).status_code == 200
+        code = await _request_code(c, sent)
+        assert (await _reset(c, code.lower().replace("-", " "))).status_code == 200   # typed loosely
+        assert (await other.get("/api/health")).status_code == 401
+        assert (await _login(c)).status_code == 401                     # the old password
+        assert (await _login(c, password=NEW_PASSWORD)).status_code == 200
+        assert (await _reset(c, code)).status_code == 400               # works once
+    stored = (await db.execute(text("SELECT password_hash FROM dashboard_password"))).scalar()
+    assert verify_password(NEW_PASSWORD, stored) and NEW_PASSWORD not in stored
+    assert sent[-1][0] == "TradeFlux password changed" and NEW_PASSWORD not in str(sent)
+
+
+async def test_a_wrong_username_gets_the_same_answer_but_no_code(reset_on):
+    _, sent = reset_on
+    async with _client() as c:
+        wrong = await c.post("/api/auth/forgot", json={"username": "someone"})
+        await asyncio.sleep(0)
+        assert sent == []
+        right = await c.post("/api/auth/forgot", json={"username": USER})
+        assert wrong.status_code == right.status_code == 200 and wrong.json() == right.json()
+        await asyncio.sleep(0)
+        code = sent[-1][1].split("Reset code: ")[1].split("\n")[0]
+        assert (await _reset(c, code, username="someone")).status_code == 400
+        assert (await _reset(c, code)).status_code == 200               # that try didn't use it up
+
+
+async def test_a_short_password_is_refused_without_using_up_the_code(reset_on):
+    _, sent = reset_on
+    async with _client() as c:
+        code = await _request_code(c, sent)
+        short = await _reset(c, code, password="short")
+        assert short.status_code == 400 and "at least 10" in short.json()["detail"]
+        assert (await _reset(c, code)).status_code == 200
+
+
+async def test_guessing_the_code_kills_it_from_any_address(reset_on):
+    _, sent = reset_on
+    async with _client() as c:
+        code = await _request_code(c, sent)
+        for i in range(auth.RESET_MAX_TRIES):
+            r = await c.post("/api/auth/reset", headers={"CF-Connecting-IP": f"10.0.0.{i}"},
+                             json={"username": USER, "code": "WRONG", "new_password": NEW_PASSWORD})
+            assert r.status_code == 400
+        assert (await _reset(c, code)).status_code == 400
+        assert (await _login(c)).status_code == 200                     # nothing changed
+
+
+async def test_reset_requests_from_one_address_are_limited(reset_on):
+    _, sent = reset_on
+    async with _client() as c:
+        for _ in range(auth.MAX_FAILURES):
+            assert (await c.post("/api/auth/forgot", json={"username": USER})).status_code == 200
+        assert (await c.post("/api/auth/forgot", json={"username": USER})).status_code == 429
+        await asyncio.sleep(0)
+    assert len(sent) == 1                                               # one a minute at most
+
+
+async def test_being_locked_out_of_login_still_allows_a_reset(reset_on):
+    _, sent = reset_on
+    async with _client() as c:
+        for _ in range(auth.MAX_FAILURES):
+            await _login(c, password="nope")
+        assert (await _login(c)).status_code == 429
+        assert (await _reset(c, await _request_code(c, sent))).status_code == 200
+        assert (await _login(c, password=NEW_PASSWORD)).status_code == 200
+
+
+async def test_the_setup_script_takes_over_from_a_reset(reset_on, monkeypatch):
+    _, sent = reset_on
+    async with _client() as c:
+        await _reset(c, await _request_code(c, sent))
+        monkeypatch.setattr(settings, "DASHBOARD_PASSWORD_HASH", hash_password("set over ssh instead"))
+        assert (await _login(c, password=NEW_PASSWORD)).status_code == 401
+        assert (await _login(c, password="set over ssh instead")).status_code == 200
+
+
+async def test_without_an_alert_channel_there_is_no_reset(login_on):
+    async with _client() as c:
+        for path, body in (("forgot", {"username": USER}),
+                           ("reset", {"username": USER, "code": "X", "new_password": NEW_PASSWORD})):
+            r = await c.post(f"/api/auth/{path}", json=body)
+            assert r.status_code == 503 and "set_dashboard_password" in r.json()["detail"]
+
+
+def test_reset_codes_expire_and_are_limited_per_hour(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(auth.time, "monotonic", lambda: clock[0])
+    codes = auth.ResetCodes()
+    code = codes.issue()
+    assert codes.issue() is None                                        # one a minute
+    clock[0] += auth.RESET_CODE_MINUTES * 60
+    assert codes.redeem(code) is False
+    for _ in range(auth.RESET_MAX_CODES_PER_HOUR - 1):
+        assert codes.issue()
+        clock[0] += 61
+    assert codes.issue() is None
+    clock[0] += 3600
+    assert codes.redeem(codes.issue()) is True

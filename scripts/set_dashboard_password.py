@@ -17,9 +17,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from core.password_hash import hash_password  # noqa: E402
+from core.password_hash import MIN_PASSWORD_LENGTH, hash_password  # noqa: E402
 
-MIN_PASSWORD_LENGTH = 10
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._@-]{3,64}$")
 
 
