@@ -19,7 +19,7 @@ def order(cid, status="NEW", leg="TP", pid=1, order_type="TAKE_PROFIT_MARKET", a
 
 def healthy(**overrides):
     base = dict(now=NOW, broker_ok=True, heartbeats={"trading_engine": 3, "monitor_loop": 4},
-                market_data_age_s=2, bot_count=5, entries_last_hours=3,
+                market_data_age_s=2, running_bots=5, entries_last_hours=3,
                 limits={"max_concurrent_positions": 50, "max_aggregate_notional_pct": 0.5, "max_daily_drawdown_pct": 0.3},
                 equity=10_000, baseline=10_000)
     base.update(overrides)
@@ -134,6 +134,7 @@ def test_system_heartbeats_and_market_data():
 def test_stall_is_not_reported_while_the_engine_is_down():
     assert ac.check_trading_stalled(healthy(entries_last_hours=0)) != []
     assert ac.check_trading_stalled(healthy(entries_last_hours=0, heartbeats={})) == []
+    assert ac.check_trading_stalled(healthy(entries_last_hours=0, running_bots=0)) == []     # all paused or stopped
 
 
 def test_exchange_checks_are_skipped_without_a_broker_and_failures_are_isolated(monkeypatch):

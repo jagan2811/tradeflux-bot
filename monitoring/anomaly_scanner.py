@@ -147,7 +147,9 @@ async def collect_context(session, rest_client) -> ScanContext:
     ctx.entries_last_hours = (await session.execute(text(
         "SELECT COUNT(*) FROM positions WHERE opened_at >= :since"
     ), {"since": now - timedelta(hours=STALL_HOURS)})).scalar() or 0
-    ctx.bot_count = (await session.execute(text("SELECT COUNT(*) FROM bots"))).scalar() or 0
+    ctx.running_bots = (await session.execute(text(
+        "SELECT COUNT(*) FROM bots b JOIN bot_status s ON s.bot_id = b.id WHERE LOWER(s.status) = 'running'"
+    ))).scalar() or 0
 
     ctx.bots = [dict(r) for r in (await session.execute(text("""
         SELECT b.id, b.symbol, b.created_at, s.status

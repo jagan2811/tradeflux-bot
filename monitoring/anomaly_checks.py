@@ -73,7 +73,7 @@ class ScanContext:
     fills_24h: List[Dict] = field(default_factory=list)
     closed_24h: List[Dict] = field(default_factory=list)
     entries_last_hours: int = 0
-    bot_count: int = 0
+    running_bots: int = 0
     broker_ok: Optional[bool] = None          # None: no broker to ask (paper mode)
     broker_error: Optional[str] = None
     broker_positions: Dict[str, float] = field(default_factory=dict)
@@ -397,16 +397,16 @@ def check_high_slippage(ctx: ScanContext) -> List[Finding]:
 
 
 def check_trading_stalled(ctx: ScanContext) -> List[Finding]:
-    if ctx.kill_switch or ctx.bot_count == 0 or ctx.entries_last_hours > 0:
+    if ctx.kill_switch or ctx.running_bots == 0 or ctx.entries_last_hours > 0:
         return []
     engine_age = ctx.heartbeats.get("trading_engine")
     if engine_age is None or engine_age > HEARTBEAT_STALE_SECONDS:
         return []  # the engine being down is its own finding
     return [Finding(
-        "trading_stalled", "trading_stalled", "trading", "info", f"{ctx.bot_count} bots",
+        "trading_stalled", "trading_stalled", "trading", "info", f"{ctx.running_bots} running bots",
         "No new positions recently",
-        f"No position has been opened in the last {STALL_HOURS} hours although {ctx.bot_count} bots exist "
-        "and the engine is running.",
+        f"No position has been opened in the last {STALL_HOURS} hours although {ctx.running_bots} bots are running "
+        "and the engine is up.",
         "Could be quiet markets. Otherwise check Live Signals (signals being skipped?), the minimum signal "
         "confidence and the position/margin caps on the Risk page.",
         {"hours": STALL_HOURS},
